@@ -373,14 +373,15 @@ const WINDOW_PLAN_CACHE_CAPACITY: usize = 32;
 /// walk's own 20-second bound. The shell fallback retains its prior behavior.
 const WINDOW_CAPTURE_NATIVE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Permit at most one ScreenCaptureKit worker. If an Apple completion callback
-/// never fires, the timed-out worker keeps this permit, and every later request
-/// goes straight to the compatibility fallback instead of leaking more
-/// blocked threads. The refusal says whether the holder is a live capture or a
-/// worker its caller already gave up on.
+/// Permit at most one ScreenCaptureKit worker at a time. Callers arriving while
+/// a healthy worker is in flight wait up to their deadline instead of failing
+/// immediately. If an Apple completion callback never fires, the timed-out
+/// worker marks the gate stalled and every waiting or later request fails fast
+/// instead of leaking more blocked threads.
 struct NativeCaptureGate {
     tickets: AtomicU64,
     state: Mutex<NativeCaptureState>,
+    changed: std::sync::Condvar,
 }
 
 /// `ticket` identifies one permit, so a caller that times out after its worker
@@ -397,6 +398,7 @@ impl NativeCaptureGate {
         Self {
             tickets: AtomicU64::new(0),
             state: Mutex::new(NativeCaptureState::Idle),
+            changed: std::sync::Condvar::new(),
         }
     }
 
@@ -406,26 +408,61 @@ impl NativeCaptureGate {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// On refusal, returns the state that holds the gate.
+    #[cfg(test)]
     fn try_acquire(&'static self) -> Result<NativeCapturePermit, NativeCaptureState> {
+        self.acquire_until(Instant::now())
+    }
+
+    /// Wait until the gate becomes idle or `deadline` elapses. Refuses
+    /// immediately if the current holder is already stalled.
+    fn acquire_until(
+        &'static self,
+        deadline: Instant,
+    ) -> Result<NativeCapturePermit, NativeCaptureState> {
         let mut state = self.lock();
-        match *state {
-            NativeCaptureState::Idle => {
-                let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
-                *state = NativeCaptureState::InFlight { ticket };
-                Ok(NativeCapturePermit { gate: self, ticket })
+        loop {
+            match *state {
+                NativeCaptureState::Idle => {
+                    let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
+                    *state = NativeCaptureState::InFlight { ticket };
+                    return Ok(NativeCapturePermit { gate: self, ticket });
+                }
+                stalled @ NativeCaptureState::Stalled { .. } => return Err(stalled),
+                in_flight @ NativeCaptureState::InFlight { .. } => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(in_flight);
+                    }
+                    let (guard, wait_result) = self
+                        .changed
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    state = guard;
+                    if wait_result.timed_out()
+                        && matches!(*state, NativeCaptureState::InFlight { .. })
+                    {
+                        return Err(*state);
+                    }
+                }
             }
-            held => Err(held),
         }
     }
 
     fn mark_stalled(&self, ticket: u64) {
-        let mut state = self.lock();
-        if *state == (NativeCaptureState::InFlight { ticket }) {
-            *state = NativeCaptureState::Stalled {
-                ticket,
-                since: Instant::now(),
-            };
+        let transitioned = {
+            let mut state = self.lock();
+            if *state == (NativeCaptureState::InFlight { ticket }) {
+                *state = NativeCaptureState::Stalled {
+                    ticket,
+                    since: Instant::now(),
+                };
+                true
+            } else {
+                false
+            }
+        };
+        if transitioned {
+            self.changed.notify_all();
         }
     }
 }
@@ -437,7 +474,10 @@ struct NativeCapturePermit {
 
 impl Drop for NativeCapturePermit {
     fn drop(&mut self) {
-        *self.gate.lock() = NativeCaptureState::Idle;
+        {
+            *self.gate.lock() = NativeCaptureState::Idle;
+        }
+        self.gate.changed.notify_all();
     }
 }
 
@@ -455,8 +495,10 @@ where
     T: Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
-    let (ticket, receiver) = start_native_capture_worker(gate, work)?;
-    match receiver.recv_timeout(timeout) {
+    let deadline = Instant::now() + timeout;
+    let (ticket, receiver) = start_native_capture_worker(gate, deadline, work)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match receiver.recv_timeout(remaining) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             gate.mark_stalled(ticket);
@@ -473,19 +515,22 @@ where
 
 fn start_native_capture_worker<T, F>(
     gate: &'static NativeCaptureGate,
+    wait_deadline: Instant,
     work: F,
 ) -> anyhow::Result<(u64, mpsc::Receiver<anyhow::Result<T>>)>
 where
     T: Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
-    let permit = gate.try_acquire().map_err(|held| match held {
-        NativeCaptureState::Stalled { since, .. } => anyhow::anyhow!(
-            "a timed-out ScreenCaptureKit worker is still blocked after {} ms",
-            since.elapsed().as_millis()
-        ),
-        _ => anyhow::anyhow!("ScreenCaptureKit capture already in flight"),
-    })?;
+    let permit = gate
+        .acquire_until(wait_deadline)
+        .map_err(|held| match held {
+            NativeCaptureState::Stalled { since, .. } => anyhow::anyhow!(
+                "a timed-out ScreenCaptureKit worker is still blocked after {} ms",
+                since.elapsed().as_millis()
+            ),
+            _ => anyhow::anyhow!("ScreenCaptureKit capture already in flight"),
+        })?;
     let ticket = permit.ticket;
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -1754,12 +1799,16 @@ mod tests {
         let worker_calls = calls.clone();
         let (started_sender, started_receiver) = mpsc::channel();
         let (release_sender, release_receiver) = mpsc::channel();
-        let (_, receiver) = start_native_capture_worker(&GATE, move || {
-            worker_calls.fetch_add(1, Ordering::SeqCst);
-            started_sender.send(()).unwrap();
-            release_receiver.recv().unwrap();
-            Ok(7u8)
-        })
+        let (_, receiver) = start_native_capture_worker(
+            &GATE,
+            Instant::now() + WINDOW_CAPTURE_NATIVE_TIMEOUT,
+            move || {
+                worker_calls.fetch_add(1, Ordering::SeqCst);
+                started_sender.send(()).unwrap();
+                release_receiver.recv().unwrap();
+                Ok(7u8)
+            },
+        )
         .unwrap();
         started_receiver.recv().unwrap();
         assert!(matches!(
@@ -1832,5 +1881,101 @@ mod tests {
             3
         );
         assert_eq!(SPAWNED_WORK.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn concurrent_worker_waits_for_in_flight_capture_and_succeeds() {
+        static GATE: NativeCaptureGate = NativeCaptureGate::new();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let first = std::thread::spawn(move || {
+            run_native_capture_worker(&GATE, Duration::from_secs(2), move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(1u8)
+            })
+        });
+        started_rx.recv().unwrap();
+
+        let second = std::thread::spawn(move || {
+            run_native_capture_worker(&GATE, Duration::from_secs(2), || Ok(2u8))
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        release_tx.send(()).unwrap();
+
+        assert_eq!(first.join().unwrap().unwrap(), 1);
+        assert_eq!(second.join().unwrap().unwrap(), 2);
+        assert_eq!(*GATE.lock(), NativeCaptureState::Idle);
+    }
+
+    #[test]
+    fn waiting_worker_fails_immediately_when_in_flight_worker_stalls() {
+        static GATE: NativeCaptureGate = NativeCaptureGate::new();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let first = std::thread::spawn(move || {
+            run_native_capture_worker(&GATE, Duration::from_millis(30), move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(1u8)
+            })
+        });
+        started_rx.recv().unwrap();
+
+        let start = Instant::now();
+        let second = run_native_capture_worker(&GATE, Duration::from_secs(5), || Ok(2u8));
+        let elapsed = start.elapsed();
+
+        assert!(first.join().unwrap().is_err());
+        let err = second
+            .expect_err("waiter must fail once holder stalls")
+            .to_string();
+        assert!(
+            err.contains("timed-out ScreenCaptureKit worker is still blocked"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "waiter should wake immediately on stall, took {elapsed:?}"
+        );
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while *GATE.lock() != NativeCaptureState::Idle && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(*GATE.lock(), NativeCaptureState::Idle);
+    }
+
+    #[test]
+    fn waiting_worker_fails_when_in_flight_exceeds_wait_deadline() {
+        static GATE: NativeCaptureGate = NativeCaptureGate::new();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let first = std::thread::spawn(move || {
+            run_native_capture_worker(&GATE, Duration::from_secs(2), move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(1u8)
+            })
+        });
+        started_rx.recv().unwrap();
+
+        let second = run_native_capture_worker(&GATE, Duration::from_millis(25), || Ok(2u8));
+        let err = second
+            .expect_err("waiter exceeding its own deadline must fail")
+            .to_string();
+        assert!(
+            err.contains("ScreenCaptureKit capture already in flight"),
+            "unexpected error: {err}"
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap(), 1);
+        assert_eq!(*GATE.lock(), NativeCaptureState::Idle);
     }
 }

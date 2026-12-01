@@ -62,10 +62,11 @@ impl FrozenWindowCapture {
         super::refuse_without_direct_capture_consent()?;
         // The Host owns the native work until it is Ready. A caller-visible
         // timeout cannot turn an outstanding SCK/ImageIO worker into settlement.
-        let (_, receiver) =
-            super::start_native_capture_worker(super::native_capture_gate(), move || {
-                self.capture_sck()
-            })?;
+        let (_, receiver) = super::start_native_capture_worker(
+            super::native_capture_gate(),
+            std::time::Instant::now() + super::WINDOW_CAPTURE_NATIVE_TIMEOUT,
+            move || self.capture_sck(),
+        )?;
         receiver
             .recv()
             .map_err(|_| anyhow::anyhow!("ScreenCaptureKit worker ended without a result"))?
