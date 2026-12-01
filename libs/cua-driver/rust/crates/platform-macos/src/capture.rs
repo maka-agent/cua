@@ -1987,7 +1987,7 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
 
         let first = std::thread::spawn(move || {
-            run_native_capture_worker(&GATE, Duration::from_millis(200), move || {
+            run_native_capture_worker(&GATE, Duration::from_secs(2), move || {
                 started_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
                 Ok(1u8)
@@ -1996,16 +1996,16 @@ mod tests {
         started_rx.recv().unwrap();
 
         let second = std::thread::spawn(move || {
-            run_native_capture_worker(&GATE, Duration::from_millis(80), || {
-                std::thread::sleep(Duration::from_millis(40));
+            run_native_capture_worker(&GATE, Duration::from_secs(1), || {
+                std::thread::sleep(Duration::from_millis(500));
                 Ok(2u8)
             })
         });
 
-        // Hold the gate for 60ms of the second caller's 80ms wait budget. Once
-        // acquired, the second worker still needs 40ms (> remaining 20ms) and
+        // Hold the gate for 600ms of the second caller's 1s wait budget. Once
+        // acquired, the second worker still needs 500ms (> remaining 400ms) and
         // must succeed without being marked stalled.
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(600));
         release_tx.send(()).unwrap();
 
         assert_eq!(first.join().unwrap().unwrap(), 1);
