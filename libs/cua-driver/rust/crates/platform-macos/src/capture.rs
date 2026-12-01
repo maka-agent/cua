@@ -495,10 +495,11 @@ where
     T: Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
-    let deadline = Instant::now() + timeout;
-    let (ticket, receiver) = start_native_capture_worker(gate, deadline, work)?;
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    match receiver.recv_timeout(remaining) {
+    let wait_deadline = Instant::now() + timeout;
+    let (ticket, receiver) = start_native_capture_worker(gate, wait_deadline, work)?;
+    // Execution timeout starts once this worker acquires the gate, so queuing
+    // behind a slow healthy capture never falsely marks the next worker stalled.
+    match receiver.recv_timeout(timeout) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             gate.mark_stalled(ticket);
@@ -1976,6 +1977,39 @@ mod tests {
 
         release_tx.send(()).unwrap();
         assert_eq!(first.join().unwrap().unwrap(), 1);
+        assert_eq!(*GATE.lock(), NativeCaptureState::Idle);
+    }
+
+    #[test]
+    fn queued_worker_gets_full_execution_timeout_after_waiting() {
+        static GATE: NativeCaptureGate = NativeCaptureGate::new();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let first = std::thread::spawn(move || {
+            run_native_capture_worker(&GATE, Duration::from_millis(200), move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(1u8)
+            })
+        });
+        started_rx.recv().unwrap();
+
+        let second = std::thread::spawn(move || {
+            run_native_capture_worker(&GATE, Duration::from_millis(80), || {
+                std::thread::sleep(Duration::from_millis(40));
+                Ok(2u8)
+            })
+        });
+
+        // Hold the gate for 60ms of the second caller's 80ms wait budget. Once
+        // acquired, the second worker still needs 40ms (> remaining 20ms) and
+        // must succeed without being marked stalled.
+        std::thread::sleep(Duration::from_millis(60));
+        release_tx.send(()).unwrap();
+
+        assert_eq!(first.join().unwrap().unwrap(), 1);
+        assert_eq!(second.join().unwrap().unwrap(), 2);
         assert_eq!(*GATE.lock(), NativeCaptureState::Idle);
     }
 }
