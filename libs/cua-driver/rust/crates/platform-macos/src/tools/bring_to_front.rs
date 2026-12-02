@@ -249,21 +249,117 @@ fn display_holding(bounds: &WindowBounds, displays: &[WindowBounds]) -> Option<u
         .map(|(index, _)| index)
 }
 
+fn is_attached_auxiliary_window(
+    candidate: &WindowInfo,
+    target: &WindowInfo,
+    ax_subrole: Option<&str>,
+) -> bool {
+    if candidate.window_id == target.window_id || !candidate.title.is_empty() {
+        return false;
+    }
+    if ax_subrole == Some("AXStandardWindow") {
+        return false;
+    }
+    let candidate_area = candidate.bounds.width.max(0.0) * candidate.bounds.height.max(0.0);
+    let target_area = target.bounds.width.max(0.0) * target.bounds.height.max(0.0);
+    if candidate_area <= 0.0 || candidate_area >= target_area {
+        return false;
+    }
+    // Attached affordances (e.g. macOS Writing Tools 53x48 AXDialog or popovers)
+    // sit over or immediately adjacent to their owning window (often protruding
+    // ~36pt outside the left edge).
+    const ATTACHED_MARGIN: f64 = 64.0;
+    let expanded_target = WindowBounds {
+        x: target.bounds.x - ATTACHED_MARGIN,
+        y: target.bounds.y - ATTACHED_MARGIN,
+        width: target.bounds.width + ATTACHED_MARGIN * 2.0,
+        height: target.bounds.height + ATTACHED_MARGIN * 2.0,
+    };
+    overlap_area(&candidate.bounds, &expanded_target) > 0.0
+}
+
+fn ax_window_subroles_of_pid(pid: i32) -> std::collections::HashMap<u32, Option<String>> {
+    use core_foundation::base::CFRelease;
+    use crate::ax::bindings::{
+        ax_get_window_id, copy_ax_windows, copy_string_attr, AXUIElementCreateApplication,
+        AXUIElementSetMessagingTimeout,
+    };
+
+    let mut subroles = std::collections::HashMap::new();
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return subroles;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.25);
+        for window in copy_ax_windows(app) {
+            if let Some(id) = ax_get_window_id(window) {
+                let subrole = copy_string_attr(window, "AXSubrole");
+                subroles.insert(id, subrole);
+            }
+            CFRelease(window as *const std::ffi::c_void);
+        }
+        CFRelease(app as *const std::ffi::c_void);
+    }
+    subroles
+}
+
+fn front_window_of_process_on_target_display_with<F>(
+    windows: &[WindowInfo],
+    displays: &[WindowBounds],
+    pid: i32,
+    window_id: u32,
+    target_focused: bool,
+    mut lookup_subroles: F,
+) -> Option<u32>
+where
+    F: FnMut() -> std::collections::HashMap<u32, Option<String>>,
+{
+    let target = windows.iter().find(|w| w.window_id == window_id)?;
+    let target_display = display_holding(&target.bounds, displays);
+    let mut same_process: Vec<&WindowInfo> = windows
+        .iter()
+        .filter(|window| {
+            window.pid == pid && display_holding(&window.bounds, displays) == target_display
+        })
+        .collect();
+    same_process.sort_by_key(|window| std::cmp::Reverse(window.z_index));
+    let top = *same_process.first()?;
+    if top.window_id == window_id || !target_focused {
+        return Some(top.window_id);
+    }
+    // When AX already confirms window_id is the focused window of pid, ignore
+    // untitled non-standard attached child windows (such as macOS Writing Tools
+    // affordances or popovers) ordered above it.
+    let subroles = lookup_subroles();
+    same_process
+        .into_iter()
+        .find(|window| {
+            window.window_id == window_id
+                || !is_attached_auxiliary_window(
+                    window,
+                    target,
+                    subroles.get(&window.window_id).and_then(|s| s.as_deref()),
+                )
+        })
+        .map(|window| window.window_id)
+}
+
+#[cfg(test)]
 fn front_window_of_process_on_target_display(
     windows: &[WindowInfo],
     displays: &[WindowBounds],
     pid: i32,
     window_id: u32,
 ) -> Option<u32> {
-    let target = windows.iter().find(|w| w.window_id == window_id)?;
-    let target_display = display_holding(&target.bounds, displays);
-    windows
-        .iter()
-        .filter(|window| {
-            window.pid == pid && display_holding(&window.bounds, displays) == target_display
-        })
-        .max_by_key(|window| window.z_index)
-        .map(|window| window.window_id)
+    front_window_of_process_on_target_display_with(
+        windows,
+        displays,
+        pid,
+        window_id,
+        false,
+        std::collections::HashMap::new,
+    )
 }
 
 fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
@@ -276,17 +372,20 @@ fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
         .iter()
         .max_by_key(|window| window.z_index)
         .map(|window| window.window_id);
-    let process_front_window_on_display = front_window_of_process_on_target_display(
+    let focused_window_id = crate::ax::bindings::focused_window_id_of_pid(pid)
+        .map(|window| window.own);
+    let process_front_window_on_display = front_window_of_process_on_target_display_with(
         &windows,
         &active_display_bounds(),
         pid,
         window_id,
+        focused_window_id == Some(window_id),
+        || ax_window_subroles_of_pid(pid),
     );
     ExactWindowObservation {
         workspace_frontmost_pid: crate::apps::frontmost_pid(),
         front_process_matches_target: crate::input::skylight::front_process_matches(pid, window_id),
-        focused_window_id: crate::ax::bindings::focused_window_id_of_pid(pid)
-            .map(|window| window.own),
+        focused_window_id,
         frontmost_ordinary_window_id,
         process_front_window_on_display,
         target_visible_ordinary,
@@ -848,6 +947,65 @@ mod tests {
         );
         assert_eq!(structured["observed"]["process_front_window_on_display"], 7);
         assert_eq!(structured["observed"]["frontmost_ordinary_window_id"], 900);
+    }
+
+    #[test]
+    fn attached_untitled_auxiliary_child_window_does_not_mask_focused_target() {
+        let displays = vec![WindowBounds { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 }];
+        let target = window(50166, 42, 5, 185.0);
+        let mut writing_tools = window(50175, 42, 6, 149.0);
+        writing_tools.title.clear();
+        writing_tools.bounds = WindowBounds {
+            x: 149.0,
+            y: 166.0,
+            width: 53.0,
+            height: 48.0,
+        };
+        let subroles = || {
+            std::collections::HashMap::from([
+                (50175u32, Some("AXDialog".to_string())),
+                (50166u32, Some("AXStandardWindow".to_string())),
+            ])
+        };
+        assert_eq!(
+            front_window_of_process_on_target_display_with(
+                &[writing_tools.clone(), target.clone()],
+                &displays,
+                42,
+                50166,
+                true,
+                subroles,
+            ),
+            Some(50166)
+        );
+        assert_eq!(
+            front_window_of_process_on_target_display_with(
+                &[writing_tools.clone(), target.clone()],
+                &displays,
+                42,
+                50166,
+                false,
+                subroles,
+            ),
+            Some(50175)
+        );
+        let std_subroles = || {
+            std::collections::HashMap::from([
+                (50175u32, Some("AXStandardWindow".to_string())),
+                (50166u32, Some("AXStandardWindow".to_string())),
+            ])
+        };
+        assert_eq!(
+            front_window_of_process_on_target_display_with(
+                &[writing_tools, target],
+                &displays,
+                42,
+                50166,
+                true,
+                std_subroles,
+            ),
+            Some(50175)
+        );
     }
 
     #[test]

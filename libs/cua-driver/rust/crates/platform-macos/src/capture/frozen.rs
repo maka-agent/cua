@@ -74,7 +74,7 @@ impl FrozenWindowCapture {
 
     fn capture_sck(self) -> anyhow::Result<FrozenWindowScreenshot> {
         use screencapturekit::{
-            prelude::{SCContentFilter, SCShareableContent, SCStreamConfiguration},
+            prelude::{SCShareableContent, SCStreamConfiguration},
             screenshot_manager::SCScreenshotManager,
         };
 
@@ -89,7 +89,8 @@ impl FrozenWindowCapture {
         if owner != Some(self.geometry.pid) {
             anyhow::bail!("window_owner_pid_mismatch: prepared window owner changed");
         }
-        let filter = SCContentFilter::create().with_window(&window).build();
+        let (filter, source_rect) =
+            super::single_window_filter_and_source_rect(&content, &window);
         let config = SCStreamConfiguration::new()
             .with_width(self.output_dimensions[0])
             .with_height(self.output_dimensions[1])
@@ -97,6 +98,10 @@ impl FrozenWindowCapture {
             .with_ignores_shadows_single_window(true)
             .with_ignores_shadows_display(true)
             .with_should_be_opaque(true);
+        let config = match source_rect {
+            Some(rect) => config.with_source_rect(rect),
+            None => config,
+        };
         let image = SCScreenshotManager::capture_image(&filter, &config)
             .map_err(|error| anyhow::anyhow!("prepared window capture failed: {error}"))?;
         let dimensions = [

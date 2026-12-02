@@ -835,7 +835,7 @@ const DRAG_SESSION_HOLD: std::time::Duration = std::time::Duration::from_millis(
 const DRAG_SESSION_TICK_MS: u64 = 16;
 /// How often a background drag looks for a drag-and-drop session while it
 /// waits between path steps.
-const DRAG_SESSION_POLL: std::time::Duration = std::time::Duration::from_millis(4);
+const DRAG_SESSION_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// Event kinds in the background drag plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1025,16 +1025,25 @@ where
             }
             continue;
         }
-        // A session can start and end within one step's delay, dropping
-        // wherever the path stands then, so look for it in short slices.
-        let step_end =
-            std::time::Instant::now() + std::time::Duration::from_millis(step.delay_after_ms);
-        let mut open = session_open();
-        while !open && std::time::Instant::now() < step_end {
-            let left = step_end.saturating_duration_since(std::time::Instant::now());
-            std::thread::sleep(left.min(DRAG_SESSION_POLL));
-            open = session_open();
-        }
+        // Check for a system drag-and-drop session at most once per step (or
+        // every DRAG_SESSION_POLL on slower steps) so we don't hammer
+        // WindowServer with CGWindowListCopyWindowInfo on every 4ms slice.
+        let open = if step.delay_after_ms == 0 {
+            session_open()
+        } else {
+            let step_end =
+                std::time::Instant::now() + std::time::Duration::from_millis(step.delay_after_ms);
+            loop {
+                let left = step_end.saturating_duration_since(std::time::Instant::now());
+                if !left.is_zero() {
+                    std::thread::sleep(left.min(DRAG_SESSION_POLL));
+                }
+                let found = session_open();
+                if found || std::time::Instant::now() >= step_end {
+                    break found;
+                }
+            }
+        };
         if open {
             // Hold the drop point until the session ends there.
             observe(to.0, to.1);

@@ -570,7 +570,7 @@ fn build_window_capture_plan(
     window_id: u32,
     expected_identity: WindowCaptureIdentity,
 ) -> anyhow::Result<std::sync::Arc<WindowCapturePlan>> {
-    use screencapturekit::prelude::{SCContentFilter, SCShareableContent};
+    use screencapturekit::prelude::SCShareableContent;
 
     let content = SCShareableContent::get()
         .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
@@ -607,14 +607,15 @@ fn build_window_capture_plan(
         );
     }
 
-    // Desktop-independent window filter (captures only the specified window):
-    // https://developer.apple.com/documentation/screencapturekit/sccontentfilter/init(desktopindependentwindow:)
-    let filter = SCContentFilter::create().with_window(&window).build();
+    let (filter, source_rect) = single_window_filter_and_source_rect(&content, &window);
 
-    // Pixel output size = content_rect * point_pixel_scale (macOS 14+ filter info).
-    // https://docs.rs/screencapturekit/6.0.1/screencapturekit/
+    // Pixel output size = window bounds * point_pixel_scale. When using a
+    // display-scoped single-window filter, filter.content_rect() is the whole
+    // display, so always size against the window frame / source_rect.
     let scale = f64::from(filter.point_pixel_scale());
-    let (width_pts, height_pts) = {
+    let (width_pts, height_pts) = if let Some(rect) = source_rect {
+        (rect.size.width, rect.size.height)
+    } else {
         let rect = filter.content_rect();
         if content_rect_usable(rect) {
             (rect.size.width, rect.size.height)
@@ -626,7 +627,7 @@ fn build_window_capture_plan(
     let out_w = rounded_pixel_dim(width_pts * scale, "width")?;
     let out_h = rounded_pixel_dim(height_pts * scale, "height")?;
 
-    let config = window_capture_config(out_w, out_h);
+    let config = window_capture_config(out_w, out_h, source_rect);
 
     Ok(std::sync::Arc::new(WindowCapturePlan {
         filter,
@@ -645,14 +646,89 @@ fn build_window_capture_plan(
 /// its bounds, so the frame check passes with scale 1 and every pixel
 /// coordinate read off it lands off target. `screencapture -l` and the
 /// SkyLight path never include the pointer either.
+/// Compute the display-relative source rect when the window lies completely
+/// inside one display. Returns None when spanning displays or non-positive size.
+pub(super) fn display_relative_source_rect(
+    window: (f64, f64, f64, f64),
+    displays: &[(f64, f64, f64, f64)],
+) -> Option<(usize, screencapturekit::cg::CGRect)> {
+    let (wx, wy, ww, wh) = window;
+    if !wx.is_finite()
+        || !wy.is_finite()
+        || !ww.is_finite()
+        || !wh.is_finite()
+        || ww <= 0.0
+        || wh <= 0.0
+    {
+        return None;
+    }
+    let wx2 = wx + ww;
+    let wy2 = wy + wh;
+    for (idx, &(dx, dy, dw, dh)) in displays.iter().enumerate() {
+        if dw <= 0.0 || dh <= 0.0 {
+            continue;
+        }
+        if wx >= dx && wy >= dy && wx2 <= dx + dw && wy2 <= dy + dh {
+            return Some((
+                idx,
+                screencapturekit::cg::CGRect::new(wx - dx, wy - dy, ww, wh),
+            ));
+        }
+    }
+    None
+}
+
+/// Prefer a display-scoped filter including only the target window cropped to
+/// its exact frame via source_rect. Unlike SCContentFilter::with_window, this
+/// never pulls protruding attached child windows (such as macOS Writing Tools
+/// affordances or popovers) into the captured frame, which otherwise shrink and
+/// offset the image inside width x height and break pixel coordinate mapping.
+pub(super) fn single_window_filter_and_source_rect(
+    content: &screencapturekit::prelude::SCShareableContent,
+    window: &screencapturekit::prelude::SCWindow,
+) -> (
+    screencapturekit::prelude::SCContentFilter,
+    Option<screencapturekit::cg::CGRect>,
+) {
+    use screencapturekit::prelude::SCContentFilter;
+
+    let frame = window.frame();
+    let displays = content.displays();
+    let display_rects: Vec<(f64, f64, f64, f64)> = displays
+        .iter()
+        .map(|d| {
+            let f = d.frame();
+            (f.origin.x, f.origin.y, f.size.width, f.size.height)
+        })
+        .collect();
+    if let Some((idx, rect)) = display_relative_source_rect(
+        (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height),
+        &display_rects,
+    ) {
+        let filter = SCContentFilter::create()
+            .with_display(&displays[idx])
+            .with_including_windows(&[window])
+            .build();
+        return (filter, Some(rect));
+    }
+    (SCContentFilter::create().with_window(window).build(), None)
+}
+
 fn window_capture_config(
     out_w: u32,
     out_h: u32,
+    source_rect: Option<screencapturekit::cg::CGRect>,
 ) -> screencapturekit::prelude::SCStreamConfiguration {
-    screencapturekit::prelude::SCStreamConfiguration::new()
+    let config = screencapturekit::prelude::SCStreamConfiguration::new()
         .with_width(out_w)
         .with_height(out_h)
         .with_shows_cursor(false)
+        .with_ignores_shadows_single_window(true)
+        .with_ignores_shadows_display(true);
+    match source_rect {
+        Some(rect) => config.with_source_rect(rect),
+        None => config,
+    }
 }
 
 /// Single-frame capture from an existing plan, kept as raw RGBA pixels.
@@ -1378,7 +1454,7 @@ mod tests {
     /// still sized like the window, so clicks aimed from it missed by ~37 px.
     #[test]
     fn window_capture_config_leaves_the_pointer_out_at_the_planned_size() {
-        let config = window_capture_config(1240, 900);
+        let config = window_capture_config(1240, 900, None);
         assert!(!config.shows_cursor());
         assert_eq!((config.width(), config.height()), (1240, 900));
     }
@@ -1978,6 +2054,26 @@ mod tests {
         release_tx.send(()).unwrap();
         assert_eq!(first.join().unwrap().unwrap(), 1);
         assert_eq!(*GATE.lock(), NativeCaptureState::Idle);
+    }
+
+    #[test]
+    fn display_relative_source_rect_crops_window_on_primary_and_secondary_displays() {
+        let displays = [
+            (0.0, 0.0, 1728.0, 1117.0),
+            (1728.0, -200.0, 2560.0, 1440.0),
+        ];
+        let (idx0, r0) =
+            display_relative_source_rect((214.0, 112.0, 586.0, 488.0), &displays).unwrap();
+        assert_eq!(idx0, 0);
+        assert_eq!((r0.origin.x, r0.origin.y, r0.size.width, r0.size.height), (214.0, 112.0, 586.0, 488.0));
+
+        let (idx1, r1) =
+            display_relative_source_rect((1928.0, 0.0, 800.0, 600.0), &displays).unwrap();
+        assert_eq!(idx1, 1);
+        assert_eq!((r1.origin.x, r1.origin.y, r1.size.width, r1.size.height), (200.0, 200.0, 800.0, 600.0));
+
+        assert!(display_relative_source_rect((1500.0, 100.0, 500.0, 400.0), &displays).is_none());
+        assert!(display_relative_source_rect((100.0, 100.0, 0.0, 400.0), &displays).is_none());
     }
 
     #[test]
