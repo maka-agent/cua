@@ -156,6 +156,8 @@ pub struct RenderStateCore {
     semantic_cue: bool,
     /// Decoded installed or embedded theme.
     pub theme: Option<Arc<CompiledTheme>>,
+    /// Cached conservative display-point radius for `theme`, keyed by Arc ptr.
+    theme_radius_cache: Option<(usize, f64)>,
     /// Non-fatal launch-time fallback reason, if an installed theme failed.
     pub theme_fallback: Option<String>,
     /// User-controlled visibility.
@@ -230,6 +232,9 @@ impl RenderStateCore {
             motion,
             visual,
             semantic_cue: false,
+            theme_radius_cache: theme
+                .as_ref()
+                .map(|t| (Arc::as_ptr(t) as usize, t.max_radius_pt())),
             theme,
             theme_fallback,
             pos: (0.0, 0.0),
@@ -368,6 +373,20 @@ impl RenderStateCore {
     /// waits for a glide nobody can see (#4276).
     pub fn animates(&self) -> bool {
         self.cfg.enabled && self.visible && self.placed
+    }
+
+    /// Conservative maximum display-point radius of the active theme around its tip.
+    pub fn theme_radius_pt(&self) -> f64 {
+        let Some(theme) = self.theme.as_ref() else {
+            return 0.0;
+        };
+        let ptr = Arc::as_ptr(theme) as usize;
+        if let Some((cached_ptr, radius)) = self.theme_radius_cache {
+            if cached_ptr == ptr {
+                return radius;
+            }
+        }
+        theme.max_radius_pt()
     }
 
     /// Whether a revealed cursor keeps changing pixels while it rests.
@@ -1115,6 +1134,9 @@ impl RenderStateCore {
             } => {
                 match crate::resolve_theme_selection(&theme_id) {
                     Ok(theme) => {
+                        self.theme_radius_cache = theme
+                            .as_ref()
+                            .map(|t| (Arc::as_ptr(t) as usize, t.max_radius_pt()));
                         self.theme = theme;
                         self.theme_fallback = None;
                         self.cfg.theme_id = theme_id;

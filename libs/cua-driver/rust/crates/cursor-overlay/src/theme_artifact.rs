@@ -129,6 +129,52 @@ impl CompiledTheme {
     pub fn animation_for_action(&self, action: CursorAction) -> Option<&CompiledAnimation> {
         self.actions.get(action.as_str())
     }
+
+    /// Conservative maximum radius in logical display points from the cursor tip
+    /// (`hotspot`) across all animations, frames, rotations, and float offsets.
+    pub fn max_radius_pt(&self) -> f64 {
+        let scale = f64::from(crate::theme::DISPLAY_SIZE / crate::theme::CANVAS_SIZE);
+        let hx = f32::from(self.hotspot[0]);
+        let hy = f32::from(self.hotspot[1]);
+        let mut max_r: f64 = 0.0;
+        for animation in self.actions.values() {
+            for frame in &animation.frames {
+                for command in &frame.commands {
+                    let mut builder = PathBuilder::new();
+                    for geometry in &command.geometries {
+                        append_geometry(&mut builder, geometry);
+                    }
+                    let Some(path) = builder.finish() else {
+                        continue;
+                    };
+                    let xform = compiled_transform(command.transform).post_translate(-hx, -hy);
+                    let Some(transformed) = path.transform(xform) else {
+                        continue;
+                    };
+                    let b = transformed.bounds();
+                    let cmd_scale = command.transform.scale[0]
+                        .abs()
+                        .max(command.transform.scale[1].abs());
+                    // Account for stroke half-width * default miter limit (4.0).
+                    let stroke_pad = command
+                        .stroke
+                        .map_or(0.0, |s| f64::from(s.width) * f64::from(cmd_scale) * 2.0);
+                    for (cx, cy) in [
+                        (f64::from(b.left()), f64::from(b.top())),
+                        (f64::from(b.right()), f64::from(b.top())),
+                        (f64::from(b.left()), f64::from(b.bottom())),
+                        (f64::from(b.right()), f64::from(b.bottom())),
+                    ] {
+                        if cx.is_finite() && cy.is_finite() {
+                            max_r = max_r.max(cx.hypot(cy) + stroke_pad);
+                        }
+                    }
+                }
+            }
+        }
+        // Convert canvas units to display points and add margin for resting float & AA.
+        (max_r * scale + 12.0).ceil()
+    }
 }
 
 fn valid_theme_id(value: &str) -> bool {

@@ -65,6 +65,11 @@ fn arrival_register(key: CursorKey, tx: tokio::sync::oneshot::Sender<()>) {
 
 /// Drop a removed session's waiter; the dropped sender releases its await.
 fn arrival_cancel(key: &CursorKey) {
+    if let Ok(mut slot) = PENDING_FRAME.lock() {
+        if let Some((_, arrivals, _)) = slot.as_mut() {
+            arrivals.retain(|(pending, _)| pending != key);
+        }
+    }
     PENDING_PRESENTATIONS
         .lock()
         .unwrap()
@@ -85,6 +90,9 @@ enum MacMsg {
 static TOPOLOGY: AtomicU64 = AtomicU64::new(0);
 static RECONCILING: AtomicBool = AtomicBool::new(false);
 static PENDING_PRESENTATIONS: Mutex<Vec<CursorArrival>> = Mutex::new(Vec::new());
+// Single coalesced main-queue frame slot so the 60fps render thread can never
+// build an unbounded CATransaction::flush() backlog on _dispatch_main_q.
+static PENDING_FRAME: Mutex<Option<LayerContentsPayload>> = Mutex::new(None);
 
 static CMD_TX: OnceLock<std::sync::mpsc::SyncSender<MacMsg>> = OnceLock::new();
 // Single-consumer slot; receiver is moved into run_on_main_thread().
@@ -233,7 +241,10 @@ fn paint_bounds_for(map: &RenderMap, surface: &Surface) -> Option<[f64; 4]> {
             .as_ref()
             .is_some_and(|theme| theme.id != cursor_overlay::DEFAULT_THEME_ID)
         {
-            add([ox, oy, ox + w, oy + h]);
+            let r = core.theme_radius_pt().max(CURSOR_TILE_MARGIN);
+            let (tip_x, tip_y) =
+                cursor_overlay::pointer_for_anchor(core.pos.0, core.pos.1, core.heading);
+            add([tip_x - r, tip_y - r, tip_x + r, tip_y + r]);
         }
         add([
             core.pos.0 - CURSOR_TILE_MARGIN,
@@ -1261,6 +1272,29 @@ fn release_layer_images(layers: Vec<LayerContents>) {
     }
 }
 
+/// Coalesce a rendered frame into the single main-queue slot, freeing any
+/// superseded images and preserving all arrival waiters. Returns true when a
+/// new main-queue callback must be scheduled.
+fn enqueue_pending_frame(
+    slot: &Mutex<Option<LayerContentsPayload>>,
+    next: LayerContentsPayload,
+) -> bool {
+    let mut guard = slot.lock().unwrap();
+    match guard.take() {
+        Some((old_layers, mut old_arrivals, _old_gen)) => {
+            release_layer_images(old_layers);
+            let (new_layers, new_arrivals, new_gen) = next;
+            old_arrivals.extend(new_arrivals);
+            *guard = Some((new_layers, old_arrivals, new_gen));
+            false
+        }
+        None => {
+            *guard = Some(next);
+            true
+        }
+    }
+}
+
 /// Prepare a frame for the main queue. An empty tile clears that display.
 fn dispatch_set_layer_contents(
     tiles: Vec<(usize, Option<PaintTile>)>,
@@ -1288,7 +1322,10 @@ fn dispatch_set_layer_contents(
             scale,
         });
     }
-    let payload: Box<LayerContentsPayload> = Box::new((layers, arrivals, generation));
+    let should_dispatch = enqueue_pending_frame(&PENDING_FRAME, (layers, arrivals, generation));
+    if !should_dispatch {
+        return;
+    }
 
     // GCD symbols from libdispatch (part of the macOS system library stubs).
     // `dispatch_get_main_queue()` is an inline C function; the underlying
@@ -1306,22 +1343,30 @@ fn dispatch_set_layer_contents(
         );
     }
 
-    unsafe extern "C" fn set_contents_cb(ctx: *mut c_void) {
+    unsafe extern "C" fn set_contents_cb(_ctx: *mut c_void) {
         use objc2::runtime::AnyObject;
         use objc2::{class, msg_send};
         use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-        let (layers, mut arrivals, generation) = *Box::from_raw(ctx.cast::<LayerContentsPayload>());
+        let Some((layers, mut arrivals, generation)) = PENDING_FRAME.lock().unwrap().take() else {
+            return;
+        };
         let stale = generation != TOPOLOGY.load(Ordering::Acquire);
-        if stale || layers.is_empty() {
+        if stale {
             PENDING_PRESENTATIONS.lock().unwrap().extend(arrivals);
             release_layer_images(layers);
-            if stale {
-                request_redraw();
-            }
+            request_redraw();
             return;
         }
         arrivals.extend(PENDING_PRESENTATIONS.lock().unwrap().drain(..));
+        if layers.is_empty() {
+            // No active display surfaces exist for the current topology; release
+            // arrival waiters instead of stranding them until caller timeout.
+            for (_, arrival) in arrivals {
+                let _ = arrival.send(());
+            }
+            return;
+        }
         let _: () = msg_send![class!(CATransaction), begin];
         let _: () = msg_send![class!(CATransaction), setDisableActions: true];
         for contents in &layers {
@@ -1355,11 +1400,7 @@ fn dispatch_set_layer_contents(
     unsafe {
         // &_dispatch_main_q is the queue pointer (same as dispatch_get_main_queue()).
         let main_queue = &raw const _dispatch_main_q as *const c_void;
-        dispatch_async_f(
-            main_queue,
-            Box::into_raw(payload) as *mut c_void,
-            set_contents_cb,
-        );
+        dispatch_async_f(main_queue, std::ptr::null_mut(), set_contents_cb);
     }
 }
 
@@ -1469,7 +1510,7 @@ fn dispatch_pin_above(win_ptr: usize, target_wid: u64, generation: u64) {
         }
     }
 
-    let windows = crate::windows::visible_windows();
+    let windows = crate::windows::visible_windows_without_spaces();
     let raise_front =
         target_is_frontmost_visible_window(target_wid, crate::apps::frontmost_pid(), &windows);
     let payload = Box::new((win_ptr, target_wid, raise_front, generation));
@@ -2110,16 +2151,86 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_theme_paints_the_whole_screen() {
+    fn custom_theme_bounds_cover_geometry_without_full_screen_overpaint() {
         let mut map = empty_map();
         placed(&mut map, "sessA");
-        map.platform.surfaces[0].frame = ScreenFrame::new(0.0, 0.0, 400.0, 300.0);
-        assert_ne!(paint_bounds(&map), Some([0.0, 0.0, 400.0, 300.0]));
+        map.platform.surfaces[0].frame = ScreenFrame::new(0.0, 0.0, 1440.0, 900.0);
 
-        let mut theme = (*cursor_overlay::embedded_default_theme()).clone();
-        theme.id = "com.example.custom".into();
-        map.cursors.get_mut("sessA").unwrap().core.theme = Some(std::sync::Arc::new(theme));
-        assert_eq!(paint_bounds(&map), Some([0.0, 0.0, 400.0, 300.0]));
+        let mut compact = (*cursor_overlay::embedded_default_theme()).clone();
+        compact.id = "com.example.compact".into();
+        map.cursors.get_mut("sessA").unwrap().core.theme = Some(std::sync::Arc::new(compact));
+        let bounds = paint_bounds(&map).expect("compact custom theme paints");
+        assert_ne!(bounds, [0.0, 0.0, 1440.0, 900.0]);
+        assert!(bounds[2] - bounds[0] < 350.0, "tile width stayed compact: {bounds:?}");
+        assert!(bounds[3] - bounds[1] < 350.0, "tile height stayed compact: {bounds:?}");
+        assert_tile_matches_full_screen(&map);
+
+        let mut wide = (*cursor_overlay::embedded_default_theme()).clone();
+        wide.id = "com.example.wide".into();
+        if let Some(anim) = wide.actions.get_mut("idle") {
+            if let Some(frame) = anim.frames.first_mut() {
+                frame.commands.push(cursor_overlay::CompiledDrawCommand {
+                    geometries: vec![cursor_overlay::CompiledGeometry::Rectangle {
+                        center: [2000.0, 2000.0],
+                        size: [100.0, 100.0],
+                        roundness: 0.0,
+                    }],
+                    transform: cursor_overlay::CompiledTransform::default(),
+                    opacity: 1.0,
+                    fill: Some([255, 0, 0, 255]),
+                    stroke: None,
+                });
+            }
+        }
+        map.cursors.get_mut("sessA").unwrap().core.theme = Some(std::sync::Arc::new(wide));
+        let wide_bounds = paint_bounds(&map).expect("wide custom theme paints");
+        assert!(wide_bounds[2] - wide_bounds[0] > 800.0, "wide theme expanded bounds: {wide_bounds:?}");
+        assert_tile_matches_full_screen(&map);
+    }
+
+    #[test]
+    fn pending_frame_coalescing_preserves_all_arrivals() {
+        let slot: Mutex<Option<LayerContentsPayload>> = Mutex::new(None);
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+
+        assert!(enqueue_pending_frame(
+            &slot,
+            (
+                vec![LayerContents {
+                    layer: 1,
+                    image: 0,
+                    frame: [0.0; 4],
+                    scale: 2.0,
+                }],
+                vec![("a".into(), tx1)],
+                1,
+            ),
+        ));
+        assert!(!enqueue_pending_frame(
+            &slot,
+            (
+                vec![LayerContents {
+                    layer: 2,
+                    image: 0,
+                    frame: [1.0; 4],
+                    scale: 2.0,
+                }],
+                vec![("b".into(), tx2)],
+                2,
+            ),
+        ));
+
+        let (layers, arrivals, generation) = slot.lock().unwrap().take().unwrap();
+        assert_eq!(generation, 2);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].layer, 2);
+        assert_eq!(arrivals.len(), 2);
+        for (_, tx) in arrivals {
+            let _ = tx.send(());
+        }
+        assert!(rx1.try_recv().is_ok());
+        assert!(rx2.try_recv().is_ok());
     }
 
     #[test]
