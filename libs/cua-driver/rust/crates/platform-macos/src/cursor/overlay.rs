@@ -749,13 +749,15 @@ async fn animate_cursor_to_target_presented(
     // should-animate check passes on the first action just like later ones.
     seed_start_if_unplaced(&key, x, y);
 
-    // An absent, disabled, or off-workspace cursor cannot paint and must not wait.
+    // An absent or disabled cursor never animates. Pin-dependent off-workspace
+    // suppression is decided on the render thread in FIFO command order so a
+    // freshly queued PinAbove(visible_window) is applied before this MoveTo.
     let should_animate = {
         let guard = RENDER.lock().unwrap();
         guard
             .as_ref()
             .and_then(|m| m.cursors.get(&key))
-            .is_some_and(cursor_can_paint)
+            .is_some_and(|rs| rs.core.animates())
     };
     if !should_animate {
         return false;
@@ -1573,10 +1575,12 @@ enum FramePresentation {
 }
 
 /// Decide which arrival waiters a main-queue frame may acknowledge after
-/// flushing. Only waiters whose `(key, move_seq)` was actually painted into
-/// this current-generation frame are acknowledged; unpainted, stale, or
-/// zero-surface arrivals stay deferred with a generation fence so neither an
-/// older callback nor another cursor's pixels can falsely release them.
+/// flushing. Stale or zero-surface frames defer waiters with a generation fence
+/// until a newer-topology frame renders. Once a current-generation frame with
+/// live surfaces renders, waiters whose `(key, move_seq)` hotspot is painted on
+/// a surface are acknowledged, while waiters still unpainted on all current
+/// surfaces (e.g. off-display destination or clear frame) are dropped so callers
+/// receive a terminal non-presentation result instead of waiting indefinitely.
 fn select_presented_arrivals(
     pending: &mut Vec<DeferredArrival>,
     mut arrivals: Vec<CursorArrival>,
@@ -1599,38 +1603,24 @@ fn select_presented_arrivals(
     }
 
     let mut ready_arrivals = Vec::new();
-    let mut unpainted_arrivals = Vec::new();
     for arrival in arrivals {
         if painted_keys.get(&arrival.key) == Some(&arrival.move_seq) {
             ready_arrivals.push(arrival);
-        } else {
-            unpainted_arrivals.push(arrival);
         }
+        // Unpainted on this current-generation frame with live surfaces: drop
+        // the sender to report terminal non-presentation.
     }
 
-    let mut still_pending = Vec::with_capacity(pending.len() + unpainted_arrivals.len());
+    let mut still_pending = Vec::with_capacity(pending.len());
     for deferred in pending.drain(..) {
-        match painted_keys.get(&deferred.arrival.key) {
-            Some(&painted_seq)
-                if generation >= deferred.min_generation
-                    && painted_seq == deferred.arrival.move_seq =>
-            {
-                ready_arrivals.push(deferred.arrival);
-            }
-            Some(&painted_seq) if painted_seq > deferred.arrival.move_seq => {
-                // A newer move for this cursor already painted; drop the superseded waiter.
-            }
-            _ => still_pending.push(deferred),
+        if generation < deferred.min_generation {
+            still_pending.push(deferred);
+        } else if painted_keys.get(&deferred.arrival.key) == Some(&deferred.arrival.move_seq) {
+            ready_arrivals.push(deferred.arrival);
         }
+        // Otherwise a current-generation frame at/after min_generation finished
+        // without painting this movement: drop the sender as non-presented.
     }
-    still_pending.extend(
-        unpainted_arrivals
-            .into_iter()
-            .map(|arrival| DeferredArrival {
-                arrival,
-                min_generation: generation,
-            }),
-    );
     *pending = still_pending;
 
     FramePresentation::Present { ready_arrivals }
@@ -1983,8 +1973,11 @@ mod tests {
     /// A cursor turned off with `set_agent_cursor_enabled(false)` after it was
     /// shown never registers a glide waiter, so the action does not wait for
     /// an arrival the hidden cursor never reports (#4276).
+    static CMD_RX_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_cursor_turned_off_at_runtime_registers_no_glide_wait() {
+        let _serial = CMD_RX_TEST_LOCK.lock().unwrap();
         init(CursorConfig {
             enabled: true,
             ..CursorConfig::default()
@@ -2809,16 +2802,18 @@ mod tests {
     #[test]
     fn presentation_acknowledges_only_matching_painted_key_and_generation() {
         let mut pending: Vec<DeferredArrival> = Vec::new();
-        let (tx_a, mut rx_a) = tokio::sync::oneshot::channel();
+        let (tx_clear, mut rx_clear) = tokio::sync::oneshot::channel();
+        let (tx_off_display, mut rx_off_display) = tokio::sync::oneshot::channel();
         let (tx_b, mut rx_b) = tokio::sync::oneshot::channel();
 
-        // 1. A clear frame (empty painted_keys) must NOT acknowledge its own arrivals.
+        // 1. A clear frame on a current topology terminates its own arrival as
+        //    not-presented (Closed) rather than falsely acknowledging or hanging.
         match select_presented_arrivals(
             &mut pending,
             vec![CursorArrival {
-                key: "sessA".into(),
+                key: "sessClear".into(),
                 move_seq: 1,
-                tx: tx_a,
+                tx: tx_clear,
             }],
             &HashMap::new(),
             1,
@@ -2833,16 +2828,28 @@ mod tests {
             }
             FramePresentation::Defer { .. } => panic!("non-stale frame with layers should present"),
         }
-        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            rx_clear.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(pending.is_empty());
 
-        // 2. Another cursor's pixels (sessB) must NOT release sessA's deferred waiter.
+        // 2. Another cursor's pixels (sessB) acknowledge sessB while terminating an
+        //    off-display cursor (sessOff) as non-presented instead of hanging.
         match select_presented_arrivals(
             &mut pending,
-            vec![CursorArrival {
-                key: "sessB".into(),
-                move_seq: 1,
-                tx: tx_b,
-            }],
+            vec![
+                CursorArrival {
+                    key: "sessOff".into(),
+                    move_seq: 1,
+                    tx: tx_off_display,
+                },
+                CursorArrival {
+                    key: "sessB".into(),
+                    move_seq: 1,
+                    tx: tx_b,
+                },
+            ],
             &HashMap::from([("sessB".into(), 1)]),
             1,
             1,
@@ -2857,22 +2864,31 @@ mod tests {
         }
         assert!(rx_b.try_recv().is_ok());
         assert!(matches!(
-            rx_a.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            rx_off_display.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
         ));
-        assert_eq!(pending.len(), 1);
+        assert!(pending.is_empty());
 
         // 3. A stale frame defers with min_generation = current_generation (2);
-        //    an older generation (1) callback cannot drain it even if painted_keys matches.
-        let (tx_stale, mut rx_stale) = tokio::sync::oneshot::channel();
+        //    an older generation (1) callback cannot drain or drop it even if
+        //    painted_keys matches.
+        let (tx_stale_ok, mut rx_stale_ok) = tokio::sync::oneshot::channel();
+        let (tx_stale_gone, mut rx_stale_gone) = tokio::sync::oneshot::channel();
         match select_presented_arrivals(
             &mut pending,
-            vec![CursorArrival {
-                key: "sessC".into(),
-                move_seq: 1,
-                tx: tx_stale,
-            }],
-            &HashMap::from([("sessC".into(), 1)]),
+            vec![
+                CursorArrival {
+                    key: "sessC".into(),
+                    move_seq: 1,
+                    tx: tx_stale_ok,
+                },
+                CursorArrival {
+                    key: "sessGone".into(),
+                    move_seq: 1,
+                    tx: tx_stale_gone,
+                },
+            ],
+            &HashMap::from([("sessC".into(), 1), ("sessGone".into(), 1)]),
             1,
             2,
             true,
@@ -2897,30 +2913,103 @@ mod tests {
             FramePresentation::Defer { .. } => panic!("expected present"),
         }
         assert!(matches!(
-            rx_stale.try_recv(),
+            rx_stale_ok.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            rx_stale_gone.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
 
-        // 4. Generation 2 painting sessA(seq=1) and sessC(seq=1) acknowledges both.
+        // 4. Generation 2 painting only sessC(seq=1) acknowledges sessC and
+        //    terminates sessGone (whose display disappeared) as Closed.
         match select_presented_arrivals(
             &mut pending,
             vec![],
-            &HashMap::from([("sessA".into(), 1), ("sessC".into(), 1)]),
+            &HashMap::from([("sessC".into(), 1)]),
             2,
             2,
             true,
         ) {
             FramePresentation::Present { ready_arrivals } => {
-                assert_eq!(ready_arrivals.len(), 2);
-                for arrival in ready_arrivals {
-                    let _ = arrival.tx.send(());
-                }
+                assert_eq!(ready_arrivals.len(), 1);
+                assert_eq!(ready_arrivals[0].key, "sessC");
+                let _ = ready_arrivals.into_iter().next().unwrap().tx.send(());
             }
             FramePresentation::Defer { .. } => panic!("expected present"),
         }
-        assert!(rx_a.try_recv().is_ok());
-        assert!(rx_stale.try_recv().is_ok());
+        assert!(rx_stale_ok.try_recv().is_ok());
+        assert!(matches!(
+            rx_stale_gone.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn move_after_off_workspace_still_queues_so_preceding_unpin_applies_first() {
+        let _serial = CMD_RX_TEST_LOCK.lock().unwrap();
+        init(CursorConfig {
+            enabled: true,
+            ..CursorConfig::default()
+        });
+        let key = "session-off-space-repin";
+        let drain_msgs = || {
+            let mut msgs = Vec::new();
+            let guard = CMD_RX_CELL.lock().unwrap();
+            if let Some(rx) = guard.as_ref() {
+                while let Ok(msg) = rx.try_recv() {
+                    msgs.push(msg);
+                }
+            }
+            msgs
+        };
+        drain_msgs();
+
+        let rt = runtime();
+        // Seed and mark the cursor currently off-workspace (e.g. previous pin).
+        rt.block_on(animate_cursor_to(key.to_owned(), 100.0, 100.0));
+        let _ = drain_msgs();
+        {
+            let mut guard = RENDER.lock().unwrap();
+            let map = guard.as_mut().unwrap();
+            map.cursors
+                .get_mut(key)
+                .unwrap()
+                .core
+                .pinned_target_off_workspace = true;
+        }
+
+        // Caller queues PinAbove(visible_window) then immediately moves.
+        // The move must still be queued so the render thread applies them in FIFO order.
+        send_command(key.to_owned(), OverlayCommand::PinAbove(0));
+        let presented = rt.block_on(animate_cursor_to_presented(key.to_owned(), 200.0, 200.0));
+        assert!(!presented, "render loop is not running in unit test");
+        let queued = drain_msgs();
+        let mut saw_pin = false;
+        let mut saw_move = false;
+        for msg in queued {
+            match &msg {
+                MacMsg::Overlay(OverlayMsg::Cmd(KeyedOverlayCommand {
+                    key: msg_key,
+                    cmd: OverlayCommand::PinAbove(0),
+                })) if msg_key == key => {
+                    saw_pin = true;
+                }
+                MacMsg::MoveWithArrival { key: msg_key, .. } if msg_key == key => {
+                    assert!(
+                        saw_pin,
+                        "PinAbove must precede MoveWithArrival in FIFO order"
+                    );
+                    saw_move = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_move,
+            "move must be queued even while stale pinned_target_off_workspace is true"
+        );
     }
 
     #[test]
