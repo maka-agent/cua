@@ -51,10 +51,26 @@ use cursor_overlay::{
 // newer move's waiter and only a frame that actually paints `(key, move_seq)`
 // can acknowledge presentation.
 
+/// Outcome of awaiting an overlay cursor movement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrivalOutcome {
+    /// The movement was queued and its arrival frame presented with the
+    /// hotspot on a live display surface.
+    Presented,
+    /// No overlay was requested for this cursor/session (empty key,
+    /// human-origin session, cursor disabled at launch/runtime, or overlay
+    /// render loop not running).
+    NotApplicable,
+    /// An enabled cursor move failed to present (command channel full,
+    /// destination off-display, pinned target on another Space, or cancelled
+    /// before presentation).
+    NotPresented,
+}
+
 struct CursorArrival {
     key: CursorKey,
     move_seq: u64,
-    tx: tokio::sync::oneshot::Sender<()>,
+    tx: tokio::sync::oneshot::Sender<ArrivalOutcome>,
 }
 
 struct DeferredArrival {
@@ -62,20 +78,45 @@ struct DeferredArrival {
     min_generation: u64,
 }
 
-fn cancel_deferred_arrivals(key: &CursorKey) {
-    if let Ok(mut pending) = PENDING_PRESENTATIONS.lock() {
-        pending.retain(|deferred| &deferred.arrival.key != key);
+fn resolve_waiter(
+    tx: tokio::sync::oneshot::Sender<ArrivalOutcome>,
+    outcome: Option<ArrivalOutcome>,
+) {
+    if let Some(outcome) = outcome {
+        let _ = tx.send(outcome);
     }
 }
 
-/// Drop a removed, disabled, or suppressed session's queued/deferred arrival waiters.
-fn arrival_cancel(key: &CursorKey) {
+fn cancel_deferred_arrivals(key: &CursorKey, outcome: Option<ArrivalOutcome>) {
+    if let Ok(mut pending) = PENDING_PRESENTATIONS.lock() {
+        let mut kept = Vec::with_capacity(pending.len());
+        for deferred in pending.drain(..) {
+            if &deferred.arrival.key == key {
+                resolve_waiter(deferred.arrival.tx, outcome);
+            } else {
+                kept.push(deferred);
+            }
+        }
+        *pending = kept;
+    }
+}
+
+/// Resolve a removed, disabled, or suppressed session's queued/deferred arrival waiters.
+fn finish_cursor_arrivals(key: &CursorKey, outcome: Option<ArrivalOutcome>) {
     if let Ok(mut queue) = PENDING_FRAMES.lock() {
         for frame in queue.frames.iter_mut() {
-            frame.arrivals.retain(|pending| &pending.key != key);
+            let mut kept = Vec::with_capacity(frame.arrivals.len());
+            for pending in frame.arrivals.drain(..) {
+                if &pending.key == key {
+                    resolve_waiter(pending.tx, outcome);
+                } else {
+                    kept.push(pending);
+                }
+            }
+            frame.arrivals = kept;
         }
     }
-    cancel_deferred_arrivals(key);
+    cancel_deferred_arrivals(key, outcome);
 }
 
 // ── Global overlay state ──────────────────────────────────────────────────
@@ -85,7 +126,7 @@ enum MacMsg {
     MoveWithArrival {
         key: CursorKey,
         cmd: OverlayCommand,
-        arrival: tokio::sync::oneshot::Sender<()>,
+        arrival: tokio::sync::oneshot::Sender<ArrivalOutcome>,
     },
     Redraw,
 }
@@ -435,8 +476,10 @@ fn cursor_can_paint(rs: &RenderState) -> bool {
     rs.core.animates() && !rs.core.pinned_target_off_workspace
 }
 
-/// Drain one message into the shared map, binding move waiters and releasing
-/// superseded/removed/suppressed waiters. Returns the commanded key for z-order pinning.
+/// Drain one message into the shared map, deciding runtime enablement and
+/// pin-dependent eligibility in FIFO command order and releasing superseded,
+/// removed, disabled, or off-workspace waiters. Returns the commanded key for
+/// z-order pinning.
 fn apply_mac_msg(map: &mut RenderMap, msg: MacMsg) -> Option<CursorKey> {
     match msg {
         MacMsg::Redraw => None,
@@ -451,7 +494,11 @@ fn apply_mac_msg(map: &mut RenderMap, msg: MacMsg) -> Option<CursorKey> {
             );
             if let Some(applied_key) = applied.as_ref() {
                 if let Some(rs) = map.cursors.get_mut(applied_key) {
-                    if cursor_can_paint(rs) && !arrival.is_closed() {
+                    if !rs.core.animates() {
+                        let _ = arrival.send(ArrivalOutcome::NotApplicable);
+                    } else if rs.core.pinned_target_off_workspace {
+                        let _ = arrival.send(ArrivalOutcome::NotPresented);
+                    } else if !arrival.is_closed() {
                         rs.arrival_tx = Some((rs.move_seq, arrival));
                     }
                 }
@@ -471,22 +518,33 @@ fn apply_msg(map: &mut RenderMap, msg: OverlayMsg) -> Option<CursorKey> {
     );
     let outcome = map.apply_msg(msg);
     if let MsgOutcome::Removed { key, .. } = &outcome {
-        arrival_cancel(key);
+        finish_cursor_arrivals(key, None);
     }
     let applied = outcome.applied_key().cloned();
     if let Some(key) = applied.as_ref() {
-        let can_paint = map.cursors.get(key).is_some_and(cursor_can_paint);
+        let state_flags = map
+            .cursors
+            .get(key)
+            .map(|rs| (rs.core.animates(), rs.core.pinned_target_off_workspace));
         if starts_move {
             if let Some(rs) = map.cursors.get_mut(key) {
                 rs.move_seq = rs.move_seq.wrapping_add(1);
                 rs.arrival_tx = None;
             }
-            cancel_deferred_arrivals(key);
-        } else if !can_paint {
-            if let Some(rs) = map.cursors.get_mut(key) {
-                rs.arrival_tx = None;
+            cancel_deferred_arrivals(key, None);
+        } else if let Some((animates, off_workspace)) = state_flags {
+            if !animates {
+                if let Some((_, tx)) = map.cursors.get_mut(key).and_then(|rs| rs.arrival_tx.take())
+                {
+                    let _ = tx.send(ArrivalOutcome::NotApplicable);
+                }
+                finish_cursor_arrivals(key, Some(ArrivalOutcome::NotApplicable));
+            } else if off_workspace {
+                if let Some(rs) = map.cursors.get_mut(key) {
+                    rs.arrival_tx = None;
+                }
+                finish_cursor_arrivals(key, None);
             }
-            arrival_cancel(key);
         }
     }
     applied
@@ -690,15 +748,24 @@ fn seed_start_if_unplaced(key: &CursorKey, target_x: f64, target_y: f64) -> bool
 /// in (it previously snapped silently via `ClickPulse`, invisible on a pure-AX
 /// run).
 pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
-    let _ = animate_cursor_to_target_presented(key, x, y, None).await;
+    let _ = animate_cursor_to_target_outcome(key, x, y, None).await;
+}
+
+/// Animate the overlay cursor to `(x, y)` and report whether it presented, was
+/// intentionally inapplicable (empty/human-origin/disabled/no render loop), or
+/// failed to present.
+pub async fn animate_cursor_to_outcome(key: CursorKey, x: f64, y: f64) -> ArrivalOutcome {
+    animate_cursor_to_target_outcome(key, x, y, None).await
 }
 
 /// Animate the overlay cursor to `(x, y)` and return `true` only when the
 /// movement was queued and its arrival frame actually presented on a current
-/// display surface. Returns `false` when suppressed (disabled, off-workspace),
-/// dropped due to a full command channel, or cancelled before presentation.
+/// display surface.
 pub async fn animate_cursor_to_presented(key: CursorKey, x: f64, y: f64) -> bool {
-    animate_cursor_to_target_presented(key, x, y, None).await
+    matches!(
+        animate_cursor_to_target_outcome(key, x, y, None).await,
+        ArrivalOutcome::Presented
+    )
 }
 
 /// [`animate_cursor_to`] with the targeted element's screen rect
@@ -706,7 +773,7 @@ pub async fn animate_cursor_to_presented(key: CursorKey, x: f64, y: f64) -> bool
 /// Fitts timing and highlight the target. `None` when the action has no
 /// element (pixel coordinates).
 pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
-    let _ = animate_cursor_to_target_presented(key, x, y, target).await;
+    let _ = animate_cursor_to_target_outcome(key, x, y, target).await;
 }
 
 fn try_queue_move_with_arrival(
@@ -715,8 +782,8 @@ fn try_queue_move_with_arrival(
     x: f64,
     y: f64,
     target: Option<[f64; 4]>,
-) -> Option<tokio::sync::oneshot::Receiver<()>> {
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+) -> Option<tokio::sync::oneshot::Receiver<ArrivalOutcome>> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<ArrivalOutcome>();
     cmd_tx
         .try_send(MacMsg::MoveWithArrival {
             key,
@@ -734,49 +801,43 @@ fn try_queue_move_with_arrival(
     Some(rx)
 }
 
-async fn animate_cursor_to_target_presented(
+async fn await_arrival_outcome(
+    rx: tokio::sync::oneshot::Receiver<ArrivalOutcome>,
+    render_loop_running: bool,
+) -> ArrivalOutcome {
+    if !render_loop_running {
+        return ArrivalOutcome::NotApplicable;
+    }
+    rx.await.unwrap_or(ArrivalOutcome::NotPresented)
+}
+
+async fn animate_cursor_to_target_outcome(
     key: CursorKey,
     x: f64,
     y: f64,
     target: Option<[f64; 4]>,
-) -> bool {
-    // Empty key is the explicit no-cursor sentinel → nothing to animate.
+) -> ArrivalOutcome {
+    // Empty or trusted human-origin keys intentionally draw no agent cursor.
     if !draws_cursor(&key) {
-        return false;
+        return ArrivalOutcome::NotApplicable;
     }
     // Seed a sentinel cursor on-screen so the MoveTo below glides instead of
-    // being short-circuited. After this the cursor has a position, so the
-    // should-animate check passes on the first action just like later ones.
+    // being short-circuited. Runtime enablement and Space pin eligibility are
+    // decided on the render thread in strict FIFO order so preceding commands
+    // such as SetEnabled(true) or PinAbove(visible_window) take effect first.
     seed_start_if_unplaced(&key, x, y);
 
-    // An absent or disabled cursor never animates. Pin-dependent off-workspace
-    // suppression is decided on the render thread in FIFO command order so a
-    // freshly queued PinAbove(visible_window) is applied before this MoveTo.
-    let should_animate = {
-        let guard = RENDER.lock().unwrap();
-        guard
-            .as_ref()
-            .and_then(|m| m.cursors.get(&key))
-            .is_some_and(|rs| rs.core.animates())
-    };
-    if !should_animate {
-        return false;
-    }
-
-    // Bind the arrival waiter directly to this MoveTo message so the render
-    // thread attaches it only when consuming this specific movement. If the
-    // channel is unavailable or full, report non-presentation immediately.
     let Some(cmd_tx) = CMD_TX.get() else {
-        return false;
+        return ArrivalOutcome::NotApplicable;
     };
     let Some(rx) = try_queue_move_with_arrival(cmd_tx, key, x, y, target) else {
-        return false;
+        return ArrivalOutcome::NotPresented;
     };
 
     // Active overlays acknowledge only after the current-generation frame has
     // been presented. The owning operation supplies cancellation and its budget;
     // a fixed animation timeout must not permit input before presentation.
-    await_arrival(rx, RENDER_LOOP_RUNNING.load(Ordering::Acquire)).await
+    await_arrival_outcome(rx, RENDER_LOOP_RUNNING.load(Ordering::Acquire)).await
 }
 
 pub(crate) async fn await_arrival(
@@ -866,7 +927,7 @@ struct RenderState {
     /// Monotonic counter bumped on each MoveTo/SnapTo applied to this cursor.
     move_seq: u64,
     /// Arrival waiter bound to the active MoveTo (`(move_seq, sender)`).
-    arrival_tx: Option<(u64, tokio::sync::oneshot::Sender<()>)>,
+    arrival_tx: Option<(u64, tokio::sync::oneshot::Sender<ArrivalOutcome>)>,
 }
 
 impl RenderEntry for RenderState {
@@ -1754,7 +1815,7 @@ fn dispatch_set_layer_contents(
         let _: () = msg_send![class!(CATransaction), flush];
         release_layer_images(layers);
         for arrival in ready_arrivals {
-            let _ = arrival.tx.send(());
+            let _ = arrival.tx.send(ArrivalOutcome::Presented);
         }
     }
 
@@ -1977,37 +2038,115 @@ mod tests {
 
     #[test]
     fn a_cursor_turned_off_at_runtime_registers_no_glide_wait() {
+        let mut map = empty_map();
+        placed(&mut map, "sess-runtime");
+
+        // Disabled cursor resolves immediately as NotApplicable without binding a waiter.
+        apply_msg(
+            &mut map,
+            OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: "sess-runtime".into(),
+                cmd: OverlayCommand::SetEnabled(false),
+            }),
+        );
+        let (tx_off, mut rx_off) = tokio::sync::oneshot::channel();
+        apply_mac_msg(
+            &mut map,
+            MacMsg::MoveWithArrival {
+                key: "sess-runtime".into(),
+                cmd: OverlayCommand::MoveTo {
+                    x: 40.0,
+                    y: 40.0,
+                    end_heading_radians: std::f64::consts::FRAC_PI_4,
+                    target: None,
+                },
+                arrival: tx_off,
+            },
+        );
+        assert_eq!(rx_off.try_recv(), Ok(ArrivalOutcome::NotApplicable));
+        assert!(map.cursors["sess-runtime"].arrival_tx.is_none());
+
+        // Queued SetEnabled(true) followed immediately by MoveWithArrival applies
+        // in FIFO order on the render thread and binds the arrival waiter.
+        apply_msg(
+            &mut map,
+            OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: "sess-runtime".into(),
+                cmd: OverlayCommand::SetEnabled(true),
+            }),
+        );
+        let (tx_on, mut rx_on) = tokio::sync::oneshot::channel();
+        apply_mac_msg(
+            &mut map,
+            MacMsg::MoveWithArrival {
+                key: "sess-runtime".into(),
+                cmd: OverlayCommand::MoveTo {
+                    x: 60.0,
+                    y: 60.0,
+                    end_heading_radians: std::f64::consts::FRAC_PI_4,
+                    target: None,
+                },
+                arrival: tx_on,
+            },
+        );
+        assert!(map.cursors["sess-runtime"].arrival_tx.is_some());
+        assert!(matches!(
+            rx_on.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn enable_followed_by_move_queues_both_in_fifo_order_even_while_disabled() {
         let _serial = CMD_RX_TEST_LOCK.lock().unwrap();
         init(CursorConfig {
             enabled: true,
             ..CursorConfig::default()
         });
-        let drain_move_wait = |key: &str| {
-            let mut saw_wait = false;
+        let key = "session-enable-then-move";
+        let drain_msgs = || {
+            let mut msgs = Vec::new();
             let guard = CMD_RX_CELL.lock().unwrap();
             if let Some(rx) = guard.as_ref() {
                 while let Ok(msg) = rx.try_recv() {
-                    if matches!(&msg, MacMsg::MoveWithArrival { key: msg_key, .. } if msg_key == key)
-                    {
-                        saw_wait = true;
-                    }
+                    msgs.push(msg);
                 }
             }
-            saw_wait
+            msgs
         };
+        drain_msgs();
         let rt = runtime();
-        for (key, enabled) in [("session-runtime-on", true), ("session-runtime-off", false)] {
-            drain_move_wait(key);
-            rt.block_on(animate_cursor_to(key.to_owned(), 240.0, 180.0));
-            assert!(drain_move_wait(key), "{key}: a shown cursor glides");
-            // The render loop applies queued commands; none runs in a test.
+        rt.block_on(animate_cursor_to(key.to_owned(), 100.0, 100.0));
+        let _ = drain_msgs();
+        {
             let mut guard = RENDER.lock().unwrap();
-            let map = guard.as_mut().unwrap();
-            map.apply_command(key.to_owned(), OverlayCommand::SetEnabled(enabled));
-            drop(guard);
-            rt.block_on(animate_cursor_to(key.to_owned(), 300.0, 220.0));
-            assert_eq!(drain_move_wait(key), enabled, "{key}");
+            guard
+                .as_mut()
+                .unwrap()
+                .apply_command(key.to_owned(), OverlayCommand::SetEnabled(false));
         }
+
+        // Caller queues SetEnabled(true) and immediately moves before the render
+        // thread consumes SetEnabled(true). Both must arrive in FIFO order.
+        send_command(key.to_owned(), OverlayCommand::SetEnabled(true));
+        let outcome = rt.block_on(animate_cursor_to_outcome(key.to_owned(), 150.0, 150.0));
+        assert_eq!(outcome, ArrivalOutcome::NotApplicable);
+        let mut saw_enable = false;
+        let mut saw_move = false;
+        for msg in drain_msgs() {
+            match &msg {
+                MacMsg::Overlay(OverlayMsg::Cmd(KeyedOverlayCommand {
+                    key: msg_key,
+                    cmd: OverlayCommand::SetEnabled(true),
+                })) if msg_key == key => saw_enable = true,
+                MacMsg::MoveWithArrival { key: msg_key, .. } if msg_key == key => {
+                    assert!(saw_enable, "SetEnabled(true) must precede MoveWithArrival");
+                    saw_move = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_move, "move must queue behind SetEnabled(true)");
     }
 
     #[test]
@@ -2528,9 +2667,9 @@ mod tests {
         );
         assert_eq!(first.arrivals.len(), 1);
         for arrival in first.arrivals {
-            let _ = arrival.tx.send(());
+            let _ = arrival.tx.send(ArrivalOutcome::Presented);
         }
-        assert!(rx_arrive.try_recv().is_ok());
+        assert_eq!(rx_arrive.try_recv(), Ok(ArrivalOutcome::Presented));
 
         let second = pop_pending_frame(&queue).unwrap();
         assert_eq!(second.layers[0].layer, 3);
@@ -2627,9 +2766,9 @@ mod tests {
         assert_eq!(frame.arrivals.len(), 1);
         assert_eq!(frame.arrivals[0].move_seq, 6);
         for arrival in frame.arrivals {
-            let _ = arrival.tx.send(());
+            let _ = arrival.tx.send(ArrivalOutcome::Presented);
         }
-        assert!(prev_rx.try_recv().is_ok());
+        assert_eq!(prev_rx.try_recv(), Ok(ArrivalOutcome::Presented));
         // The second already-scheduled callback drains cleanly with no extra work.
         assert!(pop_pending_frame(&queue).is_none());
         assert_eq!(queue.lock().unwrap().scheduled_callbacks, 0);
@@ -2664,14 +2803,11 @@ mod tests {
                 arrival: tx_suppressed,
             },
         );
-        // Sender must be dropped immediately (closed) instead of lingering forever.
-        assert!(matches!(
-            rx_suppressed.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
+        // Off-workspace move resolves immediately as NotPresented instead of hanging.
+        assert_eq!(rx_suppressed.try_recv(), Ok(ArrivalOutcome::NotPresented));
         assert!(map.cursors["sessA"].arrival_tx.is_none());
 
-        // When a cursor is visible and then hidden mid-glide, its bound waiter is released.
+        // When a cursor is visible and then disabled mid-glide, its waiter resolves NotApplicable.
         map.cursors
             .get_mut("sessA")
             .unwrap()
@@ -2699,10 +2835,7 @@ mod tests {
                 cmd: OverlayCommand::SetEnabled(false),
             }),
         );
-        assert!(matches!(
-            rx_mid.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
+        assert_eq!(rx_mid.try_recv(), Ok(ArrivalOutcome::NotApplicable));
         assert!(map.cursors["sessA"].arrival_tx.is_none());
     }
 
@@ -2794,9 +2927,9 @@ mod tests {
         assert_eq!(waiters_b.len(), 1);
         assert_eq!(waiters_b[0].move_seq, 2);
         for arrival in waiters_b {
-            let _ = arrival.tx.send(());
+            let _ = arrival.tx.send(ArrivalOutcome::Presented);
         }
-        assert!(rx_b.try_recv().is_ok());
+        assert_eq!(rx_b.try_recv(), Ok(ArrivalOutcome::Presented));
     }
 
     #[test]
@@ -2858,11 +2991,16 @@ mod tests {
             FramePresentation::Present { ready_arrivals } => {
                 assert_eq!(ready_arrivals.len(), 1);
                 assert_eq!(ready_arrivals[0].key, "sessB");
-                let _ = ready_arrivals.into_iter().next().unwrap().tx.send(());
+                let _ = ready_arrivals
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .tx
+                    .send(ArrivalOutcome::Presented);
             }
             FramePresentation::Defer { .. } => panic!("expected present"),
         }
-        assert!(rx_b.try_recv().is_ok());
+        assert_eq!(rx_b.try_recv(), Ok(ArrivalOutcome::Presented));
         assert!(matches!(
             rx_off_display.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
@@ -2934,11 +3072,16 @@ mod tests {
             FramePresentation::Present { ready_arrivals } => {
                 assert_eq!(ready_arrivals.len(), 1);
                 assert_eq!(ready_arrivals[0].key, "sessC");
-                let _ = ready_arrivals.into_iter().next().unwrap().tx.send(());
+                let _ = ready_arrivals
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .tx
+                    .send(ArrivalOutcome::Presented);
             }
             FramePresentation::Defer { .. } => panic!("expected present"),
         }
-        assert!(rx_stale_ok.try_recv().is_ok());
+        assert_eq!(rx_stale_ok.try_recv(), Ok(ArrivalOutcome::Presented));
         assert!(matches!(
             rx_stale_gone.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)

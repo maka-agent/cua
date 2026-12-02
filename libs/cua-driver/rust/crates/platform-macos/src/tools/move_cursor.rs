@@ -201,25 +201,26 @@ impl Tool for MoveCursorTool {
         };
         let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
 
-        // Drive the DRAWN cursor via the same path as click's animation. A raw
-        // `MoveTo` doesn't reliably bring a brand-new session cursor on-screen —
-        // it sits at the off-screen sentinel until a click seeds it, so the
-        // visible cursor wouldn't move (the reported position would, but the
-        // overlay wouldn't). `animate_cursor_to_presented` seeds the sentinel
-        // on-screen then glides in, identical to `click`.
-        if crate::cursor::overlay::render_loop_running() && !cursor_id.is_empty() {
-            if !crate::cursor::overlay::animate_cursor_to_presented(cursor_id.clone(), x, y).await {
-                return ToolResult::error(format!(
-                    "Agent cursor '{cursor_id}' could not be presented at ({x:.1}, {y:.1})."
-                ));
+        // Drive the DRAWN cursor via the same path as click's animation.
+        // Distinguish intentional non-overlay sessions (human-origin, disabled,
+        // empty key) from genuine overlay presentation failures.
+        match crate::cursor::overlay::animate_cursor_to_outcome(cursor_id.clone(), x, y).await {
+            crate::cursor::overlay::ArrivalOutcome::Presented => {
+                self.state.cursor_registry.update_position(&cursor_id, x, y);
+                ToolResult::text(format!(
+                    "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1})."
+                ))
             }
-        } else {
-            crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), x, y).await;
+            crate::cursor::overlay::ArrivalOutcome::NotApplicable => {
+                self.state.cursor_registry.update_position(&cursor_id, x, y);
+                ToolResult::text(format!(
+                    "Agent cursor overlay is not active for '{cursor_id}'; recorded position ({x:.1}, {y:.1})."
+                ))
+            }
+            crate::cursor::overlay::ArrivalOutcome::NotPresented => ToolResult::error(format!(
+                "Agent cursor '{cursor_id}' could not be presented at ({x:.1}, {y:.1})."
+            )),
         }
-        self.state.cursor_registry.update_position(&cursor_id, x, y);
-        ToolResult::text(format!(
-            "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1})."
-        ))
     }
 }
 
@@ -265,36 +266,34 @@ impl MoveCursorTool {
             cursor_id.clone(),
             cursor_overlay::OverlayCommand::PinAbove(wid as u64),
         );
-        if crate::cursor::overlay::render_loop_running() && !cursor_id.is_empty() {
-            if !crate::cursor::overlay::animate_cursor_to_presented(
-                cursor_id.clone(),
-                screen_x,
-                screen_y,
-            )
-            .await
-            {
+        let overlay_drawn = match crate::cursor::overlay::animate_cursor_to_outcome(
+            cursor_id.clone(),
+            screen_x,
+            screen_y,
+        )
+        .await
+        {
+            crate::cursor::overlay::ArrivalOutcome::Presented => true,
+            crate::cursor::overlay::ArrivalOutcome::NotApplicable => false,
+            crate::cursor::overlay::ArrivalOutcome::NotPresented => {
                 return ToolResult::error(format!(
                     "Agent cursor '{cursor_id}' could not be presented over window {wid} at ({x:.0}, {y:.0})."
                 ));
             }
-        } else {
-            crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), screen_x, screen_y).await;
-        }
+        };
+        let move_prefix = window_move_prefix(&cursor_id, wid, x, y, overlay_drawn);
         self.state
             .cursor_registry
             .update_position(&cursor_id, screen_x, screen_y);
         if crate::apps::frontmost_pid() == Some(pid) {
-            return ToolResult::text(format!(
-                "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
-                 pointer did not move."
-            ))
-            .with_structured(serde_json::json!({
-                "scope": "window",
-                "window_id": wid,
-                "screen_point": [screen_x, screen_y],
-                "hover_delivered": false,
-                "effect": "unverifiable"
-            }));
+            return ToolResult::text(format!("{move_prefix}; the real pointer did not move."))
+                .with_structured(serde_json::json!({
+                    "scope": "window",
+                    "window_id": wid,
+                    "screen_point": [screen_x, screen_y],
+                    "hover_delivered": false,
+                    "effect": "unverifiable"
+                }));
         }
         // Background app: try the hover routes that leave the real pointer alone.
         let chromium = tokio::task::spawn_blocking(move || {
@@ -318,7 +317,16 @@ impl MoveCursorTool {
             };
             let revealed = reveal.revealed_new_controls();
             if !revealed && chromium {
-                return browser_hover_result(&cursor_id, pid, wid, x, y, screen_x, screen_y);
+                return browser_hover_result_with_overlay(
+                    &cursor_id,
+                    pid,
+                    wid,
+                    x,
+                    y,
+                    screen_x,
+                    screen_y,
+                    overlay_drawn,
+                );
             }
             let outcome = if revealed {
                 format!(
@@ -336,19 +344,18 @@ impl MoveCursorTool {
                     reveal.role
                 )
             };
-            return ToolResult::text(format!(
-                "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). {outcome}"
-            ))
-            .with_structured(serde_json::json!({
-                "scope": "window",
-                "window_id": wid,
-                "screen_point": [screen_x, screen_y],
-                "hover_delivered": true,
-                "hover_route": "ax_alternate_ui",
-                "alternate_ui_visible": reveal.visible,
-                "new_elements": reveal.elements_after.saturating_sub(reveal.elements_before),
-                "effect": if revealed { "confirmed" } else { "unverifiable" }
-            }));
+            return ToolResult::text(format!("{move_prefix}. {outcome}")).with_structured(
+                serde_json::json!({
+                    "scope": "window",
+                    "window_id": wid,
+                    "screen_point": [screen_x, screen_y],
+                    "hover_delivered": true,
+                    "hover_route": "ax_alternate_ui",
+                    "alternate_ui_visible": reveal.visible,
+                    "new_elements": reveal.elements_after.saturating_sub(reveal.elements_before),
+                    "effect": if revealed { "confirmed" } else { "unverifiable" }
+                }),
+            );
         }
         if tokio::task::spawn_blocking(move || crate::browser::ElectronJs::is_electron(pid))
             .await
@@ -358,10 +365,9 @@ impl MoveCursorTool {
             if let Ok(reply) = crate::browser::ElectronJs::execute_main(&js, pid).await {
                 if crate::input::hover::electron_hover_delivered(&reply) {
                     return ToolResult::text(format!(
-                        "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). \
-                         Hovered the Electron page there with webContents.sendInputEvent, without \
-                         the real pointer, focus or raise. Hover effects in the page update; \
-                         native tooltips do not show."
+                        "{move_prefix}. Hovered the Electron page there with \
+                         webContents.sendInputEvent, without the real pointer, focus or raise. \
+                         Hover effects in the page update; native tooltips do not show."
                     ))
                     .with_structured(serde_json::json!({
                         "scope": "window",
@@ -375,11 +381,19 @@ impl MoveCursorTool {
             }
         }
         if chromium {
-            return browser_hover_result(&cursor_id, pid, wid, x, y, screen_x, screen_y);
+            return browser_hover_result_with_overlay(
+                &cursor_id,
+                pid,
+                wid,
+                x,
+                y,
+                screen_x,
+                screen_y,
+                overlay_drawn,
+            );
         }
         ToolResult::text(format!(
-            "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
-             pointer did not move.{BACKGROUND_HOVER_NOTE}"
+            "{move_prefix}; the real pointer did not move.{BACKGROUND_HOVER_NOTE}"
         ))
         .with_structured(serde_json::json!({
             "scope": "window",
@@ -395,6 +409,17 @@ impl MoveCursorTool {
 /// hover, and the browser tools are the route that delivers one without the
 /// user's pointer. Bench v2 PR-03 agents read the generic note's desktop
 /// option as the way forward and moved the user's pointer.
+fn window_move_prefix(cursor_id: &str, wid: u32, x: f64, y: f64, overlay_drawn: bool) -> String {
+    if overlay_drawn {
+        format!("Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0})")
+    } else {
+        format!(
+            "Targeted window {wid} at ({x:.0}, {y:.0}) (no agent cursor overlay drawn for '{cursor_id}')"
+        )
+    }
+}
+
+#[cfg(test)]
 fn browser_hover_result(
     cursor_id: &str,
     pid: i32,
@@ -404,9 +429,23 @@ fn browser_hover_result(
     screen_x: f64,
     screen_y: f64,
 ) -> ToolResult {
+    browser_hover_result_with_overlay(cursor_id, pid, wid, x, y, screen_x, screen_y, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn browser_hover_result_with_overlay(
+    cursor_id: &str,
+    pid: i32,
+    wid: u32,
+    x: f64,
+    y: f64,
+    screen_x: f64,
+    screen_y: f64,
+    overlay_drawn: bool,
+) -> ToolResult {
+    let move_prefix = window_move_prefix(cursor_id, wid, x, y, overlay_drawn);
     ToolResult::text(format!(
-        "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
-         pointer did not move and the page saw no hover. {BROWSER_HOVER_NOTE}"
+        "{move_prefix}; the real pointer did not move and the page saw no hover. {BROWSER_HOVER_NOTE}"
     ))
     .with_structured(serde_json::json!({
         "scope": "window",
@@ -557,5 +596,15 @@ mod tests {
         let note = super::inactive_app_note("BenchLab");
         assert!(note.starts_with(" BenchLab is not the active app"));
         assert!(note.contains("bring_to_front"));
+    }
+
+    #[test]
+    fn suppressed_overlay_prefix_does_not_claim_cursor_was_drawn() {
+        let drawn = super::window_move_prefix("sessA", 42, 10.0, 20.0, true);
+        assert!(drawn.contains("Agent cursor 'sessA' moved over window 42"));
+
+        let suppressed = super::window_move_prefix("human-sess", 42, 10.0, 20.0, false);
+        assert!(!suppressed.contains("moved over window"));
+        assert!(suppressed.contains("no agent cursor overlay drawn"));
     }
 }
