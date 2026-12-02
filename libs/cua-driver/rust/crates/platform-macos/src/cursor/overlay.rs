@@ -30,7 +30,7 @@
 //! `render_frame`). macOS uses the shared trajectory player and first-placement
 //! variants of MoveTo / ClickPulse — see `apply_command_base` below.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use cursor_overlay::{
     CursorConfig, CursorKey, KeyedOverlayCommand, MotionConfig, MsgOutcome, OverlayCommand,
-    OverlayMsg, RenderEntry, RenderStateCore, ScreenFrame, ZOrderEnforcer,
+    OverlayMsg, RenderEntry, RenderStateCore, ScreenFrame,
 };
 
 // ── Arrival-signal channels (one waiter slot per cursor key) ──────────────
@@ -65,9 +65,9 @@ fn arrival_register(key: CursorKey, tx: tokio::sync::oneshot::Sender<()>) {
 
 /// Drop a removed session's waiter; the dropped sender releases its await.
 fn arrival_cancel(key: &CursorKey) {
-    if let Ok(mut slot) = PENDING_FRAME.lock() {
-        if let Some((_, arrivals, _)) = slot.as_mut() {
-            arrivals.retain(|(pending, _)| pending != key);
+    if let Ok(mut queue) = PENDING_FRAMES.lock() {
+        for frame in queue.iter_mut() {
+            frame.arrivals.retain(|(pending, _)| pending != key);
         }
     }
     PENDING_PRESENTATIONS
@@ -90,9 +90,11 @@ enum MacMsg {
 static TOPOLOGY: AtomicU64 = AtomicU64::new(0);
 static RECONCILING: AtomicBool = AtomicBool::new(false);
 static PENDING_PRESENTATIONS: Mutex<Vec<CursorArrival>> = Mutex::new(Vec::new());
-// Single coalesced main-queue frame slot so the 60fps render thread can never
-// build an unbounded CATransaction::flush() backlog on _dispatch_main_q.
-static PENDING_FRAME: Mutex<Option<LayerContentsPayload>> = Mutex::new(None);
+// Coalesced main-queue frame queue: intermediate animation frames without
+// arrival waiters coalesce into the tail slot so the 60fps render thread can
+// never build an unbounded CATransaction::flush() backlog, while frames that
+// carry arrival waiters remain distinct until presented.
+static PENDING_FRAMES: Mutex<VecDeque<PendingFrame>> = Mutex::new(VecDeque::new());
 
 static CMD_TX: OnceLock<std::sync::mpsc::SyncSender<MacMsg>> = OnceLock::new();
 // Single-consumer slot; receiver is moved into run_on_main_thread().
@@ -1146,7 +1148,10 @@ fn render_loop(rx: std::sync::mpsc::Receiver<MacMsg>) {
 
         // Repin: immediately on target change, then defensive every ~1 s while
         // the render loop is active. When quiescent, z-order is left unchanged
-        // until the next command wakes the loop.
+        // until the next command wakes the loop. Bundled into the frame payload
+        // so ordering always applies on the main queue before layer flush and
+        // arrival acknowledgement.
+        let mut frame_z_order: Option<FrameZOrder> = None;
         if frame_tick_needed || had_msg {
             repin_frames += 1;
             let topology_changed = generation != last_generation;
@@ -1160,12 +1165,18 @@ fn render_loop(rx: std::sync::mpsc::Receiver<MacMsg>) {
                 requested,
                 repin_frames,
             ) {
-                for surface in &surfaces {
-                    MacZOrderEnforcer {
-                        win_ptr: surface.win_ptr,
-                        generation,
-                    }
-                    .reassert(pinned_wid);
+                if let Some(target_wid) = pinned_wid {
+                    let windows = crate::windows::visible_windows_without_spaces();
+                    let raise_front = target_is_frontmost_visible_window(
+                        target_wid,
+                        crate::apps::frontmost_pid(),
+                        &windows,
+                    );
+                    frame_z_order = Some(FrameZOrder::PinAbove {
+                        windows: surfaces.iter().map(|surface| surface.win_ptr).collect(),
+                        target_wid,
+                        raise_front,
+                    });
                 }
                 repin_frames = 0;
             } else if raise_unpinned
@@ -1181,9 +1192,9 @@ fn render_loop(rx: std::sync::mpsc::Receiver<MacMsg>) {
                 // Raise the normal-level, click-through overlay without
                 // activating the driver so a later foreground application
                 // cannot cover a standalone session cursor.
-                for surface in &surfaces {
-                    dispatch_order_front(surface.win_ptr, generation);
-                }
+                frame_z_order = Some(FrameZOrder::OrderFront {
+                    windows: surfaces.iter().map(|surface| surface.win_ptr).collect(),
+                });
                 repin_frames = 0;
             } else if repin_frames >= 60 {
                 repin_frames = 0;
@@ -1216,7 +1227,7 @@ fn render_loop(rx: std::sync::mpsc::Receiver<MacMsg>) {
                     .filter_map(|key| Some((key.clone(), guard.as_mut()?.remove(key)?)))
                     .collect()
             };
-            dispatch_set_layer_contents(tiles, arrivals, generation);
+            dispatch_set_layer_contents(tiles, arrivals, frame_z_order, generation);
         }
 
         frame_tick_needed = next_frame_tick_needed;
@@ -1259,7 +1270,24 @@ struct LayerContents {
     scale: f64,
 }
 
-type LayerContentsPayload = (Vec<LayerContents>, Vec<CursorArrival>, u64);
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FrameZOrder {
+    PinAbove {
+        windows: Vec<usize>,
+        target_wid: u64,
+        raise_front: bool,
+    },
+    OrderFront {
+        windows: Vec<usize>,
+    },
+}
+
+struct PendingFrame {
+    layers: Vec<LayerContents>,
+    arrivals: Vec<CursorArrival>,
+    z_order: Option<FrameZOrder>,
+    generation: u64,
+}
 
 fn release_layer_images(layers: Vec<LayerContents>) {
     extern "C" {
@@ -1272,25 +1300,57 @@ fn release_layer_images(layers: Vec<LayerContents>) {
     }
 }
 
-/// Coalesce a rendered frame into the single main-queue slot, freeing any
-/// superseded images and preserving all arrival waiters. Returns true when a
-/// new main-queue callback must be scheduled.
+/// Coalesce a rendered frame into the tail of the queue when the tail has no
+/// arrival waiters and shares the same topology generation, freeing superseded
+/// images and preserving any pending z-order update. Frames carrying arrival
+/// waiters are never overwritten by later frames (such as a clear or target
+/// switch) so waiters are acknowledged only after their own frame presents.
+/// Returns true when a new main-queue callback must be scheduled.
 fn enqueue_pending_frame(
-    slot: &Mutex<Option<LayerContentsPayload>>,
-    next: LayerContentsPayload,
+    queue: &Mutex<VecDeque<PendingFrame>>,
+    next: PendingFrame,
 ) -> bool {
-    let mut guard = slot.lock().unwrap();
-    match guard.take() {
-        Some((old_layers, mut old_arrivals, _old_gen)) => {
+    let mut guard = queue.lock().unwrap();
+    if let Some(back) = guard.back_mut() {
+        if back.arrivals.is_empty() && back.generation == next.generation {
+            let old_layers = std::mem::replace(&mut back.layers, next.layers);
             release_layer_images(old_layers);
-            let (new_layers, new_arrivals, new_gen) = next;
-            old_arrivals.extend(new_arrivals);
-            *guard = Some((new_layers, old_arrivals, new_gen));
-            false
+            back.arrivals = next.arrivals;
+            if next.z_order.is_some() {
+                back.z_order = next.z_order;
+            }
+            return false;
         }
-        None => {
-            *guard = Some(next);
-            true
+    }
+    guard.push_back(next);
+    true
+}
+
+/// Apply window ordering on the AppKit main queue immediately before layer
+/// contents are flushed so a coalesced frame can never overtake its own pin.
+unsafe fn apply_frame_z_order(z_order: FrameZOrder) {
+    use objc2::runtime::AnyObject;
+
+    match z_order {
+        FrameZOrder::PinAbove {
+            windows,
+            target_wid,
+            raise_front,
+        } => {
+            for win_ptr in windows {
+                let win = win_ptr as *mut AnyObject;
+                // NSWindowAbove = 1; relativeTo: takes NSInteger (i64 on 64-bit)
+                let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target_wid as i64];
+                if raise_front {
+                    let _: () = objc2::msg_send![win, orderFrontRegardless];
+                }
+            }
+        }
+        FrameZOrder::OrderFront { windows } => {
+            for win_ptr in windows {
+                let win = win_ptr as *mut AnyObject;
+                let _: () = objc2::msg_send![win, orderFrontRegardless];
+            }
         }
     }
 }
@@ -1299,6 +1359,7 @@ fn enqueue_pending_frame(
 fn dispatch_set_layer_contents(
     tiles: Vec<(usize, Option<PaintTile>)>,
     arrivals: Vec<CursorArrival>,
+    z_order: Option<FrameZOrder>,
     generation: u64,
 ) {
     let mut layers: Vec<LayerContents> = Vec::with_capacity(tiles.len());
@@ -1309,6 +1370,9 @@ fn dispatch_set_layer_contents(
                 None => {
                     release_layer_images(layers);
                     PENDING_PRESENTATIONS.lock().unwrap().extend(arrivals);
+                    if z_order.is_some() {
+                        REPIN_REQUESTED.store(true, Ordering::Release);
+                    }
                     request_redraw();
                     return;
                 }
@@ -1322,19 +1386,21 @@ fn dispatch_set_layer_contents(
             scale,
         });
     }
-    let should_dispatch = enqueue_pending_frame(&PENDING_FRAME, (layers, arrivals, generation));
+    let should_dispatch = enqueue_pending_frame(
+        &PENDING_FRAMES,
+        PendingFrame {
+            layers,
+            arrivals,
+            z_order,
+            generation,
+        },
+    );
     if !should_dispatch {
         return;
     }
 
-    // GCD symbols from libdispatch (part of the macOS system library stubs).
-    // `dispatch_get_main_queue()` is an inline C function; the underlying
-    // symbol is `_dispatch_main_q`, a *struct* (not a pointer).
-    // We declare it as `u8` (opaque placeholder) and take its ADDRESS to
-    // obtain the `dispatch_queue_t` (pointer to the struct).
     #[link(name = "System", kind = "framework")]
     extern "C" {
-        // Opaque placeholder — we only ever take &_dispatch_main_q, never read it.
         static _dispatch_main_q: u8;
         fn dispatch_async_f(
             queue: *const c_void,
@@ -1348,24 +1414,33 @@ fn dispatch_set_layer_contents(
         use objc2::{class, msg_send};
         use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-        let Some((layers, mut arrivals, generation)) = PENDING_FRAME.lock().unwrap().take() else {
+        let Some(PendingFrame {
+            layers,
+            mut arrivals,
+            z_order,
+            generation,
+        }) = PENDING_FRAMES.lock().unwrap().pop_front()
+        else {
             return;
         };
         let stale = generation != TOPOLOGY.load(Ordering::Acquire);
-        if stale {
+        if stale || layers.is_empty() {
             PENDING_PRESENTATIONS.lock().unwrap().extend(arrivals);
             release_layer_images(layers);
-            request_redraw();
-            return;
-        }
-        arrivals.extend(PENDING_PRESENTATIONS.lock().unwrap().drain(..));
-        if layers.is_empty() {
-            // No active display surfaces exist for the current topology; release
-            // arrival waiters instead of stranding them until caller timeout.
-            for (_, arrival) in arrivals {
-                let _ = arrival.send(());
+            if z_order.is_some() {
+                REPIN_REQUESTED.store(true, Ordering::Release);
+            }
+            if stale {
+                request_redraw();
             }
             return;
+        }
+        let has_pixels = layers.iter().any(|contents| contents.image != 0);
+        if has_pixels {
+            arrivals.extend(PENDING_PRESENTATIONS.lock().unwrap().drain(..));
+        }
+        if let Some(z_order) = z_order {
+            apply_frame_z_order(z_order);
         }
         let _: () = msg_send![class!(CATransaction), begin];
         let _: () = msg_send![class!(CATransaction), setDisableActions: true];
@@ -1391,54 +1466,14 @@ fn dispatch_set_layer_contents(
         let _: () = msg_send![class!(CATransaction), commit];
         let _: () = msg_send![class!(CATransaction), flush];
         release_layer_images(layers);
-        // Report arrival after the whole frame is applied on the AppKit queue.
         for (_, arrival) in arrivals {
             let _ = arrival.send(());
         }
     }
 
     unsafe {
-        // &_dispatch_main_q is the queue pointer (same as dispatch_get_main_queue()).
         let main_queue = &raw const _dispatch_main_q as *const c_void;
         dispatch_async_f(main_queue, std::ptr::null_mut(), set_contents_cb);
-    }
-}
-
-/// Raise the normal-level overlay without activating the driver application.
-///
-/// This is used only for an externally visible cursor with no target window.
-/// Target-bound actions continue to use [`dispatch_pin_above`] so background
-/// delivery remains below unrelated foreground applications.
-fn dispatch_order_front(win_ptr: usize, generation: u64) {
-    use std::ffi::c_void;
-
-    #[link(name = "System", kind = "framework")]
-    extern "C" {
-        static _dispatch_main_q: u8;
-        fn dispatch_async_f(
-            queue: *const c_void,
-            context: *mut c_void,
-            work: unsafe extern "C" fn(*mut c_void),
-        );
-    }
-
-    unsafe extern "C" fn order_front_cb(ctx: *mut c_void) {
-        let (win_ptr, generation): (usize, u64) = *Box::from_raw(ctx as *mut _);
-        if generation != TOPOLOGY.load(Ordering::Acquire) {
-            return;
-        }
-        let win = win_ptr as *mut objc2::runtime::AnyObject;
-        let _: () = objc2::msg_send![win, orderFrontRegardless];
-    }
-
-    let payload = Box::new((win_ptr, generation));
-    unsafe {
-        let main_queue = &raw const _dispatch_main_q as *const c_void;
-        dispatch_async_f(
-            main_queue,
-            Box::into_raw(payload) as *mut c_void,
-            order_front_cb,
-        );
     }
 }
 
@@ -1474,79 +1509,6 @@ fn target_is_frontmost_visible_window(
         })
         .max_by_key(|window| window.z_index)
         .is_some_and(|window| u64::from(window.window_id) == target_wid)
-}
-
-fn dispatch_pin_above(win_ptr: usize, target_wid: u64, generation: u64) {
-    use std::ffi::c_void;
-
-    #[link(name = "System", kind = "framework")]
-    extern "C" {
-        static _dispatch_main_q: u8;
-        fn dispatch_async_f(
-            queue: *const c_void,
-            context: *mut c_void,
-            work: unsafe extern "C" fn(*mut c_void),
-        );
-    }
-
-    unsafe extern "C" fn reorder_cb(ctx: *mut c_void) {
-        let (win_ptr, target_wid, raise_front, generation): (usize, u64, bool, u64) =
-            *Box::from_raw(ctx as *mut _);
-        if generation != TOPOLOGY.load(Ordering::Acquire) {
-            return;
-        }
-        let win = win_ptr as *mut objc2::runtime::AnyObject;
-        // NSWindowAbove = 1; relativeTo: takes NSInteger (i64 on 64-bit)
-        let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target_wid as i64];
-
-        // Tahoe can leave a normal-level transparent window behind an
-        // already-frontmost cross-process target even after the relative
-        // ordering request. `orderFrontRegardless` does not activate the
-        // driver app. Use it only when the exact target is already the
-        // frontmost visible normal window, so background browser actions do
-        // not put the overlay above the user's foreground app.
-        if raise_front {
-            let _: () = objc2::msg_send![win, orderFrontRegardless];
-        }
-    }
-
-    let windows = crate::windows::visible_windows_without_spaces();
-    let raise_front =
-        target_is_frontmost_visible_window(target_wid, crate::apps::frontmost_pid(), &windows);
-    let payload = Box::new((win_ptr, target_wid, raise_front, generation));
-    unsafe {
-        let main_queue = &raw const _dispatch_main_q as *const c_void;
-        dispatch_async_f(
-            main_queue,
-            Box::into_raw(payload) as *mut c_void,
-            reorder_cb,
-        );
-    }
-}
-
-// ── Z-order enforcer (macOS impl of cursor_overlay::ZOrderEnforcer) ──────
-
-/// macOS implementation of [`cursor_overlay::ZOrderEnforcer`].
-///
-/// Holds the NSWindow pointer as a `usize` and dispatches the
-/// `orderWindow:relativeTo:` call to the main queue (AppKit must run on
-/// the main thread).
-///
-/// `target = None` is treated as a no-op here. Direct unpinned cursor commands
-/// raise the overlay once in the render loop, while this enforcer remains
-/// responsible only for target-relative ordering.
-struct MacZOrderEnforcer {
-    win_ptr: usize,
-    generation: u64,
-}
-
-impl ZOrderEnforcer for MacZOrderEnforcer {
-    fn reassert(&self, target: Option<u64>) {
-        if let Some(wid) = target {
-            dispatch_pin_above(self.win_ptr, wid, self.generation);
-        }
-        // target = None → no-op; see struct doc comment.
-    }
 }
 
 /// Create a `CGImage` from a `tiny_skia::Pixmap` (premultiplied RGBA).
@@ -2189,48 +2151,78 @@ mod tests {
     }
 
     #[test]
-    fn pending_frame_coalescing_preserves_all_arrivals() {
-        let slot: Mutex<Option<LayerContentsPayload>> = Mutex::new(None);
-        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
-        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+    fn pending_frame_coalescing_preserves_z_order_and_never_clobbers_arrival_frames() {
+        let queue: Mutex<VecDeque<PendingFrame>> = Mutex::new(VecDeque::new());
+        let (tx_arrive, mut rx_arrive) = tokio::sync::oneshot::channel();
 
         assert!(enqueue_pending_frame(
-            &slot,
-            (
-                vec![LayerContents {
+            &queue,
+            PendingFrame {
+                layers: vec![LayerContents {
                     layer: 1,
                     image: 0,
                     frame: [0.0; 4],
                     scale: 2.0,
                 }],
-                vec![("a".into(), tx1)],
-                1,
-            ),
+                arrivals: vec![],
+                z_order: Some(FrameZOrder::PinAbove {
+                    windows: vec![10],
+                    target_wid: 42,
+                    raise_front: false,
+                }),
+                generation: 1,
+            },
         ));
         assert!(!enqueue_pending_frame(
-            &slot,
-            (
-                vec![LayerContents {
+            &queue,
+            PendingFrame {
+                layers: vec![LayerContents {
                     layer: 2,
                     image: 0,
-                    frame: [1.0; 4],
+                    frame: [10.0, 20.0, 64.0, 64.0],
                     scale: 2.0,
                 }],
-                vec![("b".into(), tx2)],
-                2,
-            ),
+                arrivals: vec![("sessA".into(), tx_arrive)],
+                z_order: None,
+                generation: 1,
+            },
+        ));
+        assert!(enqueue_pending_frame(
+            &queue,
+            PendingFrame {
+                layers: vec![LayerContents {
+                    layer: 3,
+                    image: 0,
+                    frame: [0.0; 4],
+                    scale: 2.0,
+                }],
+                arrivals: vec![],
+                z_order: None,
+                generation: 1,
+            },
         ));
 
-        let (layers, arrivals, generation) = slot.lock().unwrap().take().unwrap();
-        assert_eq!(generation, 2);
-        assert_eq!(layers.len(), 1);
-        assert_eq!(layers[0].layer, 2);
-        assert_eq!(arrivals.len(), 2);
-        for (_, tx) in arrivals {
+        let mut drained = queue.lock().unwrap();
+        assert_eq!(drained.len(), 2);
+        let first = drained.pop_front().unwrap();
+        assert_eq!(first.layers[0].layer, 2);
+        assert_eq!(
+            first.z_order,
+            Some(FrameZOrder::PinAbove {
+                windows: vec![10],
+                target_wid: 42,
+                raise_front: false,
+            })
+        );
+        assert_eq!(first.arrivals.len(), 1);
+        for (_, tx) in first.arrivals {
             let _ = tx.send(());
         }
-        assert!(rx1.try_recv().is_ok());
-        assert!(rx2.try_recv().is_ok());
+        assert!(rx_arrive.try_recv().is_ok());
+
+        let second = drained.pop_front().unwrap();
+        assert_eq!(second.layers[0].layer, 3);
+        assert!(second.arrivals.is_empty());
     }
 
     #[test]
