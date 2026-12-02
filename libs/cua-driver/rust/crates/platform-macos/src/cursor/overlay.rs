@@ -68,10 +68,10 @@ fn cancel_deferred_arrivals(key: &CursorKey) {
     }
 }
 
-/// Drop a removed or disabled session's queued/deferred arrival waiters.
+/// Drop a removed, disabled, or suppressed session's queued/deferred arrival waiters.
 fn arrival_cancel(key: &CursorKey) {
     if let Ok(mut queue) = PENDING_FRAMES.lock() {
-        for frame in queue.iter_mut() {
+        for frame in queue.frames.iter_mut() {
             frame.arrivals.retain(|pending| &pending.key != key);
         }
     }
@@ -92,11 +92,24 @@ enum MacMsg {
 static TOPOLOGY: AtomicU64 = AtomicU64::new(0);
 static RECONCILING: AtomicBool = AtomicBool::new(false);
 static PENDING_PRESENTATIONS: Mutex<Vec<DeferredArrival>> = Mutex::new(Vec::new());
-// Coalesced main-queue frame queue: intermediate animation frames without
-// arrival waiters coalesce into the tail slot so the 60fps render thread can
-// never build an unbounded CATransaction::flush() backlog, while frames that
-// carry arrival waiters remain distinct until presented.
-static PENDING_FRAMES: Mutex<VecDeque<PendingFrame>> = Mutex::new(VecDeque::new());
+// Coalesced main-queue frame queue with an explicit count of outstanding
+// main-queue callbacks so compacting timed-out arrival frames never accumulates
+// surplus dispatch_async_f callbacks.
+struct PendingFrameQueue {
+    frames: VecDeque<PendingFrame>,
+    scheduled_callbacks: usize,
+}
+
+impl PendingFrameQueue {
+    const fn new() -> Self {
+        Self {
+            frames: VecDeque::new(),
+            scheduled_callbacks: 0,
+        }
+    }
+}
+
+static PENDING_FRAMES: Mutex<PendingFrameQueue> = Mutex::new(PendingFrameQueue::new());
 
 static CMD_TX: OnceLock<std::sync::mpsc::SyncSender<MacMsg>> = OnceLock::new();
 // Single-consumer slot; receiver is moved into run_on_main_thread().
@@ -292,6 +305,16 @@ fn cursor_paint_bounds_on_surface(
     (right > left && bottom > top).then_some([left, top, right, bottom])
 }
 
+/// True when the cursor's arrival hotspot (tip) lies on `surface`.
+/// Tile allocation keeps conservative padded bounds so art/badges are never
+/// clipped, while arrival acknowledgement requires the hotspot itself to sit
+/// on a live display surface rather than merely grazing it with padding.
+fn cursor_hotspot_on_surface(rs: &RenderState, surface: &Surface) -> bool {
+    let (tip_x, tip_y) =
+        cursor_overlay::pointer_for_anchor(rs.core.pos.0, rs.core.pos.1, rs.core.heading);
+    contains(surface.frame, tip_x, tip_y)
+}
+
 fn paint_bounds_and_keys_for(
     map: &RenderMap,
     surface: &Surface,
@@ -303,7 +326,9 @@ fn paint_bounds_and_keys_for(
         else {
             continue;
         };
-        painted_keys.insert(key.clone(), rs.move_seq);
+        if cursor_hotspot_on_surface(rs, surface) {
+            painted_keys.insert(key.clone(), rs.move_seq);
+        }
         bounds = Some(match bounds {
             None => [left, top, right, bottom],
             Some([a, b, c, d]) => [a.min(left), b.min(top), c.max(right), d.max(bottom)],
@@ -403,8 +428,15 @@ fn cursor_screen<'a>(surfaces: &'a [Surface], state: &RenderState) -> Option<&'a
 
 type RenderMap = cursor_overlay::RenderMap<RenderState, MacScreen>;
 
+/// True when this cursor is enabled, visible, placed, and not suppressed on
+/// another Space. Waiters are only attached while this holds so suppressed
+/// cursors never hang awaiting a frame that is intentionally skipped.
+fn cursor_can_paint(rs: &RenderState) -> bool {
+    rs.core.animates() && !rs.core.pinned_target_off_workspace
+}
+
 /// Drain one message into the shared map, binding move waiters and releasing
-/// superseded/removed waiters. Returns the commanded key for z-order pinning.
+/// superseded/removed/suppressed waiters. Returns the commanded key for z-order pinning.
 fn apply_mac_msg(map: &mut RenderMap, msg: MacMsg) -> Option<CursorKey> {
     match msg {
         MacMsg::Redraw => None,
@@ -419,7 +451,7 @@ fn apply_mac_msg(map: &mut RenderMap, msg: MacMsg) -> Option<CursorKey> {
             );
             if let Some(applied_key) = applied.as_ref() {
                 if let Some(rs) = map.cursors.get_mut(applied_key) {
-                    if rs.core.animates() && !arrival.is_closed() {
+                    if cursor_can_paint(rs) && !arrival.is_closed() {
                         rs.arrival_tx = Some((rs.move_seq, arrival));
                     }
                 }
@@ -430,30 +462,27 @@ fn apply_mac_msg(map: &mut RenderMap, msg: MacMsg) -> Option<CursorKey> {
 }
 
 fn apply_msg(map: &mut RenderMap, msg: OverlayMsg) -> Option<CursorKey> {
-    let (starts_move, disables_cursor) = match &msg {
+    let starts_move = matches!(
+        &msg,
         OverlayMsg::Cmd(KeyedOverlayCommand {
             cmd: OverlayCommand::MoveTo { .. } | OverlayCommand::SnapTo { .. },
             ..
-        }) => (true, false),
-        OverlayMsg::Cmd(KeyedOverlayCommand {
-            cmd: OverlayCommand::SetEnabled(false),
-            ..
-        }) => (false, true),
-        _ => (false, false),
-    };
+        })
+    );
     let outcome = map.apply_msg(msg);
     if let MsgOutcome::Removed { key, .. } = &outcome {
         arrival_cancel(key);
     }
     let applied = outcome.applied_key().cloned();
     if let Some(key) = applied.as_ref() {
+        let can_paint = map.cursors.get(key).is_some_and(cursor_can_paint);
         if starts_move {
             if let Some(rs) = map.cursors.get_mut(key) {
                 rs.move_seq = rs.move_seq.wrapping_add(1);
                 rs.arrival_tx = None;
             }
             cancel_deferred_arrivals(key);
-        } else if disables_cursor {
+        } else if !can_paint {
             if let Some(rs) = map.cursors.get_mut(key) {
                 rs.arrival_tx = None;
             }
@@ -661,7 +690,15 @@ fn seed_start_if_unplaced(key: &CursorKey, target_x: f64, target_y: f64) -> bool
 /// in (it previously snapped silently via `ClickPulse`, invisible on a pure-AX
 /// run).
 pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
-    animate_cursor_to_target(key, x, y, None).await;
+    let _ = animate_cursor_to_target_presented(key, x, y, None).await;
+}
+
+/// Animate the overlay cursor to `(x, y)` and return `true` only when the
+/// movement was queued and its arrival frame actually presented on a current
+/// display surface. Returns `false` when suppressed (disabled, off-workspace),
+/// dropped due to a full command channel, or cancelled before presentation.
+pub async fn animate_cursor_to_presented(key: CursorKey, x: f64, y: f64) -> bool {
+    animate_cursor_to_target_presented(key, x, y, None).await
 }
 
 /// [`animate_cursor_to`] with the targeted element's screen rect
@@ -669,32 +706,19 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
 /// Fitts timing and highlight the target. `None` when the action has no
 /// element (pixel coordinates).
 pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
-    // Empty key is the explicit no-cursor sentinel → nothing to animate.
-    if !draws_cursor(&key) {
-        return;
-    }
-    // Seed a sentinel cursor on-screen so the MoveTo below glides instead of
-    // being short-circuited. After this the cursor has a position, so the
-    // should-animate check passes on the first action just like later ones.
-    seed_start_if_unplaced(&key, x, y);
+    let _ = animate_cursor_to_target_presented(key, x, y, target).await;
+}
 
-    // An absent cursor (seed found nothing to prime) is skipped.
-    let should_animate = {
-        let guard = RENDER.lock().unwrap();
-        guard
-            .as_ref()
-            .and_then(|m| m.cursors.get(&key))
-            .is_some_and(|rs| rs.core.animates())
-    };
-    if !should_animate {
-        return;
-    }
-
-    // Bind the arrival waiter directly to this MoveTo message so the render
-    // thread attaches it only when consuming this specific movement.
+fn try_queue_move_with_arrival(
+    cmd_tx: &std::sync::mpsc::SyncSender<MacMsg>,
+    key: CursorKey,
+    x: f64,
+    y: f64,
+    target: Option<[f64; 4]>,
+) -> Option<tokio::sync::oneshot::Receiver<()>> {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    if let Some(cmd_tx) = CMD_TX.get() {
-        let _ = cmd_tx.try_send(MacMsg::MoveWithArrival {
+    cmd_tx
+        .try_send(MacMsg::MoveWithArrival {
             key,
             cmd: OverlayCommand::MoveTo {
                 x,
@@ -705,13 +729,52 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
                 target,
             },
             arrival: tx,
-        });
+        })
+        .ok()?;
+    Some(rx)
+}
+
+async fn animate_cursor_to_target_presented(
+    key: CursorKey,
+    x: f64,
+    y: f64,
+    target: Option<[f64; 4]>,
+) -> bool {
+    // Empty key is the explicit no-cursor sentinel → nothing to animate.
+    if !draws_cursor(&key) {
+        return false;
     }
+    // Seed a sentinel cursor on-screen so the MoveTo below glides instead of
+    // being short-circuited. After this the cursor has a position, so the
+    // should-animate check passes on the first action just like later ones.
+    seed_start_if_unplaced(&key, x, y);
+
+    // An absent, disabled, or off-workspace cursor cannot paint and must not wait.
+    let should_animate = {
+        let guard = RENDER.lock().unwrap();
+        guard
+            .as_ref()
+            .and_then(|m| m.cursors.get(&key))
+            .is_some_and(cursor_can_paint)
+    };
+    if !should_animate {
+        return false;
+    }
+
+    // Bind the arrival waiter directly to this MoveTo message so the render
+    // thread attaches it only when consuming this specific movement. If the
+    // channel is unavailable or full, report non-presentation immediately.
+    let Some(cmd_tx) = CMD_TX.get() else {
+        return false;
+    };
+    let Some(rx) = try_queue_move_with_arrival(cmd_tx, key, x, y, target) else {
+        return false;
+    };
 
     // Active overlays acknowledge only after the current-generation frame has
     // been presented. The owning operation supplies cancellation and its budget;
     // a fixed animation timeout must not permit input before presentation.
-    await_arrival(rx, RENDER_LOOP_RUNNING.load(Ordering::Acquire)).await;
+    await_arrival(rx, RENDER_LOOP_RUNNING.load(Ordering::Acquire)).await
 }
 
 pub(crate) async fn await_arrival(
@@ -1212,7 +1275,7 @@ fn render_loop(rx: std::sync::mpsc::Receiver<MacMsg>) {
                     for retry in std::mem::take(&mut retry_arrivals) {
                         if !retry.tx.is_closed()
                             && map.cursors.get(&retry.key).is_some_and(|rs| {
-                                rs.move_seq == retry.move_seq && rs.core.animates()
+                                rs.move_seq == retry.move_seq && cursor_can_paint(rs)
                             })
                         {
                             arrivals.push(retry);
@@ -1435,13 +1498,12 @@ fn release_layer_images(layers: Vec<LayerContents>) {
 /// accumulate obsolete images. Frames carrying live arrival waiters remain
 /// distinct until presented. Returns true when a new main-queue callback must
 /// be scheduled.
-fn enqueue_pending_frame(queue: &Mutex<VecDeque<PendingFrame>>, mut next: PendingFrame) -> bool {
+fn enqueue_pending_frame(queue: &Mutex<PendingFrameQueue>, mut next: PendingFrame) -> bool {
     next.arrivals.retain(|arrival| !arrival.tx.is_closed());
     let mut guard = queue.lock().unwrap();
-    let old_len = guard.len();
     let mut carried_z_order: Option<FrameZOrder> = None;
-    let mut compacted = VecDeque::with_capacity(old_len + 1);
-    for mut frame in guard.drain(..) {
+    let mut compacted = VecDeque::with_capacity(guard.frames.len() + 1);
+    for mut frame in guard.frames.drain(..) {
         frame.arrivals.retain(|arrival| !arrival.tx.is_closed());
         if frame.arrivals.is_empty() && frame.generation == next.generation {
             release_layer_images(frame.layers);
@@ -1461,9 +1523,19 @@ fn enqueue_pending_frame(queue: &Mutex<VecDeque<PendingFrame>>, mut next: Pendin
         next.z_order = carried_z_order;
     }
     compacted.push_back(next);
-    let new_len = compacted.len();
-    *guard = compacted;
-    new_len > old_len
+    guard.frames = compacted;
+    if guard.frames.len() > guard.scheduled_callbacks {
+        guard.scheduled_callbacks += 1;
+        true
+    } else {
+        false
+    }
+}
+
+fn pop_pending_frame(queue: &Mutex<PendingFrameQueue>) -> Option<PendingFrame> {
+    let mut guard = queue.lock().unwrap();
+    guard.scheduled_callbacks = guard.scheduled_callbacks.saturating_sub(1);
+    guard.frames.pop_front()
 }
 
 /// Apply window ordering on the AppKit main queue immediately before layer
@@ -1635,7 +1707,7 @@ fn dispatch_set_layer_contents(
             painted_keys,
             z_order,
             generation,
-        }) = PENDING_FRAMES.lock().unwrap().pop_front()
+        }) = pop_pending_frame(&PENDING_FRAMES)
         else {
             return;
         };
@@ -2392,7 +2464,7 @@ mod tests {
 
     #[test]
     fn pending_frame_coalescing_preserves_z_order_and_never_clobbers_arrival_frames() {
-        let queue: Mutex<VecDeque<PendingFrame>> = Mutex::new(VecDeque::new());
+        let queue = Mutex::new(PendingFrameQueue::new());
         let (tx_arrive, mut rx_arrive) = tokio::sync::oneshot::channel();
 
         assert!(enqueue_pending_frame(
@@ -2449,9 +2521,9 @@ mod tests {
             },
         ));
 
-        let mut drained = queue.lock().unwrap();
-        assert_eq!(drained.len(), 2);
-        let first = drained.pop_front().unwrap();
+        assert_eq!(queue.lock().unwrap().frames.len(), 2);
+        assert_eq!(queue.lock().unwrap().scheduled_callbacks, 2);
+        let first = pop_pending_frame(&queue).unwrap();
         assert_eq!(first.layers[0].layer, 2);
         assert_eq!(
             first.z_order,
@@ -2467,18 +2539,18 @@ mod tests {
         }
         assert!(rx_arrive.try_recv().is_ok());
 
-        let second = drained.pop_front().unwrap();
+        let second = pop_pending_frame(&queue).unwrap();
         assert_eq!(second.layers[0].layer, 3);
         assert!(second.arrivals.is_empty());
+        assert_eq!(queue.lock().unwrap().scheduled_callbacks, 0);
     }
 
     #[test]
-    fn closed_arrival_waiters_do_not_block_coalescing() {
-        let queue: Mutex<VecDeque<PendingFrame>> = Mutex::new(VecDeque::new());
-        let (tx_timed_out, rx_timed_out) = tokio::sync::oneshot::channel();
-        let (tx_live, mut rx_live) = tokio::sync::oneshot::channel();
-
-        assert!(enqueue_pending_frame(
+    fn closed_arrival_waiters_do_not_block_coalescing_or_accumulate_callbacks() {
+        let queue = Mutex::new(PendingFrameQueue::new());
+        let mut scheduled_count = 0usize;
+        let (tx_first, rx_first) = tokio::sync::oneshot::channel();
+        if enqueue_pending_frame(
             &queue,
             PendingFrame {
                 layers: vec![LayerContents {
@@ -2490,71 +2562,181 @@ mod tests {
                 arrivals: vec![CursorArrival {
                     key: "sessA".into(),
                     move_seq: 1,
-                    tx: tx_timed_out,
+                    tx: tx_first,
                 }],
                 painted_keys: HashMap::from([("sessA".into(), 1)]),
                 z_order: None,
                 generation: 1,
             },
-        ));
+        ) {
+            scheduled_count += 1;
+        }
+        assert_eq!(scheduled_count, 1);
 
-        // An intermediate resting-float frame queues behind the live arrival frame.
-        assert!(enqueue_pending_frame(
-            &queue,
-            PendingFrame {
-                layers: vec![LayerContents {
-                    layer: 99,
-                    image: 0,
-                    frame: [0.0; 4],
-                    scale: 2.0,
-                }],
-                arrivals: vec![],
-                painted_keys: HashMap::new(),
-                z_order: Some(FrameZOrder::OrderFront { windows: vec![7] }),
-                generation: 1,
-            },
-        ));
-        assert_eq!(queue.lock().unwrap().len(), 2);
+        // Repeated 1 -> 2 -> 1 timeout-compaction cycles must never accumulate
+        // surplus main-queue callbacks beyond the peak live depth of 2.
+        let mut prev_rx = rx_first;
+        for cycle in 2..=6u64 {
+            if enqueue_pending_frame(
+                &queue,
+                PendingFrame {
+                    layers: vec![LayerContents {
+                        layer: 99,
+                        image: 0,
+                        frame: [0.0; 4],
+                        scale: 2.0,
+                    }],
+                    arrivals: vec![],
+                    painted_keys: HashMap::new(),
+                    z_order: Some(FrameZOrder::OrderFront { windows: vec![7] }),
+                    generation: 1,
+                },
+            ) {
+                scheduled_count += 1;
+            }
+            assert_eq!(queue.lock().unwrap().frames.len(), 2);
 
-        // Caller times out and drops its receiver.
-        drop(rx_timed_out);
+            drop(prev_rx);
+            let (tx_next, rx_next) = tokio::sync::oneshot::channel();
+            if enqueue_pending_frame(
+                &queue,
+                PendingFrame {
+                    layers: vec![LayerContents {
+                        layer: cycle as usize,
+                        image: 0,
+                        frame: [12.0, 12.0, 64.0, 64.0],
+                        scale: 2.0,
+                    }],
+                    arrivals: vec![CursorArrival {
+                        key: "sessA".into(),
+                        move_seq: cycle,
+                        tx: tx_next,
+                    }],
+                    painted_keys: HashMap::from([("sessA".into(), cycle)]),
+                    z_order: None,
+                    generation: 1,
+                },
+            ) {
+                scheduled_count += 1;
+            }
+            assert_eq!(queue.lock().unwrap().frames.len(), 1);
+            assert_eq!(scheduled_count, 2);
+            assert_eq!(queue.lock().unwrap().scheduled_callbacks, 2);
+            prev_rx = rx_next;
+        }
 
-        // Next frame compacts both the timed-out frame and the intermediate float
-        // frame without scheduling a new callback, carrying forward z_order.
-        assert!(!enqueue_pending_frame(
-            &queue,
-            PendingFrame {
-                layers: vec![LayerContents {
-                    layer: 2,
-                    image: 0,
-                    frame: [12.0, 12.0, 64.0, 64.0],
-                    scale: 2.0,
-                }],
-                arrivals: vec![CursorArrival {
-                    key: "sessA".into(),
-                    move_seq: 2,
-                    tx: tx_live,
-                }],
-                painted_keys: HashMap::from([("sessA".into(), 2)]),
-                z_order: None,
-                generation: 1,
-            },
-        ));
-
-        let mut drained = queue.lock().unwrap();
-        assert_eq!(drained.len(), 1);
-        let frame = drained.pop_front().unwrap();
-        assert_eq!(frame.layers[0].layer, 2);
+        let frame = pop_pending_frame(&queue).unwrap();
+        assert_eq!(frame.layers[0].layer, 6);
         assert_eq!(
             frame.z_order,
             Some(FrameZOrder::OrderFront { windows: vec![7] })
         );
         assert_eq!(frame.arrivals.len(), 1);
-        assert_eq!(frame.arrivals[0].move_seq, 2);
+        assert_eq!(frame.arrivals[0].move_seq, 6);
         for arrival in frame.arrivals {
             let _ = arrival.tx.send(());
         }
-        assert!(rx_live.try_recv().is_ok());
+        assert!(prev_rx.try_recv().is_ok());
+        // The second already-scheduled callback drains cleanly with no extra work.
+        assert!(pop_pending_frame(&queue).is_none());
+        assert_eq!(queue.lock().unwrap().scheduled_callbacks, 0);
+    }
+
+    #[test]
+    fn full_command_channel_reports_non_presentation() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<MacMsg>(0);
+        assert!(
+            try_queue_move_with_arrival(&tx, "sessA".into(), 50.0, 50.0, None).is_none(),
+            "a dropped move must report non-presentation instead of succeeding"
+        );
+    }
+
+    #[test]
+    fn off_workspace_cursor_never_binds_or_hangs_arrival_waiter() {
+        let mut map = empty_map();
+        let rs = placed(&mut map, "sessA");
+        rs.core.pinned_target_off_workspace = true;
+
+        let (tx_suppressed, mut rx_suppressed) = tokio::sync::oneshot::channel();
+        apply_mac_msg(
+            &mut map,
+            MacMsg::MoveWithArrival {
+                key: "sessA".into(),
+                cmd: OverlayCommand::MoveTo {
+                    x: 40.0,
+                    y: 40.0,
+                    end_heading_radians: std::f64::consts::FRAC_PI_4,
+                    target: None,
+                },
+                arrival: tx_suppressed,
+            },
+        );
+        // Sender must be dropped immediately (closed) instead of lingering forever.
+        assert!(matches!(
+            rx_suppressed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(map.cursors["sessA"].arrival_tx.is_none());
+
+        // When a cursor is visible and then hidden mid-glide, its bound waiter is released.
+        map.cursors
+            .get_mut("sessA")
+            .unwrap()
+            .core
+            .pinned_target_off_workspace = false;
+        let (tx_mid, mut rx_mid) = tokio::sync::oneshot::channel();
+        apply_mac_msg(
+            &mut map,
+            MacMsg::MoveWithArrival {
+                key: "sessA".into(),
+                cmd: OverlayCommand::MoveTo {
+                    x: 80.0,
+                    y: 80.0,
+                    end_heading_radians: std::f64::consts::FRAC_PI_4,
+                    target: None,
+                },
+                arrival: tx_mid,
+            },
+        );
+        assert!(map.cursors["sessA"].arrival_tx.is_some());
+        apply_msg(
+            &mut map,
+            OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: "sessA".into(),
+                cmd: OverlayCommand::SetEnabled(false),
+            }),
+        );
+        assert!(matches!(
+            rx_mid.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(map.cursors["sessA"].arrival_tx.is_none());
+    }
+
+    #[test]
+    fn off_screen_padding_overlap_does_not_mark_cursor_painted() {
+        let mut map = empty_map();
+        let surface = map.platform.surfaces[0];
+        let rs = placed(&mut map, "sessA");
+        // Place the hotspot 20pt beyond the right edge of the 100x100 display:
+        // the 64pt tile padding still overlaps the display, but the hotspot itself
+        // is off-screen (e.g. after a display disconnect).
+        rs.core.heading = std::f64::consts::FRAC_PI_4;
+        rs.core.pos = cursor_overlay::anchor_for_pointer(120.0, 50.0, rs.core.heading);
+        rs.move_seq = 3;
+
+        let tile =
+            paint_tile_for(&map, &surface).expect("64pt padding near edge still allocates a tile");
+        assert!(
+            !tile.painted_keys.contains_key("sessA"),
+            "padding overlap must not acknowledge an off-screen cursor"
+        );
+
+        // Moving the hotspot back onto the live surface marks it as painted.
+        let rs = map.cursors.get_mut("sessA").unwrap();
+        rs.core.pos = cursor_overlay::anchor_for_pointer(50.0, 50.0, rs.core.heading);
+        let tile = paint_tile_for(&map, &surface).expect("on-screen cursor must paint");
+        assert_eq!(tile.painted_keys.get("sessA"), Some(&3));
     }
 
     #[test]
