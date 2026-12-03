@@ -1844,8 +1844,8 @@ fn type_text_in_key_window(
         let ax_text = submit_body.unwrap_or(text);
         // What a full insert of the line must leave in the field, from the
         // value and selection read just before the write.
-        let pre_write = submit_body.and_then(|_| unsafe { copy_string_attr(element, "AXValue") });
-        let pre_selection = submit_body.and_then(|_| unsafe { selected_range(element) });
+        let pre_write = unsafe { copy_string_attr(element, "AXValue") };
+        let pre_selection = unsafe { selected_range(element) };
         let expected_after_submit = submit_body
             .zip(pre_write.as_deref())
             .zip(pre_selection)
@@ -1859,7 +1859,7 @@ fn type_text_in_key_window(
         // exceed its transport-safe budget, rejected/unchanged AX writes fail
         // safely and unreadable AX state is reported as indeterminate.
         let after = unsafe { copy_string_attr(element, "AXValue") };
-        let post_selection = submit_body.and_then(|_| unsafe { selected_range(element) });
+        let post_selection = unsafe { selected_range(element) };
         let ax_progress = if err == kAXErrorSuccess {
             Some(typed_progress(before.as_deref(), after.as_deref(), ax_text))
         } else {
@@ -1893,10 +1893,11 @@ fn type_text_in_key_window(
         // untouched: part of the line may have landed (or an identical
         // selection may have collapsed to a caret), so falling through to
         // synthesized keys with Return could submit a doubled/mangled value.
-        let submit_write_unconfirmed = background_submit_write_unconfirmed(
+        let ax_write_unconfirmed = background_ax_write_unconfirmed(
             submit_body.is_some(),
             err,
             ax_progress,
+            ax_text,
             pre_write.as_deref(),
             after.as_deref(),
             pre_selection,
@@ -1970,12 +1971,16 @@ fn type_text_in_key_window(
                 retryable_suffix: true,
             }));
         }
-        if submit_write_unconfirmed {
+        if ax_write_unconfirmed {
             let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
+            let suffix = if submit_body.is_some() {
+                "the inserted line; Return was not sent"
+            } else {
+                "a cleanly untouched field; skipped keystroke replay"
+            };
             return Ok(TypeTextDelivery::Typed(TypeTextOutcome {
                 detail: format!(
-                    " via AX write into{idx_str} {role} \"{title}\", which did not read back \
-                     the inserted line; Return was not sent"
+                    " via AX write into{idx_str} {role} \"{title}\", which did not prove {suffix}"
                 ),
                 path: PATH_AX,
                 verified: false,
@@ -2242,28 +2247,62 @@ fn write_left_field_and_selection_untouched(
         && matches!((pre_selection, post_selection), (Some(ps), Some(qs)) if ps == qs)
 }
 
-/// Whether a background single-line submit AX write must stop without falling
-/// through to synthesized keys (which would replay the body and Return).
-fn background_submit_write_unconfirmed(
+/// Whether a background AX body write must stop without falling through to
+/// synthesized keys (which would replay the body, and Return if present).
+#[allow(clippy::too_many_arguments)]
+fn background_ax_write_unconfirmed(
     has_submit: bool,
     err: i32,
     ax_progress: Option<TypedProgress>,
+    ax_text: &str,
     pre_write: Option<&str>,
     after: Option<&str>,
     pre_selection: Option<(usize, usize)>,
     post_selection: Option<(usize, usize)>,
 ) -> bool {
-    let accepted_or_ambiguous =
-        err == kAXErrorSuccess || err == crate::ax::bindings::kAXErrorCannotComplete;
-    has_submit
-        && accepted_or_ambiguous
-        && ax_progress != Some(TypedProgress::Complete)
-        && !write_left_field_and_selection_untouched(
-            pre_write,
-            after,
-            pre_selection,
-            post_selection,
-        )
+    if ax_progress == Some(TypedProgress::Complete) {
+        return false;
+    }
+    let value_mutated = matches!((pre_write, after), (Some(p), Some(a)) if p != a);
+    let selection_mutated =
+        matches!((pre_selection, post_selection), (Some(ps), Some(qs)) if ps != qs);
+    if value_mutated || selection_mutated {
+        return true;
+    }
+    let untouched =
+        write_left_field_and_selection_untouched(pre_write, after, pre_selection, post_selection);
+    if err == crate::ax::bindings::kAXErrorCannotComplete {
+        return !untouched;
+    }
+    if err == kAXErrorSuccess {
+        let equal_value_replacement =
+            !ax_text.is_empty() && pre_write.is_some_and(|p| p.contains(ax_text));
+        if has_submit || equal_value_replacement {
+            return !untouched;
+        }
+    }
+    false
+}
+
+/// When foreground HID typing replaces an already-matching selection (e.g. a
+/// remembered Go-to-Folder path typed without Return), `AXValue` stays equal
+/// to `before` even though all keys landed. Do not turn that indistinguishable
+/// replacement into `Some(0)` (which would advertise `retry_from_character: 0`).
+fn normalize_foreground_sheet_readback(
+    before: Option<&str>,
+    text: &str,
+    verified: bool,
+    delivered_chars: Option<usize>,
+) -> (bool, Option<usize>) {
+    if !verified
+        && delivered_chars == Some(0)
+        && !text.is_empty()
+        && before.is_some_and(|b| b.contains(text))
+    {
+        (false, None)
+    } else {
+        (verified, delivered_chars)
+    }
 }
 
 fn confirm_sheet_element_focus(
@@ -2328,7 +2367,38 @@ fn type_text_on_foreground_sheet(
                 }
             }
 
-            let explicit_ptr = element_ptr_and_idx.map(|(ptr, _)| ptr);
+            // Explicit foreground sheet rung: skip the background AX ladder
+            // (matching the other foreground branches) and deliver through the
+            // guarded Unicode HID path, revalidating WindowServer front
+            // process, exact sheet id, responder focus, and prompt policy at
+            // every logical key dispatch boundary.
+            if foreground_settle_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(foreground_settle_ms));
+            }
+
+            // Retain the initially focused responder inside the sheet for
+            // no-token typing (unless Tab intentionally moves focus) so a
+            // same-sheet responder change mid-string or before Return aborts.
+            struct RetainedSheetResponder(Option<AXUIElementRef>);
+            impl Drop for RetainedSheetResponder {
+                fn drop(&mut self) {
+                    if let Some(el) = self.0 {
+                        unsafe {
+                            CFRelease(el as _);
+                        }
+                    }
+                }
+            }
+            let retained_initial =
+                RetainedSheetResponder(if element_ptr_and_idx.is_none() && !text.contains('\t') {
+                    unsafe { crate::ax::exact_target::focused_element_in_window(pid, sheet_wid) }
+                } else {
+                    None
+                });
+            let guarded_element_ptr = element_ptr_and_idx
+                .map(|(ptr, _)| ptr)
+                .or_else(|| retained_initial.0.map(|el| el as usize));
+
             let check_destination = || -> Result<(), String> {
                 if crate::input::skylight::front_process_matches(pid, sheet_wid) != Some(true) {
                     return Err(format!(
@@ -2343,22 +2413,14 @@ fn type_text_on_foreground_sheet(
                         "focused window changed from sheet {sheet_wid} to {focused:?}"
                     ));
                 }
-                if let Some(ptr) = explicit_ptr {
+                if let Some(ptr) = guarded_element_ptr {
                     if !crate::input::ax_actions::element_has_keyboard_focus(pid, ptr) {
-                        return Err("addressed sheet element lost keyboard focus".to_owned());
+                        return Err("sheet responder lost keyboard focus".to_owned());
                     }
                 }
                 Ok(())
             };
 
-            // Explicit foreground sheet rung: skip the background AX ladder
-            // (matching the other foreground branches) and deliver through the
-            // guarded Unicode HID path, revalidating WindowServer front
-            // process, exact sheet id, explicit element focus, and prompt
-            // policy at every logical key dispatch boundary.
-            if foreground_settle_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(foreground_settle_ms));
-            }
             if let Err(reason) = check_destination() {
                 delivery = Some(TypeTextDelivery::TargetFocusUnconfirmed(reason));
                 return Ok(());
@@ -2372,12 +2434,18 @@ fn type_text_on_foreground_sheet(
             )? {
                 crate::input::keyboard::GlobalUnicodeTypeOutcome::Completed { .. } => {
                     let deadline = std::time::Instant::now() + DELIVERY_DRAIN_TIMEOUT;
-                    let (verified, delivered_chars) = await_typed_delivery(
+                    let (raw_verified, raw_delivered) = await_typed_delivery(
                         fresh_before.as_deref(),
                         text,
                         deadline,
                         || read_axvalue_bound(pid, element_ptr_and_idx, Some(sheet_wid)),
                         || false,
+                    );
+                    let (verified, delivered_chars) = normalize_foreground_sheet_readback(
+                        fresh_before.as_deref(),
+                        text,
+                        raw_verified,
+                        raw_delivered,
                     );
                     delivery = Some(TypeTextDelivery::Typed(TypeTextOutcome {
                         detail: format!(" via foreground keystrokes ({delay_ms}ms delay)"),
@@ -3200,48 +3268,95 @@ mod tests {
     }
 
     #[test]
-    fn background_submit_stops_without_replay_when_selection_collapses_or_ipc_is_ambiguous() {
-        // Identical selected path ("/tmp/foo", (0, 8)) replaced with "/tmp/foo" collapses
-        // selection to caret (8, 0): must NOT fall through to synthesized keys + Return.
-        assert!(background_submit_write_unconfirmed(
-            true,
-            kAXErrorSuccess,
-            Some(TypedProgress::Unchanged),
-            Some("/tmp/foo"),
-            Some("/tmp/foo"),
-            Some((0, 8)),
-            Some((8, 0)),
-        ));
-        // kAXErrorCannotComplete with changed/unreadable selection also stops without replay.
-        assert!(background_submit_write_unconfirmed(
-            true,
-            crate::ax::bindings::kAXErrorCannotComplete,
-            None,
-            Some("/tmp/old"),
-            Some("/tmp/foo"),
-            Some((0, 8)),
-            Some((8, 0)),
-        ));
-        // Only when BOTH value and selection stayed provably identical (or AX definitely
-        // rejected the attribute) may background submit fall back to synthesized keys.
-        assert!(!background_submit_write_unconfirmed(
-            true,
-            kAXErrorSuccess,
-            Some(TypedProgress::Unchanged),
-            Some("/tmp/foo"),
-            Some("/tmp/foo"),
-            Some((0, 8)),
-            Some((0, 8)),
-        ));
-        assert!(!background_submit_write_unconfirmed(
-            true,
-            crate::ax::bindings::kAXErrorAttributeUnsupported,
-            None,
-            Some("/tmp/old"),
-            Some("/tmp/old"),
-            Some((0, 8)),
-            Some((0, 8)),
-        ));
+    fn background_ax_write_stops_without_replay_for_body_and_submit_mutations() {
+        for has_submit in [true, false] {
+            // Identical selected path ("/tmp/foo", (0, 8)) replaced with "/tmp/foo" collapses
+            // selection to caret (8, 0): must NOT fall through to synthesized keys!
+            assert!(
+                background_ax_write_unconfirmed(
+                    has_submit,
+                    kAXErrorSuccess,
+                    Some(TypedProgress::Unchanged),
+                    "/tmp/foo",
+                    Some("/tmp/foo"),
+                    Some("/tmp/foo"),
+                    Some((0, 8)),
+                    Some((8, 0)),
+                ),
+                "has_submit={has_submit}"
+            );
+            // kAXErrorCannotComplete without untouched value+selection stops without replay.
+            assert!(
+                background_ax_write_unconfirmed(
+                    has_submit,
+                    crate::ax::bindings::kAXErrorCannotComplete,
+                    None,
+                    "/tmp/foo",
+                    Some("/tmp/old"),
+                    Some("/tmp/foo"),
+                    Some((0, 8)),
+                    Some((8, 0)),
+                ),
+                "has_submit={has_submit}"
+            );
+            // Even kAXErrorFailure stops if value or selection observably mutated.
+            assert!(
+                background_ax_write_unconfirmed(
+                    has_submit,
+                    crate::ax::bindings::kAXErrorFailure,
+                    None,
+                    "/tmp/foo",
+                    Some("/tmp/old"),
+                    Some("/tmp/f"),
+                    Some((0, 8)),
+                    Some((6, 0)),
+                ),
+                "has_submit={has_submit}"
+            );
+            // Provably untouched value+selection or definite rejection without mutation may fall back.
+            assert!(
+                !background_ax_write_unconfirmed(
+                    has_submit,
+                    kAXErrorSuccess,
+                    Some(TypedProgress::Unchanged),
+                    "/tmp/foo",
+                    Some("/tmp/foo"),
+                    Some("/tmp/foo"),
+                    Some((0, 8)),
+                    Some((0, 8)),
+                ),
+                "has_submit={has_submit}"
+            );
+            assert!(
+                !background_ax_write_unconfirmed(
+                    has_submit,
+                    crate::ax::bindings::kAXErrorAttributeUnsupported,
+                    None,
+                    "/tmp/foo",
+                    Some("/tmp/old"),
+                    Some("/tmp/old"),
+                    Some((0, 8)),
+                    Some((0, 8)),
+                ),
+                "has_submit={has_submit}"
+            );
+        }
+    }
+
+    #[test]
+    fn foreground_sheet_equal_value_replacement_omits_retry_from_zero_offset() {
+        assert_eq!(
+            normalize_foreground_sheet_readback(Some("/tmp/foo"), "/tmp/foo", false, Some(0)),
+            (false, None)
+        );
+        assert_eq!(
+            normalize_foreground_sheet_readback(Some(""), "/tmp/foo", false, Some(0)),
+            (false, Some(0))
+        );
+        assert_eq!(
+            normalize_foreground_sheet_readback(Some(""), "/tmp/foo", true, Some(8)),
+            (true, Some(8))
+        );
     }
 
     #[test]
