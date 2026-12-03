@@ -1845,13 +1845,13 @@ fn type_text_in_key_window(
         // What a full insert of the line must leave in the field, from the
         // value and selection read just before the write.
         let pre_write = submit_body.and_then(|_| unsafe { copy_string_attr(element, "AXValue") });
-        let expected_after_submit =
-            submit_body
-                .zip(pre_write.as_deref())
-                .and_then(|(body, value)| {
-                    let (location, length) = unsafe { selected_range(element)? };
-                    replace_utf16_range(value, location, length, body)
-                });
+        let pre_selection = submit_body.and_then(|_| unsafe { selected_range(element) });
+        let expected_after_submit = submit_body
+            .zip(pre_write.as_deref())
+            .zip(pre_selection)
+            .and_then(|((body, value), (location, length))| {
+                replace_utf16_range(value, location, length, body)
+            });
         let err = unsafe { set_string_attr(element, "AXSelectedText", ax_text) };
         // Classify the atomic write before considering synthesis. Complete AX
         // delivery returns immediately. Partial delivery is surfaced as such
@@ -1859,6 +1859,7 @@ fn type_text_in_key_window(
         // exceed its transport-safe budget, rejected/unchanged AX writes fail
         // safely and unreadable AX state is reported as indeterminate.
         let after = unsafe { copy_string_attr(element, "AXValue") };
+        let post_selection = submit_body.and_then(|_| unsafe { selected_range(element) });
         let ax_progress = if err == kAXErrorSuccess {
             Some(typed_progress(before.as_deref(), after.as_deref(), ax_text))
         } else {
@@ -1887,13 +1888,20 @@ fn type_text_in_key_window(
                 expected_after_submit.as_deref(),
                 after.as_deref(),
             );
-        // The field accepted the write but it is not proven to have left the
-        // field untouched: part of the line may have landed, so typing it
-        // again as keys (with its Return) could submit a mangled value.
-        let submit_write_unconfirmed = submit_body.is_some()
-            && err == kAXErrorSuccess
-            && ax_progress != Some(TypedProgress::Complete)
-            && !write_left_field_untouched(pre_write.as_deref(), after.as_deref());
+        // The field accepted the write (or returned an ambiguous messaging
+        // error) and is not proven to have left both value and selection
+        // untouched: part of the line may have landed (or an identical
+        // selection may have collapsed to a caret), so falling through to
+        // synthesized keys with Return could submit a doubled/mangled value.
+        let submit_write_unconfirmed = background_submit_write_unconfirmed(
+            submit_body.is_some(),
+            err,
+            ax_progress,
+            pre_write.as_deref(),
+            after.as_deref(),
+            pre_selection,
+            post_selection,
+        );
         // Return is a pid-routed key: it reaches whichever field has focus,
         // so it goes out only once the written field is confirmed focused.
         let return_reaches_field = insert_observed && {
@@ -1914,7 +1922,7 @@ fn type_text_in_key_window(
                 )
             });
             let submitted = match submit_body {
-                Some(body) if on_attached_sheet => {
+                Some(body) if on_attached_sheet && return_reaches_field => {
                     return Ok(TypeTextDelivery::Typed(TypeTextOutcome {
                         detail: format!(
                             " into{idx_str} {role} \"{title}\"; Return was not sent in \
@@ -1923,7 +1931,7 @@ fn type_text_in_key_window(
                         ),
                         path: PATH_AX,
                         verified: false,
-                        delivered_chars: insert_observed.then(|| body.chars().count()),
+                        delivered_chars: Some(body.chars().count()),
                         retryable_suffix: true,
                     }));
                 }
@@ -2221,319 +2229,41 @@ fn resolve_sheet_target(
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AxWriteStatus {
-    /// `kAXErrorSuccess` — target accepted the AX write.
-    Accepted,
-    /// Definite refusal by the target/AX API (e.g. attribute unsupported).
-    DefiniteRejection,
-    /// Ambiguous IPC/messaging error (e.g. `kAXErrorCannotComplete` or
-    /// `kAXErrorFailure`): the target may still have applied the edit, so
-    /// fallback requires proof that both value and selection stayed untouched.
-    AmbiguousError,
-}
-
-fn classify_ax_write_error(err: i32) -> AxWriteStatus {
-    use crate::ax::bindings::{
-        kAXErrorAPIDisabled, kAXErrorActionUnsupported, kAXErrorAttributeUnsupported,
-        kAXErrorIllegalArgument, kAXErrorInvalidUIElement, kAXErrorNoValue, kAXErrorNotImplemented,
-        kAXErrorParameterizedAttributeUnsupported, kAXErrorSuccess,
-    };
-    match err {
-        e if e == kAXErrorSuccess => AxWriteStatus::Accepted,
-        e if e == kAXErrorAttributeUnsupported
-            || e == kAXErrorActionUnsupported
-            || e == kAXErrorIllegalArgument
-            || e == kAXErrorInvalidUIElement
-            || e == kAXErrorNotImplemented
-            || e == kAXErrorNoValue
-            || e == kAXErrorAPIDisabled
-            || e == kAXErrorParameterizedAttributeUnsupported =>
-        {
-            AxWriteStatus::DefiniteRejection
-        }
-        _ => AxWriteStatus::AmbiguousError,
-    }
-}
-
-/// True only when both `AXValue` AND `AXSelectedTextRange` were readable
-/// before and after the write and remained identical. An unchanged `AXValue`
-/// alone is NOT proof when replacing an identical selection collapses the
-/// selection to a caret.
+/// True only when both `AXValue` and `AXSelectedTextRange` were readable
+/// before and after a write and stayed identical. Replacing an identical
+/// selection collapses the selection to a caret, which is NOT untouched.
 fn write_left_field_and_selection_untouched(
     pre_write: Option<&str>,
     after: Option<&str>,
     pre_selection: Option<(usize, usize)>,
     post_selection: Option<(usize, usize)>,
 ) -> bool {
-    matches!((pre_write, after), (Some(p), Some(a)) if p == a)
+    write_left_field_untouched(pre_write, after)
         && matches!((pre_selection, post_selection), (Some(ps), Some(qs)) if ps == qs)
 }
 
-/// True when either `AXValue` or `AXSelectedTextRange` was readable on both
-/// sides and demonstrably changed.
-fn write_observably_mutated(
+/// Whether a background single-line submit AX write must stop without falling
+/// through to synthesized keys (which would replay the body and Return).
+fn background_submit_write_unconfirmed(
+    has_submit: bool,
+    err: i32,
+    ax_progress: Option<TypedProgress>,
     pre_write: Option<&str>,
     after: Option<&str>,
     pre_selection: Option<(usize, usize)>,
     post_selection: Option<(usize, usize)>,
 ) -> bool {
-    matches!((pre_write, after), (Some(p), Some(a)) if p != a)
-        || matches!((pre_selection, post_selection), (Some(ps), Some(qs)) if ps != qs)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SheetAxDecision {
-    /// AX body write confirmed and no submit was requested.
-    BodyComplete,
-    /// AX body write confirmed with exact submit read-back; safe to post one
-    /// guarded HID Return once responder focus is re-verified.
-    ReadyForSubmit,
-    /// AX write succeeded (or returned an ambiguous IPC error) without proving
-    /// that both value and selection stayed untouched. Must stop without
-    /// replaying the body via HID.
-    StopWithoutReplay {
-        delivered_body_chars: Option<usize>,
-        submit_unproven: bool,
-    },
-    /// AX write was definitely rejected (without mutating value/selection) OR
-    /// left BOTH value and selection provably untouched; safe to fall through
-    /// to guarded HID typing.
-    FallbackToHid,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn decide_sheet_ax_step(
-    write_status: AxWriteStatus,
-    ax_progress: Option<TypedProgress>,
-    has_submit: bool,
-    body_chars: usize,
-    submit_matches: bool,
-    left_untouched: bool,
-    observably_mutated: bool,
-) -> SheetAxDecision {
-    match write_status {
-        AxWriteStatus::DefiniteRejection => {
-            if observably_mutated {
-                SheetAxDecision::StopWithoutReplay {
-                    delivered_body_chars: None,
-                    submit_unproven: false,
-                }
-            } else {
-                SheetAxDecision::FallbackToHid
-            }
-        }
-        AxWriteStatus::AmbiguousError => {
-            if left_untouched {
-                SheetAxDecision::FallbackToHid
-            } else {
-                SheetAxDecision::StopWithoutReplay {
-                    delivered_body_chars: None,
-                    submit_unproven: false,
-                }
-            }
-        }
-        AxWriteStatus::Accepted => match ax_progress {
-            Some(TypedProgress::Complete) => {
-                if !has_submit {
-                    SheetAxDecision::BodyComplete
-                } else if submit_matches {
-                    SheetAxDecision::ReadyForSubmit
-                } else {
-                    // Body landed, but exact selection replacement could not be
-                    // proven (e.g. unreadable AXSelectedTextRange). Stop without
-                    // replaying the body via HID and withhold Return.
-                    SheetAxDecision::StopWithoutReplay {
-                        delivered_body_chars: Some(body_chars),
-                        submit_unproven: true,
-                    }
-                }
-            }
-            Some(TypedProgress::Partial(delivered)) => SheetAxDecision::StopWithoutReplay {
-                delivered_body_chars: Some(delivered),
-                submit_unproven: false,
-            },
-            _ if left_untouched => SheetAxDecision::FallbackToHid,
-            _ => SheetAxDecision::StopWithoutReplay {
-                delivered_body_chars: None,
-                submit_unproven: false,
-            },
-        },
-    }
-}
-
-/// Positive post-Return submit evidence ONLY. An unreadable AX read (`None`)
-/// is unknown and never proves Return took effect.
-fn submit_effect_observed(
-    sheet_wid: u32,
-    observed_focused_window: Option<crate::ax::exact_target::AxWindowId>,
-    observed_field_focused: Option<bool>,
-    value_before_return: Option<&str>,
-    value_after_return: Option<&str>,
-) -> bool {
-    let window_changed = observed_focused_window
-        .and_then(|w| w.own())
-        .is_some_and(|focused_id| focused_id != sheet_wid);
-    let focus_left_field = observed_field_focused == Some(false);
-    let value_changed = matches!(
-        (value_before_return, value_after_return),
-        (Some(before), Some(after)) if before != after
-    );
-    window_changed || focus_left_field || value_changed
-}
-
-/// Positively observe whether `written_ptr` is still `pid`'s `AXFocusedUIElement`.
-/// Returns `None` when `AXFocusedUIElement` cannot be read (unknown, never
-/// treated as "focus left the field").
-fn observe_field_keyboard_focus(pid: i32, written_ptr: usize) -> Option<bool> {
-    unsafe {
-        let focused = focused_element_of_pid(pid)?;
-        let same = core_foundation::base::CFEqual(
-            focused as core_foundation::base::CFTypeRef,
-            written_ptr as core_foundation::base::CFTypeRef,
-        ) != 0;
-        CFRelease(focused as _);
-        Some(same)
-    }
-}
-
-const SHEET_SUBMIT_OBSERVE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
-const SHEET_SUBMIT_OBSERVE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-
-fn await_sheet_submit_effect(
-    deadline: std::time::Instant,
-    mut probe: impl FnMut() -> bool,
-) -> bool {
-    loop {
-        if probe() {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(SHEET_SUBMIT_OBSERVE_POLL);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_sheet_ax_decision(
-    decision: SheetAxDecision,
-    role: &str,
-    title: &str,
-    idx_str: &str,
-    total_chars: usize,
-    run_submit: impl FnOnce() -> anyhow::Result<TypeTextOutcome>,
-) -> anyhow::Result<Option<TypeTextOutcome>> {
-    match decision {
-        SheetAxDecision::BodyComplete => Ok(Some(TypeTextOutcome {
-            detail: format!(" into{idx_str} {role} \"{title}\""),
-            path: PATH_AX,
-            verified: true,
-            delivered_chars: Some(total_chars),
-            retryable_suffix: true,
-        })),
-        SheetAxDecision::ReadyForSubmit => Ok(Some(run_submit()?)),
-        SheetAxDecision::StopWithoutReplay {
-            delivered_body_chars,
-            submit_unproven,
-        } => {
-            let detail = if submit_unproven {
-                format!(
-                    " into{idx_str} {role} \"{title}\" (body confirmed via AX); Return was not sent because exact selection replacement could not be proven"
-                )
-            } else if delivered_body_chars.is_some() {
-                format!(" via partial AX write into{idx_str} {role} \"{title}\"")
-            } else {
-                format!(
-                    " via AX write into{idx_str} {role} \"{title}\", which left field state ambiguous; remaining input was not sent"
-                )
-            };
-            Ok(Some(TypeTextOutcome {
-                detail,
-                path: PATH_AX,
-                verified: false,
-                delivered_chars: delivered_body_chars,
-                retryable_suffix: false,
-            }))
-        }
-        SheetAxDecision::FallbackToHid => Ok(None),
-    }
-}
-
-/// Dispatch a single guarded HID Return for a confirmed AX body insert on a
-/// sheet, preserving the confirmed body mutation if Return is refused (by
-/// responder change or security prompt), marking safety-withheld Return as
-/// non-retryable until re-observed, and distinguishing positive submit
-/// effects from an unverified Return post.
-#[allow(clippy::too_many_arguments)]
-fn complete_sheet_ax_submit(
-    prompt: cua_driver_core::security_prompt::PromptInput,
-    role: &str,
-    title: &str,
-    idx_str: &str,
-    body_chars: usize,
-    total_chars: usize,
-    check_destination: impl FnMut() -> Result<(), String>,
-    observe_submit: impl FnMut() -> bool,
-) -> anyhow::Result<TypeTextOutcome> {
-    match crate::input::keyboard::type_text_global_unicode_guarded(
-        prompt,
-        "\n",
-        0,
-        check_destination,
-    )? {
-        crate::input::keyboard::GlobalUnicodeTypeOutcome::Completed { .. } => {
-            let observed = await_sheet_submit_effect(
-                std::time::Instant::now() + SHEET_SUBMIT_OBSERVE_TIMEOUT,
-                observe_submit,
-            );
-            if observed {
-                Ok(TypeTextOutcome {
-                    detail: format!(" into{idx_str} {role} \"{title}\", then pressed Return"),
-                    path: PATH_KEY_EVENTS_FG,
-                    verified: true,
-                    delivered_chars: Some(total_chars),
-                    retryable_suffix: false,
-                })
-            } else {
-                Ok(TypeTextOutcome {
-                    detail: format!(
-                        " into{idx_str} {role} \"{title}\" (body confirmed via AX); Return was posted but no submit effect was observed"
-                    ),
-                    path: PATH_KEY_EVENTS_FG,
-                    verified: false,
-                    delivered_chars: Some(total_chars),
-                    retryable_suffix: false,
-                })
-            }
-        }
-        crate::input::keyboard::GlobalUnicodeTypeOutcome::AbortedBeforeDispatch(err) => {
-            // The AX body write already landed; never return a generic
-            // "nothing was sent" refusal that hides the known body mutation,
-            // and never tell the caller to blindly retry Return on the current
-            // responder.
-            Ok(TypeTextOutcome {
-                detail: format!(
-                    " into{idx_str} {role} \"{title}\" (body confirmed via AX); Return was not sent ({err})"
-                ),
-                path: PATH_AX,
-                verified: false,
-                delivered_chars: Some(body_chars),
-                retryable_suffix: false,
-            })
-        }
-        crate::input::keyboard::GlobalUnicodeTypeOutcome::AbortedMidStream { reason, .. } => {
-            Ok(TypeTextOutcome {
-                detail: format!(
-                    " into{idx_str} {role} \"{title}\" (body confirmed via AX); Return was not sent ({reason})"
-                ),
-                path: PATH_AX,
-                verified: false,
-                delivered_chars: Some(body_chars),
-                retryable_suffix: false,
-            })
-        }
-    }
+    let accepted_or_ambiguous =
+        err == kAXErrorSuccess || err == crate::ax::bindings::kAXErrorCannotComplete;
+    has_submit
+        && accepted_or_ambiguous
+        && ax_progress != Some(TypedProgress::Complete)
+        && !write_left_field_and_selection_untouched(
+            pre_write,
+            after,
+            pre_selection,
+            post_selection,
+        )
 }
 
 fn confirm_sheet_element_focus(
@@ -2559,21 +2289,6 @@ fn confirm_sheet_element_focus(
             );
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
-struct OwnedAxElement {
-    ptr: AXUIElementRef,
-    owns: bool,
-}
-
-impl Drop for OwnedAxElement {
-    fn drop(&mut self) {
-        if self.owns {
-            unsafe {
-                CFRelease(self.ptr as _);
-            }
-        }
     }
 }
 
@@ -2613,7 +2328,8 @@ fn type_text_on_foreground_sheet(
                 }
             }
 
-            let check_destination = |required_element: Option<usize>| -> Result<(), String> {
+            let explicit_ptr = element_ptr_and_idx.map(|(ptr, _)| ptr);
+            let check_destination = || -> Result<(), String> {
                 if crate::input::skylight::front_process_matches(pid, sheet_wid) != Some(true) {
                     return Err(format!(
                         "WindowServer front process no longer matches pid {pid} sheet {sheet_wid}"
@@ -2627,144 +2343,23 @@ fn type_text_on_foreground_sheet(
                         "focused window changed from sheet {sheet_wid} to {focused:?}"
                     ));
                 }
-                if let Some(ptr) = required_element {
+                if let Some(ptr) = explicit_ptr {
                     if !crate::input::ax_actions::element_has_keyboard_focus(pid, ptr) {
-                        return Err("target sheet field lost keyboard focus".to_owned());
+                        return Err("addressed sheet element lost keyboard focus".to_owned());
                     }
                 }
                 Ok(())
             };
 
-            // Step 1: Prefer addressed AX insertion for the text body so body
-            // characters never enter the global HID queue. Retain the exact
-            // written field through Return dispatch so Return can only fire
-            // while that same field still holds keyboard focus.
-            let ax_target: Option<(OwnedAxElement, Option<usize>)> = match element_ptr_and_idx {
-                Some((ptr, idx)) => Some((
-                    OwnedAxElement {
-                        ptr: ptr as AXUIElementRef,
-                        owns: false,
-                    },
-                    idx,
-                )),
-                None => {
-                    unsafe { crate::ax::exact_target::focused_element_in_window(pid, sheet_wid) }
-                        .map(|el| {
-                            (
-                                OwnedAxElement {
-                                    ptr: el,
-                                    owns: true,
-                                },
-                                None,
-                            )
-                        })
-                }
-            };
-            if let Some((element, idx_opt)) = ax_target {
-                let role = unsafe { copy_string_attr(element.ptr, "AXRole") }.unwrap_or_default();
-                let title = unsafe { copy_string_attr(element.ptr, "AXTitle") }.unwrap_or_default();
-                let submit_body = single_line_submit_body(&role, text);
-                let eligible_for_ax = is_text_input_role(&role)
-                    && (submit_body.is_some() || !text.contains(['\n', '\r', '\t']));
-                if eligible_for_ax {
-                    let ax_text = submit_body.unwrap_or(text);
-                    let pre_write = unsafe { copy_string_attr(element.ptr, "AXValue") };
-                    let pre_selection = unsafe { selected_range(element.ptr) };
-                    let expected_after_submit = submit_body
-                        .zip(pre_write.as_deref())
-                        .zip(pre_selection)
-                        .and_then(|((body, value), (location, length))| {
-                            replace_utf16_range(value, location, length, body)
-                        });
-                    let err = unsafe { set_string_attr(element.ptr, "AXSelectedText", ax_text) };
-                    let write_status = classify_ax_write_error(err);
-                    let after = unsafe { copy_string_attr(element.ptr, "AXValue") };
-                    let post_selection = unsafe { selected_range(element.ptr) };
-                    let ax_progress = (write_status == AxWriteStatus::Accepted)
-                        .then(|| typed_progress(pre_write.as_deref(), after.as_deref(), ax_text));
-                    let submit_matches = submit_read_back_matches(
-                        pre_write.as_deref(),
-                        expected_after_submit.as_deref(),
-                        after.as_deref(),
-                    );
-                    let left_untouched = write_left_field_and_selection_untouched(
-                        pre_write.as_deref(),
-                        after.as_deref(),
-                        pre_selection,
-                        post_selection,
-                    );
-                    let observably_mutated = write_observably_mutated(
-                        pre_write.as_deref(),
-                        after.as_deref(),
-                        pre_selection,
-                        post_selection,
-                    );
-                    let body_chars = ax_text.chars().count();
-                    let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
-
-                    let decision = decide_sheet_ax_step(
-                        write_status,
-                        ax_progress,
-                        submit_body.is_some(),
-                        body_chars,
-                        submit_matches,
-                        left_untouched,
-                        observably_mutated,
-                    );
-                    if let Some(outcome) = dispatch_sheet_ax_decision(
-                        decision,
-                        &role,
-                        &title,
-                        &idx_str,
-                        text.chars().count(),
-                        || {
-                            if foreground_settle_ms > 0 {
-                                std::thread::sleep(std::time::Duration::from_millis(
-                                    foreground_settle_ms,
-                                ));
-                            }
-                            let written_ptr = element.ptr as usize;
-                            complete_sheet_ax_submit(
-                                prompt,
-                                &role,
-                                &title,
-                                &idx_str,
-                                body_chars,
-                                text.chars().count(),
-                                || check_destination(Some(written_ptr)),
-                                || {
-                                    let observed_window =
-                                        crate::ax::bindings::focused_window_id_of_pid(pid);
-                                    let observed_field =
-                                        observe_field_keyboard_focus(pid, written_ptr);
-                                    let current_value =
-                                        unsafe { copy_string_attr(element.ptr, "AXValue") };
-                                    submit_effect_observed(
-                                        sheet_wid,
-                                        observed_window,
-                                        observed_field,
-                                        after.as_deref(),
-                                        current_value.as_deref(),
-                                    )
-                                },
-                            )
-                        },
-                    )? {
-                        delivery = Some(TypeTextDelivery::Typed(outcome));
-                        return Ok(());
-                    }
-                }
-            }
-
-            // Step 2: Fallback to guarded global HID Unicode typing (e.g., pure
-            // Return/CRLF retry, control keys, or non-AX sheet fields),
-            // revalidating WindowServer front process, exact sheet id, explicit
-            // element focus, and prompt policy at every key dispatch boundary.
+            // Explicit foreground sheet rung: skip the background AX ladder
+            // (matching the other foreground branches) and deliver through the
+            // guarded Unicode HID path, revalidating WindowServer front
+            // process, exact sheet id, explicit element focus, and prompt
+            // policy at every logical key dispatch boundary.
             if foreground_settle_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(foreground_settle_ms));
             }
-            let explicit_ptr = element_ptr_and_idx.map(|(ptr, _)| ptr);
-            if let Err(reason) = check_destination(explicit_ptr) {
+            if let Err(reason) = check_destination() {
                 delivery = Some(TypeTextDelivery::TargetFocusUnconfirmed(reason));
                 return Ok(());
             }
@@ -2773,7 +2368,7 @@ fn type_text_on_foreground_sheet(
                 prompt,
                 text,
                 delay_ms,
-                || check_destination(explicit_ptr),
+                check_destination,
             )? {
                 crate::input::keyboard::GlobalUnicodeTypeOutcome::Completed { .. } => {
                     let deadline = std::time::Instant::now() + DELIVERY_DRAIN_TIMEOUT;
@@ -3605,334 +3200,78 @@ mod tests {
     }
 
     #[test]
-    fn sheet_ax_step_never_replays_when_submit_readback_is_unproven() {
-        // Empty field accepted AXSelectedText ("/tmp/foo") with TypedProgress::Complete,
-        // but AXSelectedTextRange was unreadable so submit_matches is false.
-        // Must stop without replaying the body via HID.
-        let decision = decide_sheet_ax_step(
-            AxWriteStatus::Accepted,
-            Some(TypedProgress::Complete),
+    fn background_submit_stops_without_replay_when_selection_collapses_or_ipc_is_ambiguous() {
+        // Identical selected path ("/tmp/foo", (0, 8)) replaced with "/tmp/foo" collapses
+        // selection to caret (8, 0): must NOT fall through to synthesized keys + Return.
+        assert!(background_submit_write_unconfirmed(
             true,
-            8,
-            false,
-            false,
-            true,
-        );
-        assert_eq!(
-            decision,
-            SheetAxDecision::StopWithoutReplay {
-                delivered_body_chars: Some(8),
-                submit_unproven: true,
-            }
-        );
-        let capture = crate::input::keyboard::hid_sink::Capture::start();
-        let outcome = dispatch_sheet_ax_decision(decision, "AXTextField", "", "", 10, || {
-            panic!("unproven submit must never invoke HID Return or replay")
-        })
-        .unwrap()
-        .expect("must stop instead of falling through to HID replay");
-        assert_eq!(capture.posted(), 0, "zero HID events may be emitted");
-        assert_eq!(outcome.path, PATH_AX);
-        assert!(!outcome.verified);
-        assert_eq!(outcome.delivered_chars, Some(8));
-        assert!(!outcome.retryable_suffix);
-        assert!(outcome.detail.contains("Return was not sent"));
-
-        // Identical selected path ("/tmp/foo", selection (0, 8)) replaced with "/tmp/foo"
-        // leaves AXValue unchanged while collapsing selection to caret (8, 0):
-        // MUST NOT treat as untouched and MUST NOT replay via HID!
-        let left_untouched = write_left_field_and_selection_untouched(
+            kAXErrorSuccess,
+            Some(TypedProgress::Unchanged),
             Some("/tmp/foo"),
             Some("/tmp/foo"),
             Some((0, 8)),
             Some((8, 0)),
-        );
-        assert!(!left_untouched, "collapsed selection is NOT untouched");
-        let identical_decision = decide_sheet_ax_step(
-            AxWriteStatus::Accepted,
+        ));
+        // kAXErrorCannotComplete with changed/unreadable selection also stops without replay.
+        assert!(background_submit_write_unconfirmed(
+            true,
+            crate::ax::bindings::kAXErrorCannotComplete,
+            None,
+            Some("/tmp/old"),
+            Some("/tmp/foo"),
+            Some((0, 8)),
+            Some((8, 0)),
+        ));
+        // Only when BOTH value and selection stayed provably identical (or AX definitely
+        // rejected the attribute) may background submit fall back to synthesized keys.
+        assert!(!background_submit_write_unconfirmed(
+            true,
+            kAXErrorSuccess,
             Some(TypedProgress::Unchanged),
+            Some("/tmp/foo"),
+            Some("/tmp/foo"),
+            Some((0, 8)),
+            Some((0, 8)),
+        ));
+        assert!(!background_submit_write_unconfirmed(
             true,
-            8,
-            false,
-            left_untouched,
-            true,
-        );
-        assert_eq!(
-            identical_decision,
-            SheetAxDecision::StopWithoutReplay {
-                delivered_body_chars: None,
-                submit_unproven: false,
-            }
-        );
-        let identical_outcome =
-            dispatch_sheet_ax_decision(identical_decision, "AXTextField", "", "", 10, || {
-                panic!("identical selected path with moved caret must not replay")
-            })
-            .unwrap()
-            .expect("must stop without HID replay");
-        assert_eq!(
-            capture.posted(),
-            0,
-            "zero HID events for identical selection"
-        );
-        assert!(!identical_outcome.verified);
-        assert_eq!(identical_outcome.delivered_chars, None);
-
-        // kAXErrorCannotComplete is an ambiguous messaging failure, not a definite rejection:
-        // when value or selection changed (or is unreadable), stop without replay.
-        assert_eq!(
-            classify_ax_write_error(crate::ax::bindings::kAXErrorCannotComplete),
-            AxWriteStatus::AmbiguousError
-        );
-        assert_eq!(
-            classify_ax_write_error(crate::ax::bindings::kAXErrorAttributeUnsupported),
-            AxWriteStatus::DefiniteRejection
-        );
-        assert_eq!(
-            decide_sheet_ax_step(
-                AxWriteStatus::AmbiguousError,
-                None,
-                true,
-                8,
-                false,
-                false,
-                true,
-            ),
-            SheetAxDecision::StopWithoutReplay {
-                delivered_body_chars: None,
-                submit_unproven: false,
-            }
-        );
-        // Ambiguous error where BOTH value and selection are proven identical may fall back.
-        assert_eq!(
-            decide_sheet_ax_step(
-                AxWriteStatus::AmbiguousError,
-                None,
-                true,
-                8,
-                false,
-                true,
-                false,
-            ),
-            SheetAxDecision::FallbackToHid
-        );
-        // Definite rejection without observable mutation falls back to HID.
-        assert_eq!(
-            decide_sheet_ax_step(
-                AxWriteStatus::DefiniteRejection,
-                None,
-                true,
-                8,
-                false,
-                false,
-                false,
-            ),
-            SheetAxDecision::FallbackToHid
-        );
-        // Definite rejection that still observably mutated does not replay.
-        assert_eq!(
-            decide_sheet_ax_step(
-                AxWriteStatus::DefiniteRejection,
-                None,
-                true,
-                8,
-                false,
-                false,
-                true,
-            ),
-            SheetAxDecision::StopWithoutReplay {
-                delivered_body_chars: None,
-                submit_unproven: false,
-            }
-        );
-        // Complete + proven submit match proceeds to single guarded HID Return.
-        assert_eq!(
-            decide_sheet_ax_step(
-                AxWriteStatus::Accepted,
-                Some(TypedProgress::Complete),
-                true,
-                8,
-                true,
-                false,
-                true,
-            ),
-            SheetAxDecision::ReadyForSubmit
-        );
+            crate::ax::bindings::kAXErrorAttributeUnsupported,
+            None,
+            Some("/tmp/old"),
+            Some("/tmp/old"),
+            Some((0, 8)),
+            Some((0, 8)),
+        ));
     }
 
     #[test]
-    fn sheet_ax_submit_withholds_return_on_same_sheet_responder_change() {
-        let capture = crate::input::keyboard::hid_sink::Capture::start();
-        let outcome = complete_sheet_ax_submit(
-            cua_driver_core::security_prompt::PromptInput::Allow,
-            "AXTextField",
-            "",
-            "",
-            8,
-            10,
-            || Err("target sheet field lost keyboard focus".to_owned()),
-            || true,
-        )
-        .expect("responder loss returns partial AX outcome");
-        assert_eq!(
-            capture.posted(),
-            0,
-            "no Return may be posted after responder loss"
-        );
-        assert_eq!(outcome.path, PATH_AX);
-        assert!(!outcome.verified);
-        assert_eq!(outcome.delivered_chars, Some(8));
-        assert!(!outcome.retryable_suffix);
-        assert!(outcome.detail.contains("body confirmed via AX"));
-        assert!(outcome.detail.contains("Return was not sent"));
-
-        // Verify the public receipt marks safety-withheld Return non-retryable
-        // and does not instruct the caller to blindly retry the suffix.
-        let tool_result = incomplete_delivery_result(&outcome, 10);
-        let sc = tool_result.structured_content.as_ref().unwrap();
-        assert_eq!(sc["code"], "type_text_incomplete");
-        assert_eq!(sc["effect"], "partial");
-        assert_eq!(sc["delivered_chars"], 8);
-        assert_eq!(sc["retryable"], false);
-        assert!(sc.get("retry_from_character").is_none());
-
-        // Legitimate background-to-foreground suffix retry stays retryable.
-        let bg_outcome = TypeTextOutcome {
-            detail: " into AXTextField \"\"; Return was not sent in background".to_owned(),
+    fn incomplete_delivery_receipt_distinguishes_retryable_sheet_suffix_from_unfocused_field() {
+        let retryable = TypeTextOutcome {
+            detail: " into AXTextField; Return was not sent in background".to_owned(),
             path: PATH_AX,
             verified: false,
             delivered_chars: Some(8),
             retryable_suffix: true,
         };
-        let bg_result = incomplete_delivery_result(&bg_outcome, 10);
-        let bg_sc = bg_result.structured_content.as_ref().unwrap();
-        assert_eq!(bg_sc["retryable"], true);
-        assert_eq!(bg_sc["retry_from_character"], 8);
-    }
+        let retry_sc = incomplete_delivery_result(&retryable, 10)
+            .structured_content
+            .unwrap();
+        assert_eq!(retry_sc["retryable"], true);
+        assert_eq!(retry_sc["retry_from_character"], 8);
 
-    #[test]
-    fn sheet_ax_submit_preserves_body_mutation_on_security_prompt_refusal() {
-        let capture = crate::input::keyboard::hid_sink::Capture::start();
-        let outcome = complete_sheet_ax_submit(
-            cua_driver_core::security_prompt::PromptInput::Allow,
-            "AXTextField",
-            "",
-            "",
-            8,
-            10,
-            || Err("security prompt active".to_owned()),
-            || false,
-        )
-        .expect("prompt refusal after AX body must preserve body mutation");
-        assert_eq!(capture.posted(), 0);
-        assert_eq!(outcome.path, PATH_AX);
-        assert!(!outcome.verified);
-        assert_eq!(outcome.delivered_chars, Some(8));
-        assert!(!outcome.retryable_suffix);
-        assert!(outcome.detail.contains("body confirmed via AX"));
-        assert!(outcome.detail.contains("security prompt active"));
-    }
-
-    #[test]
-    fn sheet_ax_submit_requires_positive_observation_never_failed_reads() {
-        use crate::ax::exact_target::AxWindowId;
-
-        let goto_sheet = AxWindowId::sheet(54655, 54482);
-        let open_panel = AxWindowId::sheet(54649, 54482);
-
-        // Ignored Return followed by unreadable AXValue (`None`) must NOT confirm!
-        assert!(!submit_effect_observed(
-            54655,
-            Some(goto_sheet),
-            Some(true),
-            Some("/tmp/a"),
-            None,
-        ));
-        // Unreadable window, field focus, and value (`None`, `None`, `None`) must NOT confirm!
-        assert!(!submit_effect_observed(
-            54655,
-            None,
-            None,
-            Some("/tmp/a"),
-            None,
-        ));
-        // Same sheet, same focused field, same value must NOT confirm!
-        assert!(!submit_effect_observed(
-            54655,
-            Some(goto_sheet),
-            Some(true),
-            Some("/tmp/a"),
-            Some("/tmp/a"),
-        ));
-        // Positive evidence: parent OpenPanel regained focus.
-        assert!(submit_effect_observed(
-            54655,
-            Some(open_panel),
-            None,
-            Some("/tmp/a"),
-            None,
-        ));
-        // Positive evidence: AX positively reports another focused UI element.
-        assert!(submit_effect_observed(
-            54655,
-            Some(goto_sheet),
-            Some(false),
-            Some("/tmp/a"),
-            Some("/tmp/a"),
-        ));
-        // Positive evidence: AX positively reports a changed string value.
-        assert!(submit_effect_observed(
-            54655,
-            Some(goto_sheet),
-            Some(true),
-            Some("/tmp/a"),
-            Some("/tmp/b"),
-        ));
-
-        // End-to-end through complete_sheet_ax_submit: ignored Return with failed read -> verified:false.
-        let capture = crate::input::keyboard::hid_sink::Capture::start();
-        let unverified = complete_sheet_ax_submit(
-            cua_driver_core::security_prompt::PromptInput::Allow,
-            "AXTextField",
-            "",
-            "",
-            8,
-            10,
-            || Ok(()),
-            || submit_effect_observed(54655, Some(goto_sheet), Some(true), Some("/tmp/a"), None),
-        )
-        .expect("unobserved submit completes without error");
-        assert_eq!(capture.posted(), 2, "single Return down/up");
-        assert!(
-            !unverified.verified,
-            "failed AX read after ignored Return must not claim verified:true"
-        );
-        assert_eq!(unverified.delivered_chars, Some(10));
-        assert!(unverified.detail.contains("no submit effect was observed"));
-
-        // Positive parent-panel focus transition confirms after polling past one failed read.
-        let mut polls = 0usize;
-        let confirmed = complete_sheet_ax_submit(
-            cua_driver_core::security_prompt::PromptInput::Allow,
-            "AXTextField",
-            "",
-            "",
-            8,
-            10,
-            || Ok(()),
-            || {
-                polls += 1;
-                if polls == 1 {
-                    submit_effect_observed(54655, None, None, Some("/tmp/a"), None)
-                } else {
-                    submit_effect_observed(54655, Some(open_panel), None, Some("/tmp/a"), None)
-                }
-            },
-        )
-        .expect("positive parent panel focus confirms submit");
-        assert!(confirmed.verified);
-        assert_eq!(polls, 2);
-        assert_eq!(confirmed.delivered_chars, Some(10));
+        let unfocused = TypeTextOutcome {
+            detail: " into AXTextField; Return was not sent because the field does not hold keyboard focus".to_owned(),
+            path: PATH_AX,
+            verified: false,
+            delivered_chars: Some(8),
+            retryable_suffix: false,
+        };
+        let unfocused_sc = incomplete_delivery_result(&unfocused, 10)
+            .structured_content
+            .unwrap();
+        assert_eq!(unfocused_sc["retryable"], false);
+        assert_eq!(unfocused_sc["delivered_chars"], 8);
+        assert!(unfocused_sc.get("retry_from_character").is_none());
     }
 
     #[test]
