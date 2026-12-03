@@ -640,9 +640,15 @@ fn raise_exact_window_of_pid_here(pid: i32, window_id: u32) -> bool {
         let Some(target) = target else {
             return false;
         };
+        let sheet_focused = focused_window_id_of_pid(pid)
+            .is_some_and(|w| w.root == window_id && w.own != window_id);
         let raised = perform_action(target, "AXRaise") == kAXErrorSuccess;
         let main = set_bool_attr_true(target, "AXMain") == kAXErrorSuccess;
-        let focused = set_bool_attr_true(target, "AXFocused") == kAXErrorSuccess;
+        let focused = if sheet_focused {
+            false
+        } else {
+            set_bool_attr_true(target, "AXFocused") == kAXErrorSuccess
+        };
         CFRelease(target as CFTypeRef);
         raised || main || focused
     }

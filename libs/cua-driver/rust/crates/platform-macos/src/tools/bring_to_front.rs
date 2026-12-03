@@ -278,30 +278,44 @@ fn is_attached_auxiliary_window(
     overlap_area(&candidate.bounds, &expanded_target) > 0.0
 }
 
-fn ax_window_subroles_of_pid(pid: i32) -> std::collections::HashMap<u32, Option<String>> {
-    use core_foundation::base::CFRelease;
+#[derive(Default)]
+struct AxWindowFrontContext {
+    subroles: std::collections::HashMap<u32, Option<String>>,
+    attached_sheet_ids: std::collections::HashSet<u32>,
+}
+
+fn ax_window_front_context_of_pid(pid: i32, target_window_id: u32) -> AxWindowFrontContext {
     use crate::ax::bindings::{
         ax_get_window_id, copy_ax_windows, copy_string_attr, AXUIElementCreateApplication,
         AXUIElementSetMessagingTimeout,
     };
+    use core_foundation::base::CFRelease;
 
-    let mut subroles = std::collections::HashMap::new();
+    let mut context = AxWindowFrontContext::default();
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
-            return subroles;
+            return context;
         }
         AXUIElementSetMessagingTimeout(app, 0.25);
         for window in copy_ax_windows(app) {
             if let Some(id) = ax_get_window_id(window) {
                 let subrole = copy_string_attr(window, "AXSubrole");
-                subroles.insert(id, subrole);
+                context.subroles.insert(id, subrole);
+                if id == target_window_id {
+                    for sheet in crate::ax::exact_target::attached_sheets(window) {
+                        if let Some(sheet_id) = ax_get_window_id(sheet) {
+                            context.attached_sheet_ids.insert(sheet_id);
+                        }
+                        CFRelease(sheet as *const std::ffi::c_void);
+                    }
+                }
             }
             CFRelease(window as *const std::ffi::c_void);
         }
         CFRelease(app as *const std::ffi::c_void);
     }
-    subroles
+    context
 }
 
 fn front_window_of_process_on_target_display_with<F>(
@@ -310,10 +324,11 @@ fn front_window_of_process_on_target_display_with<F>(
     pid: i32,
     window_id: u32,
     target_focused: bool,
-    mut lookup_subroles: F,
+    focused_sheet_id: Option<u32>,
+    mut lookup_context: F,
 ) -> Option<u32>
 where
-    F: FnMut() -> std::collections::HashMap<u32, Option<String>>,
+    F: FnMut() -> AxWindowFrontContext,
 {
     let target = windows.iter().find(|w| w.window_id == window_id)?;
     let target_display = display_holding(&target.bounds, displays);
@@ -328,19 +343,25 @@ where
     if top.window_id == window_id || !target_focused {
         return Some(top.window_id);
     }
-    // When AX already confirms window_id is the focused window of pid, ignore
-    // untitled non-standard attached child windows (such as macOS Writing Tools
-    // affordances or popovers) ordered above it.
-    let subroles = lookup_subroles();
+    // When AX already confirms window_id (or a modal AXSheet attached to it) is
+    // the focused window of pid, ignore its attached modal sheets (such as
+    // NSOpenPanel / Go-to-Folder) and untitled non-standard attached child
+    // windows (such as macOS Writing Tools affordances or popovers) ordered above it.
+    let context = lookup_context();
     same_process
         .into_iter()
         .find(|window| {
             window.window_id == window_id
-                || !is_attached_auxiliary_window(
-                    window,
-                    target,
-                    subroles.get(&window.window_id).and_then(|s| s.as_deref()),
-                )
+                || !(Some(window.window_id) == focused_sheet_id
+                    || context.attached_sheet_ids.contains(&window.window_id)
+                    || is_attached_auxiliary_window(
+                        window,
+                        target,
+                        context
+                            .subroles
+                            .get(&window.window_id)
+                            .and_then(|s| s.as_deref()),
+                    ))
         })
         .map(|window| window.window_id)
 }
@@ -358,7 +379,8 @@ fn front_window_of_process_on_target_display(
         pid,
         window_id,
         false,
-        std::collections::HashMap::new,
+        None,
+        AxWindowFrontContext::default,
     )
 }
 
@@ -372,15 +394,24 @@ fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
         .iter()
         .max_by_key(|window| window.z_index)
         .map(|window| window.window_id);
-    let focused_window_id = crate::ax::bindings::focused_window_id_of_pid(pid)
+    let focused_window = crate::ax::bindings::focused_window_id_of_pid(pid);
+    let target_focused = focused_window.is_some_and(|window| window.is(window_id));
+    let focused_window_id = if target_focused {
+        Some(window_id)
+    } else {
+        focused_window.map(|window| window.own)
+    };
+    let focused_sheet_id = focused_window
+        .filter(|window| window.is(window_id) && window.own != window_id)
         .map(|window| window.own);
     let process_front_window_on_display = front_window_of_process_on_target_display_with(
         &windows,
         &active_display_bounds(),
         pid,
         window_id,
-        focused_window_id == Some(window_id),
-        || ax_window_subroles_of_pid(pid),
+        target_focused,
+        focused_sheet_id,
+        || ax_window_front_context_of_pid(pid, window_id),
     );
     ExactWindowObservation {
         workspace_frontmost_pid: crate::apps::frontmost_pid(),
@@ -425,8 +456,9 @@ pub(crate) fn activate_exact_window_blocking(pid: i32, window_id: u32) -> bool {
     let Ok(app) = running_application(pid) else {
         return false;
     };
-    crate::input::skylight::set_front_process_persistently(pid, window_id);
-    crate::input::skylight::make_exact_window_key(pid, window_id);
+    let focus_wid = crate::input::skylight::active_window_for_focus(pid, window_id);
+    crate::input::skylight::set_front_process_persistently(pid, focus_wid);
+    crate::input::skylight::make_exact_window_key(pid, focus_wid);
     unsafe {
         app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
     };
@@ -617,10 +649,11 @@ impl BringToFrontTool {
             // native-key. Pair both with public Cocoa activation and re-assert
             // only the exact AX window below; the three independent
             // postconditions remain authoritative over every request receipt.
+            let focus_wid = crate::input::skylight::active_window_for_focus(pid, window_id);
             let skylight_process_accepted =
-                crate::input::skylight::set_front_process_persistently(pid, window_id);
+                crate::input::skylight::set_front_process_persistently(pid, focus_wid);
             let skylight_exact_accepted =
-                crate::input::skylight::make_exact_window_key(pid, window_id);
+                crate::input::skylight::make_exact_window_key(pid, focus_wid);
             let cocoa_accepted = unsafe {
                 app.activateWithOptions(
                     NSApplicationActivationOptions::NSApplicationActivateAllWindows,
@@ -951,7 +984,12 @@ mod tests {
 
     #[test]
     fn attached_untitled_auxiliary_child_window_does_not_mask_focused_target() {
-        let displays = vec![WindowBounds { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 }];
+        let displays = vec![WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        }];
         let target = window(50166, 42, 5, 185.0);
         let mut writing_tools = window(50175, 42, 6, 149.0);
         writing_tools.title.clear();
@@ -961,11 +999,12 @@ mod tests {
             width: 53.0,
             height: 48.0,
         };
-        let subroles = || {
-            std::collections::HashMap::from([
+        let context = || AxWindowFrontContext {
+            subroles: std::collections::HashMap::from([
                 (50175u32, Some("AXDialog".to_string())),
                 (50166u32, Some("AXStandardWindow".to_string())),
-            ])
+            ]),
+            attached_sheet_ids: std::collections::HashSet::new(),
         };
         assert_eq!(
             front_window_of_process_on_target_display_with(
@@ -974,7 +1013,8 @@ mod tests {
                 42,
                 50166,
                 true,
-                subroles,
+                None,
+                context,
             ),
             Some(50166)
         );
@@ -985,15 +1025,17 @@ mod tests {
                 42,
                 50166,
                 false,
-                subroles,
+                None,
+                context,
             ),
             Some(50175)
         );
-        let std_subroles = || {
-            std::collections::HashMap::from([
+        let std_context = || AxWindowFrontContext {
+            subroles: std::collections::HashMap::from([
                 (50175u32, Some("AXStandardWindow".to_string())),
                 (50166u32, Some("AXStandardWindow".to_string())),
-            ])
+            ]),
+            attached_sheet_ids: std::collections::HashSet::new(),
         };
         assert_eq!(
             front_window_of_process_on_target_display_with(
@@ -1002,9 +1044,60 @@ mod tests {
                 42,
                 50166,
                 true,
-                std_subroles,
+                None,
+                std_context,
             ),
             Some(50175)
+        );
+    }
+
+    #[test]
+    fn attached_titled_modal_sheet_and_nested_sheet_do_not_mask_focused_target() {
+        let displays = vec![WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        }];
+        let host = window(54482, 42, 5, 100.0);
+        let mut open_panel = window(54649, 42, 6, 150.0);
+        open_panel.title = "打开".to_string();
+        let mut go_to_folder = window(54655, 42, 7, 200.0);
+        go_to_folder.title.clear();
+        let sibling = window(54999, 42, 8, 220.0);
+
+        let context = || AxWindowFrontContext {
+            subroles: std::collections::HashMap::from([(
+                54482u32,
+                Some("AXStandardWindow".to_string()),
+            )]),
+            attached_sheet_ids: std::collections::HashSet::from([54649u32, 54655u32]),
+        };
+
+        assert_eq!(
+            front_window_of_process_on_target_display_with(
+                &[go_to_folder.clone(), open_panel.clone(), host.clone()],
+                &displays,
+                42,
+                54482,
+                true,
+                Some(54655),
+                context,
+            ),
+            Some(54482)
+        );
+        // An independent sibling AXWindow above the sheets still blocks verification.
+        assert_eq!(
+            front_window_of_process_on_target_display_with(
+                &[sibling, go_to_folder, open_panel, host],
+                &displays,
+                42,
+                54482,
+                true,
+                Some(54655),
+                context,
+            ),
+            Some(54999)
         );
     }
 

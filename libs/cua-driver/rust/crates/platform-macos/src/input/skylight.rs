@@ -1553,17 +1553,13 @@ pub fn with_foreground_assist(
         anyhow::bail!("could not resolve exact window for foreground input");
     }
 
-    if preserves_exact_existing_focus(
-        prev_ok,
-        prev_psn,
-        target_psn,
-        crate::ax::bindings::focused_window_id_of_pid(target_pid),
-        target_wid,
-    ) {
+    let focused_window = crate::ax::bindings::focused_window_id_of_pid(target_pid);
+    if preserves_exact_existing_focus(prev_ok, prev_psn, target_psn, focused_window, target_wid) {
         body()?;
         return Ok(false);
     }
-    if unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) } != 0 {
+    let focus_wid = active_window_for_focus_id(focused_window, target_wid);
+    if unsafe { set_front(target_psn.as_ptr() as *const c_void, focus_wid, 0x400) } != 0 {
         anyhow::bail!("WindowServer rejected foreground input activation");
     }
     // `set_front` moves WindowServer's front process but does not make the
@@ -1588,11 +1584,36 @@ pub fn with_foreground_assist(
     Ok(true)
 }
 
+/// When an attached modal `AXSheet` (such as an `NSOpenPanel` or its nested
+/// Go-to-Folder sheet) holds focus for `target_wid`, address that sheet rather
+/// than forcing `make_exact_window_key` / `AXFocused=true` onto the locked host
+/// window, which can disturb or clear the sheet's text-field focus.
+pub(crate) fn active_window_for_focus_id(
+    focused: Option<crate::ax::exact_target::AxWindowId>,
+    target_wid: u32,
+) -> u32 {
+    match focused {
+        Some(window) if window.root == target_wid && window.own != target_wid => window.own,
+        _ => target_wid,
+    }
+}
+
+pub(crate) fn active_window_for_focus(target_pid: libc::pid_t, target_wid: u32) -> u32 {
+    active_window_for_focus_id(
+        crate::ax::bindings::focused_window_id_of_pid(target_pid),
+        target_wid,
+    )
+}
+
 fn focus_exact_window(target_pid: libc::pid_t, target_wid: u32) -> bool {
-    make_exact_window_key(target_pid, target_wid);
+    let focus_wid = active_window_for_focus(target_pid, target_wid);
+    let sheet_active = focus_wid != target_wid;
+    make_exact_window_key(target_pid, focus_wid);
     // Making the process frontmost is not sufficient when another window of
     // that same process is already key. Complete the exact-window sequence
-    // with AXRaise, as required by make_exact_window_key's contract.
+    // with AXRaise, as required by make_exact_window_key's contract. When a
+    // modal AXSheet is attached and focused on target_wid, raise the host
+    // window without overwriting AXFocused on the parent window.
     unsafe {
         use crate::ax::bindings::{
             ax_get_window_id, copy_ax_windows_including, perform_action, set_bool_attr_true,
@@ -1608,7 +1629,9 @@ fn focus_exact_window(target_pid: libc::pid_t, target_wid: u32) -> bool {
                     AXUIElementSetMessagingTimeout(window, 0.25);
                     perform_action(window, "AXRaise");
                     set_bool_attr_true(window, "AXMain");
-                    set_bool_attr_true(window, "AXFocused");
+                    if !sheet_active {
+                        set_bool_attr_true(window, "AXFocused");
+                    }
                 }
                 core_foundation::base::CFRelease(window as _);
             }
@@ -1737,16 +1760,18 @@ pub fn with_foreground_hid_activation(
         return action();
     }
 
-    let activated = unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) };
+    let focus_wid = active_window_for_focus_id(focused_window_id, target_wid);
+    let activated = unsafe { set_front(target_psn.as_ptr() as *const c_void, focus_wid, 0x400) };
     if activated != 0 {
         anyhow::bail!("WindowServer rejected foreground HID activation");
     }
 
     // A slow app can take longer than one wait to install its key window.
-    // Keep both attempts tied to the exact requested window.
+    // Keep both attempts tied to the exact requested window (or its focused sheet).
     let mut focused = focus_exact_window(target_pid, target_wid);
     if !focused {
-        unsafe { set_front(target_psn.as_ptr() as *const c_void, target_wid, 0x400) };
+        let retry_wid = active_window_for_focus(target_pid, target_wid);
+        unsafe { set_front(target_psn.as_ptr() as *const c_void, retry_wid, 0x400) };
         focused = focus_exact_window(target_pid, target_wid);
     }
     if !focused {
@@ -1803,6 +1828,21 @@ mod tests {
         assert!(!note_post_status(WINDOWSERVER_INVALID_CONNECTION));
         assert!(windowserver_connection_invalid());
         reset_windowserver_connection_invalid_for_test();
+    }
+
+    #[test]
+    fn active_window_for_focus_targets_attached_sheet_only_for_its_host() {
+        let sheet = AxWindowId {
+            own: 54655,
+            root: 54482,
+        };
+        assert_eq!(super::active_window_for_focus_id(Some(sheet), 54482), 54655);
+        assert_eq!(super::active_window_for_focus_id(Some(sheet), 99999), 99999);
+        assert_eq!(
+            super::active_window_for_focus_id(Some(AxWindowId::window(54482)), 54482),
+            54482
+        );
+        assert_eq!(super::active_window_for_focus_id(None, 54482), 54482);
     }
 
     #[test]

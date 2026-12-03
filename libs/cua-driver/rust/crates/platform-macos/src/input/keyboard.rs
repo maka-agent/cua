@@ -529,6 +529,37 @@ pub fn type_text_global(
 /// Sharing forward virtual keycodes and modifier transitions, not the Unicode
 /// payload carried by keycode 0, so the ordinary text synthesis path cannot be
 /// used for them.
+/// Type `text` onto the global HID queue using Unicode CGEvent payloads (and
+/// hardware keycodes for control keys such as Return/Tab/Escape).
+///
+/// Reserved for bounded foreground HID activation where PID-routed posting is
+/// discarded by macOS (for example AppKit modal `AXSheet` panels such as
+/// `NSOpenPanel`'s Go-to-Folder sheet). Unlike [`type_text_physical_global`],
+/// this supports arbitrary Unicode paths and symbols.
+pub fn type_text_global_unicode(
+    prompt: PromptInput,
+    text: &str,
+    inter_char_delay_ms: u64,
+) -> anyhow::Result<()> {
+    crate::security_prompt::refuse_frontmost_keys(prompt)?;
+
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    for ch in text.chars() {
+        let (down, up) = char_key_events(&source, ch)?;
+        post_hid_key(&down);
+        key_gap_sleep();
+        post_hid_key(&up);
+        let extra = std::time::Duration::from_millis(inter_char_delay_ms).saturating_sub(key_gap());
+        if !extra.is_zero() {
+            std::thread::sleep(extra);
+        } else {
+            key_gap_sleep();
+        }
+    }
+    Ok(())
+}
+
 pub fn type_text_physical_global(
     prompt: PromptInput,
     text: &str,
@@ -1761,5 +1792,17 @@ mod bench {
                 text.chars().count()
             );
         }
+    }
+
+    #[test]
+    fn type_text_global_unicode_posts_unicode_and_control_events_on_hid_queue() {
+        let capture = hid_sink::Capture::start();
+        type_text_global_unicode(PromptInput::Allow, "/tmp/中文\n", 0)
+            .expect("unicode path + Return should post via HID");
+        assert_eq!(
+            capture.posted(),
+            16,
+            "8 characters * 2 (down+up) HID events"
+        );
     }
 }

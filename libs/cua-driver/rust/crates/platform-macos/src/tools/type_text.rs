@@ -1558,6 +1558,46 @@ fn type_text_in_key_window(
                 )?;
                 ((false, None), true)
             }
+            Some(wid) if target_is_attached_sheet(pid, wid, element_ptr_and_idx) => {
+                // Modal AppKit sheets (such as NSOpenPanel's Go-to-Folder sheet)
+                // silently discard CGEventPostToPid/SLEventPostToPid keystrokes
+                // even when frontmost, while global HID Unicode events land
+                // reliably. Guard the exact host window (preserving the sheet's
+                // focus) and verify read-back via AXValue.
+                let mut typed_delivery = (false, None);
+                crate::input::skylight::with_foreground_hid_activation(
+                    pid as libc::pid_t,
+                    wid,
+                    || {
+                        ensure_enabled()?;
+                        if let Some((ptr, _)) = element_ptr_and_idx {
+                            let _ = crate::input::ax_actions::focus_element(ptr);
+                            if foreground_settle_ms > 0
+                                && !crate::input::ax_actions::is_element_focused(pid, ptr)
+                            {
+                                std::thread::sleep(FOCUS_REAPPLY_DELAY);
+                                let _ = crate::input::ax_actions::focus_element(ptr);
+                            }
+                        }
+                        if foreground_settle_ms > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                foreground_settle_ms,
+                            ));
+                        }
+                        crate::input::keyboard::type_text_global_unicode(prompt, text, delay_ms)?;
+                        let deadline = std::time::Instant::now() + DELIVERY_DRAIN_TIMEOUT;
+                        typed_delivery = await_typed_delivery(
+                            before.as_deref(),
+                            text,
+                            deadline,
+                            || read_axvalue_bound(pid, element_ptr_and_idx, Some(wid)),
+                            || false,
+                        );
+                        Ok(())
+                    },
+                )?;
+                (typed_delivery, true)
+            }
             Some(wid) if is_browser_pid(pid) => {
                 // A browser needs a real activation, and its text focus kept.
                 // A SkyLight front alone is not a Cocoa activation: the
@@ -1784,7 +1824,21 @@ fn type_text_in_key_window(
         }
         if ax_progress == Some(TypedProgress::Complete) {
             let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
+            let on_attached_sheet = window_id
+                .is_some_and(|wid| target_is_attached_sheet(pid, wid, element_ptr_and_idx));
             let submitted = match submit_body {
+                Some(body) if on_attached_sheet => {
+                    return Ok(TypeTextDelivery::Typed(TypeTextOutcome {
+                        detail: format!(
+                            " into{idx_str} {role} \"{title}\"; Return was not sent in \
+                             background because modal sheets ignore PID-routed keys — retry \
+                             with delivery_mode:\"foreground\""
+                        ),
+                        path: PATH_AX,
+                        verified: false,
+                        delivered_chars: insert_observed.then(|| body.chars().count()),
+                    }));
+                }
                 Some(_) if return_reaches_field => {
                     crate::input::keyboard::type_text_with_delay(pid, "\n", 0)?;
                     ", then pressed Return"
@@ -1986,6 +2040,29 @@ fn replace_utf16_range(value: &str, location: usize, length: usize, body: &str) 
     let head = String::from_utf16(&units[..location]).ok()?;
     let tail = String::from_utf16(&units[end..]).ok()?;
     Some(format!("{head}{body}{tail}"))
+}
+
+fn is_attached_sheet_window(
+    focused: Option<crate::ax::exact_target::AxWindowId>,
+    element_window: Option<crate::ax::exact_target::AxWindowId>,
+    host_window_id: u32,
+) -> bool {
+    let matches_sheet = |window: crate::ax::exact_target::AxWindowId| {
+        window.root == host_window_id && window.own != host_window_id
+    };
+    element_window.is_some_and(matches_sheet) || focused.is_some_and(matches_sheet)
+}
+
+fn target_is_attached_sheet(
+    pid: i32,
+    host_window_id: u32,
+    element_ptr_and_idx: Option<(usize, Option<usize>)>,
+) -> bool {
+    let element_window = element_ptr_and_idx.and_then(|(ptr, _)| unsafe {
+        crate::ax::exact_target::element_window_id(ptr as AXUIElementRef)
+    });
+    let focused = crate::ax::bindings::focused_window_id_of_pid(pid);
+    is_attached_sheet_window(focused, element_window, host_window_id)
 }
 
 fn is_text_input_role(role: &str) -> bool {
@@ -2654,5 +2731,29 @@ mod tests {
         }
         assert!(screen_sharing_delivery_error(true, true, Some(7)).is_none());
         assert!(screen_sharing_delivery_error(false, false, None).is_none());
+    }
+
+    #[test]
+    fn attached_sheet_detection_matches_only_child_sheets_of_target_host() {
+        use crate::ax::exact_target::AxWindowId;
+
+        let host_win = AxWindowId::window(54482);
+        let sheet = AxWindowId {
+            own: 54655,
+            root: 54482,
+        };
+        let other_sheet = AxWindowId {
+            own: 60001,
+            root: 60000,
+        };
+
+        assert!(is_attached_sheet_window(Some(sheet), None, 54482));
+        assert!(is_attached_sheet_window(None, Some(sheet), 54482));
+        assert!(!is_attached_sheet_window(
+            Some(host_win),
+            Some(host_win),
+            54482
+        ));
+        assert!(!is_attached_sheet_window(Some(other_sheet), None, 54482));
     }
 }
