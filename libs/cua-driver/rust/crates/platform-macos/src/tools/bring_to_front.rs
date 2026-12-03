@@ -147,7 +147,7 @@ fn def() -> &'static ToolDef {
 struct ExactWindowObservation {
     workspace_frontmost_pid: Option<i32>,
     front_process_matches_target: Option<bool>,
-    focused_window_id: Option<u32>,
+    focused_window: Option<crate::ax::exact_target::AxWindowId>,
     frontmost_ordinary_window_id: Option<u32>,
     process_front_window_on_display: Option<u32>,
     target_visible_ordinary: bool,
@@ -167,7 +167,12 @@ impl ExactWindowObservation {
     }
 
     fn exact_window_focused(self, window_id: u32) -> bool {
-        self.focused_window_id == Some(window_id)
+        self.focused_window
+            .is_some_and(|focused| focused.is(window_id))
+    }
+
+    fn observed_focused_window_id(self) -> Option<u32> {
+        self.focused_window.and_then(|focused| focused.own())
     }
 
     fn exact_window_front_in_process_on_display(self, window_id: u32) -> bool {
@@ -309,6 +314,18 @@ fn ax_window_front_context_of_pid(pid: i32, target_window_id: u32) -> AxWindowFr
                         }
                         CFRelease(sheet as *const std::ffi::c_void);
                     }
+                } else {
+                    for sheet in crate::ax::exact_target::attached_sheets(window) {
+                        if ax_get_window_id(sheet) == Some(target_window_id) {
+                            for nested in crate::ax::exact_target::attached_sheets(sheet) {
+                                if let Some(nested_id) = ax_get_window_id(nested) {
+                                    context.attached_sheet_ids.insert(nested_id);
+                                }
+                                CFRelease(nested as *const std::ffi::c_void);
+                            }
+                        }
+                        CFRelease(sheet as *const std::ffi::c_void);
+                    }
                 }
             }
             CFRelease(window as *const std::ffi::c_void);
@@ -324,6 +341,7 @@ fn front_window_of_process_on_target_display_with<F>(
     pid: i32,
     window_id: u32,
     target_focused: bool,
+    focused_sheet_active: bool,
     focused_sheet_id: Option<u32>,
     mut lookup_context: F,
 ) -> Option<u32>
@@ -343,25 +361,30 @@ where
     if top.window_id == window_id || !target_focused {
         return Some(top.window_id);
     }
-    // When AX already confirms window_id (or a modal AXSheet attached to it) is
-    // the focused window of pid, ignore its attached modal sheets (such as
-    // NSOpenPanel / Go-to-Folder) and untitled non-standard attached child
-    // windows (such as macOS Writing Tools affordances or popovers) ordered above it.
+    // When a modal AXSheet attached to window_id holds focus, require positive
+    // AX attachment evidence for any window ordered above window_id so an
+    // unrelated untitled non-key panel cannot slip past via the auxiliary
+    // heuristic. Otherwise keep the existing untitled non-standard affordance
+    // filter (e.g. macOS Writing Tools popovers) for ordinary focused windows.
     let context = lookup_context();
     same_process
         .into_iter()
         .find(|window| {
             window.window_id == window_id
-                || !(Some(window.window_id) == focused_sheet_id
-                    || context.attached_sheet_ids.contains(&window.window_id)
-                    || is_attached_auxiliary_window(
-                        window,
-                        target,
-                        context
-                            .subroles
-                            .get(&window.window_id)
-                            .and_then(|s| s.as_deref()),
-                    ))
+                || !(if focused_sheet_active {
+                    Some(window.window_id) == focused_sheet_id
+                        || context.attached_sheet_ids.contains(&window.window_id)
+                } else {
+                    context.attached_sheet_ids.contains(&window.window_id)
+                        || is_attached_auxiliary_window(
+                            window,
+                            target,
+                            context
+                                .subroles
+                                .get(&window.window_id)
+                                .and_then(|s| s.as_deref()),
+                        )
+                })
         })
         .map(|window| window.window_id)
 }
@@ -378,6 +401,7 @@ fn front_window_of_process_on_target_display(
         displays,
         pid,
         window_id,
+        false,
         false,
         None,
         AxWindowFrontContext::default,
@@ -396,27 +420,23 @@ fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
         .map(|window| window.window_id);
     let focused_window = crate::ax::bindings::focused_window_id_of_pid(pid);
     let target_focused = focused_window.is_some_and(|window| window.is(window_id));
-    let focused_window_id = if target_focused {
-        Some(window_id)
-    } else {
-        focused_window.map(|window| window.own)
-    };
-    let focused_sheet_id = focused_window
-        .filter(|window| window.is(window_id) && window.own != window_id)
-        .map(|window| window.own);
+    let focused_sheet_active = focused_window.is_some_and(|window| window.is_sheet_for(window_id));
+    let focused_sheet_id =
+        focused_window.and_then(|window| window.addressable_sheet_id_for(window_id));
     let process_front_window_on_display = front_window_of_process_on_target_display_with(
         &windows,
         &active_display_bounds(),
         pid,
         window_id,
         target_focused,
+        focused_sheet_active,
         focused_sheet_id,
         || ax_window_front_context_of_pid(pid, window_id),
     );
     ExactWindowObservation {
         workspace_frontmost_pid: crate::apps::frontmost_pid(),
         front_process_matches_target: crate::input::skylight::front_process_matches(pid, window_id),
-        focused_window_id,
+        focused_window,
         frontmost_ordinary_window_id,
         process_front_window_on_display,
         target_visible_ordinary,
@@ -456,9 +476,16 @@ pub(crate) fn activate_exact_window_blocking(pid: i32, window_id: u32) -> bool {
     let Ok(app) = running_application(pid) else {
         return false;
     };
-    let focus_wid = crate::input::skylight::active_window_for_focus(pid, window_id);
-    crate::input::skylight::set_front_process_persistently(pid, focus_wid);
-    crate::input::skylight::make_exact_window_key(pid, focus_wid);
+    match crate::input::skylight::active_window_for_focus(pid, window_id) {
+        crate::input::skylight::FocusTarget::Window(focus_wid)
+        | crate::input::skylight::FocusTarget::Sheet(focus_wid) => {
+            crate::input::skylight::set_front_process_persistently(pid, focus_wid);
+            crate::input::skylight::make_exact_window_key(pid, focus_wid);
+        }
+        crate::input::skylight::FocusTarget::UnaddressableSheet => {
+            crate::input::skylight::set_front_process_persistently(pid, window_id);
+        }
+    }
     unsafe {
         app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
     };
@@ -517,7 +544,7 @@ fn exact_result(
             "frontmost_pid": frontmost_pid,
             "workspace_frontmost_pid": observation.workspace_frontmost_pid,
             "front_process_matches_target": observation.front_process_matches_target,
-            "focused_window_id": observation.focused_window_id,
+            "focused_window_id": observation.observed_focused_window_id(),
             "frontmost_ordinary_window_id": observation.frontmost_ordinary_window_id,
             "process_front_window_on_display": observation.process_front_window_on_display,
         }
@@ -649,11 +676,18 @@ impl BringToFrontTool {
             // native-key. Pair both with public Cocoa activation and re-assert
             // only the exact AX window below; the three independent
             // postconditions remain authoritative over every request receipt.
-            let focus_wid = crate::input::skylight::active_window_for_focus(pid, window_id);
-            let skylight_process_accepted =
-                crate::input::skylight::set_front_process_persistently(pid, focus_wid);
-            let skylight_exact_accepted =
-                crate::input::skylight::make_exact_window_key(pid, focus_wid);
+            let (skylight_process_accepted, skylight_exact_accepted) =
+                match crate::input::skylight::active_window_for_focus(pid, window_id) {
+                    crate::input::skylight::FocusTarget::Window(focus_wid)
+                    | crate::input::skylight::FocusTarget::Sheet(focus_wid) => (
+                        crate::input::skylight::set_front_process_persistently(pid, focus_wid),
+                        crate::input::skylight::make_exact_window_key(pid, focus_wid),
+                    ),
+                    crate::input::skylight::FocusTarget::UnaddressableSheet => (
+                        crate::input::skylight::set_front_process_persistently(pid, window_id),
+                        false,
+                    ),
+                };
             let cocoa_accepted = unsafe {
                 app.activateWithOptions(
                     NSApplicationActivationOptions::NSApplicationActivateAllWindows,
@@ -804,7 +838,7 @@ mod tests {
         ExactWindowObservation {
             workspace_frontmost_pid,
             front_process_matches_target,
-            focused_window_id,
+            focused_window: focused_window_id.map(crate::ax::exact_target::AxWindowId::window),
             frontmost_ordinary_window_id,
             process_front_window_on_display: frontmost_ordinary_window_id,
             target_visible_ordinary,
@@ -819,7 +853,7 @@ mod tests {
         ExactWindowObservation {
             workspace_frontmost_pid: Some(42),
             front_process_matches_target: Some(true),
-            focused_window_id,
+            focused_window: focused_window_id.map(crate::ax::exact_target::AxWindowId::window),
             frontmost_ordinary_window_id: global_front_window_id,
             process_front_window_on_display,
             target_visible_ordinary: true,
@@ -1013,6 +1047,7 @@ mod tests {
                 42,
                 50166,
                 true,
+                false,
                 None,
                 context,
             ),
@@ -1024,6 +1059,7 @@ mod tests {
                 &displays,
                 42,
                 50166,
+                false,
                 false,
                 None,
                 context,
@@ -1044,6 +1080,7 @@ mod tests {
                 42,
                 50166,
                 true,
+                false,
                 None,
                 std_context,
             ),
@@ -1081,6 +1118,7 @@ mod tests {
                 42,
                 54482,
                 true,
+                true,
                 Some(54655),
                 context,
             ),
@@ -1089,15 +1127,70 @@ mod tests {
         // An independent sibling AXWindow above the sheets still blocks verification.
         assert_eq!(
             front_window_of_process_on_target_display_with(
-                &[sibling, go_to_folder, open_panel, host],
+                &[
+                    sibling,
+                    go_to_folder.clone(),
+                    open_panel.clone(),
+                    host.clone()
+                ],
                 &displays,
                 42,
                 54482,
+                true,
                 true,
                 Some(54655),
                 context,
             ),
             Some(54999)
+        );
+        // An unrelated untitled non-key panel (smaller, overlapping, AXDialog/missing subrole)
+        // above a focused sheet must NOT be skipped by the auxiliary fallback.
+        let mut unrelated_panel = window(55001, 42, 9, 150.0);
+        unrelated_panel.title.clear();
+        unrelated_panel.bounds = WindowBounds {
+            x: 150.0,
+            y: 120.0,
+            width: 240.0,
+            height: 160.0,
+        };
+        assert_eq!(
+            front_window_of_process_on_target_display_with(
+                &[unrelated_panel, go_to_folder, open_panel, host],
+                &displays,
+                42,
+                54482,
+                true,
+                true,
+                Some(54655),
+                || AxWindowFrontContext {
+                    subroles: std::collections::HashMap::from([
+                        (54482u32, Some("AXStandardWindow".to_string())),
+                        (55001u32, Some("AXDialog".to_string())),
+                    ]),
+                    attached_sheet_ids: std::collections::HashSet::from([54649u32, 54655u32]),
+                },
+            ),
+            Some(55001)
+        );
+    }
+
+    #[test]
+    fn exact_result_preserves_raw_focused_sheet_id_in_observation() {
+        let obs = ExactWindowObservation {
+            workspace_frontmost_pid: Some(42),
+            front_process_matches_target: Some(true),
+            focused_window: Some(crate::ax::exact_target::AxWindowId::sheet(54655, 54482)),
+            frontmost_ordinary_window_id: Some(54655),
+            process_front_window_on_display: Some(54482),
+            target_visible_ordinary: true,
+        };
+        let result = exact_result(42, 54482, "skylight_process_exact_cocoa_ax", true, obs);
+        let structured = result.structured_content.expect("structured result");
+        assert_eq!(structured["activated"], true);
+        assert_eq!(structured["exact_window_effect"]["focused"], true);
+        assert_eq!(
+            structured["observed"]["focused_window_id"], 54655,
+            "diagnostic must retain the raw focused sheet id, not normalize it to host"
         );
     }
 

@@ -27,9 +27,38 @@ pub(crate) const DEFAULT_KEY_GAP: std::time::Duration = std::time::Duration::fro
 /// Key down→up gap and inter-key pacing: `DEFAULT_KEY_GAP`, or the
 /// host's `CUA_DRIVER_KEY_GAP_MS` clamped by `cua_driver_core::key_pacing`.
 /// Read once: pacing is a launch-time knob, not a per-call one.
-fn key_gap() -> std::time::Duration {
+pub(crate) fn effective_key_gap() -> std::time::Duration {
     static GAP: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| cua_driver_core::key_pacing::key_gap_from_env(DEFAULT_KEY_GAP))
+}
+
+fn key_gap() -> std::time::Duration {
+    effective_key_gap()
+}
+
+/// Sleep after a key-up in per-character synthesis: at least `gap`, or
+/// `inter_char_delay_ms` when larger. Shared with `type_text` admission budgeting.
+pub(crate) fn inter_char_sleep(
+    inter_char_delay_ms: u64,
+    gap: std::time::Duration,
+) -> std::time::Duration {
+    std::time::Duration::from_millis(inter_char_delay_ms).max(gap)
+}
+
+/// Collapse CRLF (`\r\n`) pairs into a single `\n` so a Windows-style
+/// line ending produces one physical Return key press rather than two.
+pub(crate) fn logical_key_chars(text: &str) -> Vec<char> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            chars.next();
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn key_gap_sleep() {
@@ -361,48 +390,96 @@ pub(super) fn with_global_modifier_keys<T>(
 /// Hand one key event to the global HID queue.
 fn post_hid_key(event: &CGEvent) {
     #[cfg(test)]
-    if hid_sink::record() {
+    if hid_sink::record(event) {
         return;
     }
     event.post(core_graphics::event::CGEventTapLocation::HID);
 }
 
 /// Test seam for [`post_hid_key`]: while a [`hid_sink::Capture`] is live on
-/// this thread, key events are counted instead of posted.
+/// this thread, key events are recorded instead of posted to WindowServer.
 #[cfg(test)]
 pub(crate) mod hid_sink {
-    use std::cell::Cell;
+    use core_graphics::event::{CGEvent, CGEventType, EventField};
+    use foreign_types::ForeignType;
+    use std::cell::RefCell;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct CapturedHidEvent {
+        pub(crate) key_code: u16,
+        pub(crate) key_down: bool,
+        pub(crate) flags: u64,
+        pub(crate) unicode: Option<String>,
+    }
+
+    extern "C" {
+        fn CGEventKeyboardGetUnicodeString(
+            event: core_graphics::sys::CGEventRef,
+            max_string_length: usize,
+            actual_string_length: *mut usize,
+            unicode_string: *mut u16,
+        );
+    }
+
+    fn inspect(event: &CGEvent) -> CapturedHidEvent {
+        let key_code = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+        let key_down = matches!(event.get_type(), CGEventType::KeyDown);
+        let flags = event.get_flags().bits();
+        let mut buf = [0u16; 16];
+        let mut actual: usize = 0;
+        unsafe {
+            CGEventKeyboardGetUnicodeString(
+                event.as_ptr(),
+                buf.len(),
+                &mut actual,
+                buf.as_mut_ptr(),
+            );
+        }
+        let unicode = (actual > 0).then(|| String::from_utf16_lossy(&buf[..actual.min(buf.len())]));
+        CapturedHidEvent {
+            key_code,
+            key_down,
+            flags,
+            unicode,
+        }
+    }
 
     thread_local! {
-        static POSTED: Cell<Option<usize>> = const { Cell::new(None) };
+        static EVENTS: RefCell<Option<Vec<CapturedHidEvent>>> = const { RefCell::new(None) };
     }
 
     pub(crate) struct Capture;
 
     impl Capture {
         pub(crate) fn start() -> Self {
-            POSTED.with(|posted| posted.set(Some(0)));
+            EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
             Self
         }
 
         pub(crate) fn posted(&self) -> usize {
-            POSTED.with(|posted| posted.get().unwrap_or(0))
+            EVENTS.with(|events| events.borrow().as_ref().map_or(0, Vec::len))
+        }
+
+        pub(crate) fn events(&self) -> Vec<CapturedHidEvent> {
+            EVENTS.with(|events| events.borrow().clone().unwrap_or_default())
         }
     }
 
     impl Drop for Capture {
         fn drop(&mut self) {
-            POSTED.with(|posted| posted.set(None));
+            EVENTS.with(|events| *events.borrow_mut() = None);
         }
     }
 
-    pub(super) fn record() -> bool {
-        POSTED.with(|posted| match posted.get() {
-            Some(count) => {
-                posted.set(Some(count + 1));
+    pub(super) fn record(event: &CGEvent) -> bool {
+        EVENTS.with(|events| {
+            let mut slot = events.borrow_mut();
+            if let Some(vec) = slot.as_mut() {
+                vec.push(inspect(event));
                 true
+            } else {
+                false
             }
-            None => false,
         })
     }
 }
@@ -529,35 +606,88 @@ pub fn type_text_global(
 /// Sharing forward virtual keycodes and modifier transitions, not the Unicode
 /// payload carried by keycode 0, so the ordinary text synthesis path cannot be
 /// used for them.
+/// Result of [`type_text_global_unicode_guarded`].
+#[derive(Debug)]
+pub enum GlobalUnicodeTypeOutcome {
+    /// Every logical key in `text` was posted while the destination guard held.
+    Completed { posted_keys: usize },
+    /// Destination or prompt policy failed before the first key event was posted.
+    AbortedBeforeDispatch(anyhow::Error),
+    /// Destination or prompt policy changed after posting `posted_keys` of
+    /// `total_keys` logical keys; remaining keys (including any trailing Return)
+    /// were not posted.
+    AbortedMidStream {
+        posted_keys: usize,
+        total_keys: usize,
+        reason: String,
+    },
+}
+
 /// Type `text` onto the global HID queue using Unicode CGEvent payloads (and
-/// hardware keycodes for control keys such as Return/Tab/Escape).
+/// hardware keycodes for control keys such as Return/Tab), revalidating
+/// `prompt` policy and `check_destination` at every key dispatch boundary.
 ///
-/// Reserved for bounded foreground HID activation where PID-routed posting is
-/// discarded by macOS (for example AppKit modal `AXSheet` panels such as
-/// `NSOpenPanel`'s Go-to-Folder sheet). Unlike [`type_text_physical_global`],
-/// this supports arbitrary Unicode paths and symbols.
+/// Collapses `\r\n` to one Return key press and sleeps with the same
+/// `effective_key_gap()` / `inter_char_sleep()` pacing used by preflight
+/// budgeting.
+pub fn type_text_global_unicode_guarded(
+    prompt: PromptInput,
+    text: &str,
+    inter_char_delay_ms: u64,
+    mut check_destination: impl FnMut() -> Result<(), String>,
+) -> anyhow::Result<GlobalUnicodeTypeOutcome> {
+    let keys = logical_key_chars(text);
+    let total_keys = keys.len();
+    let gap = effective_key_gap();
+    let after_up_sleep = inter_char_sleep(inter_char_delay_ms, gap);
+
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    for (index, ch) in keys.into_iter().enumerate() {
+        if let Err(err) = crate::security_prompt::refuse_frontmost_keys(prompt) {
+            return Ok(if index == 0 {
+                GlobalUnicodeTypeOutcome::AbortedBeforeDispatch(err.into())
+            } else {
+                GlobalUnicodeTypeOutcome::AbortedMidStream {
+                    posted_keys: index,
+                    total_keys,
+                    reason: err.to_string(),
+                }
+            });
+        }
+        if let Err(reason) = check_destination() {
+            return Ok(if index == 0 {
+                GlobalUnicodeTypeOutcome::AbortedBeforeDispatch(anyhow::anyhow!(reason))
+            } else {
+                GlobalUnicodeTypeOutcome::AbortedMidStream {
+                    posted_keys: index,
+                    total_keys,
+                    reason,
+                }
+            });
+        }
+        let (down, up) = char_key_events(&source, ch)?;
+        post_hid_key(&down);
+        std::thread::sleep(gap);
+        post_hid_key(&up);
+        std::thread::sleep(after_up_sleep);
+    }
+    Ok(GlobalUnicodeTypeOutcome::Completed {
+        posted_keys: total_keys,
+    })
+}
+
+#[cfg(test)]
 pub fn type_text_global_unicode(
     prompt: PromptInput,
     text: &str,
     inter_char_delay_ms: u64,
 ) -> anyhow::Result<()> {
-    crate::security_prompt::refuse_frontmost_keys(prompt)?;
-
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
-    for ch in text.chars() {
-        let (down, up) = char_key_events(&source, ch)?;
-        post_hid_key(&down);
-        key_gap_sleep();
-        post_hid_key(&up);
-        let extra = std::time::Duration::from_millis(inter_char_delay_ms).saturating_sub(key_gap());
-        if !extra.is_zero() {
-            std::thread::sleep(extra);
-        } else {
-            key_gap_sleep();
-        }
+    match type_text_global_unicode_guarded(prompt, text, inter_char_delay_ms, || Ok(()))? {
+        GlobalUnicodeTypeOutcome::Completed { .. } => Ok(()),
+        GlobalUnicodeTypeOutcome::AbortedBeforeDispatch(err) => Err(err),
+        GlobalUnicodeTypeOutcome::AbortedMidStream { reason, .. } => Err(anyhow::anyhow!(reason)),
     }
-    Ok(())
 }
 
 pub fn type_text_physical_global(
@@ -1797,12 +1927,92 @@ mod bench {
     #[test]
     fn type_text_global_unicode_posts_unicode_and_control_events_on_hid_queue() {
         let capture = hid_sink::Capture::start();
-        type_text_global_unicode(PromptInput::Allow, "/tmp/中文\n", 0)
-            .expect("unicode path + Return should post via HID");
+        type_text_global_unicode(PromptInput::Allow, "/tmp/中文😀\r\n", 0)
+            .expect("unicode path + CRLF should post via HID");
+        let events = capture.events();
+        // '/', 't', 'm', 'p', '/', '中', '文', '😀', and ONE collapsed Return = 9 keys = 18 events.
+        assert_eq!(events.len(), 18, "CRLF must produce a single Return");
+        assert!(
+            events.iter().all(|e| e.flags == 0),
+            "HID unicode/return events must clear modifier flags"
+        );
+        // Check UTF-16 payloads for ASCII, CJK, and non-BMP emoji.
+        assert_eq!(events[0].key_code, 0);
+        assert!(events[0].key_down);
+        assert_eq!(events[0].unicode.as_deref(), Some("/"));
+        assert_eq!(events[10].unicode.as_deref(), Some("中"));
+        assert_eq!(events[14].unicode.as_deref(), Some("😀"));
+        // Final key pair must be a single hardware Return (keycode 36), down then up.
+        assert_eq!(events[16].key_code, 36);
+        assert!(events[16].key_down);
+        assert_eq!(events[17].key_code, 36);
+        assert!(!events[17].key_down);
+    }
+
+    #[test]
+    fn type_text_global_unicode_guarded_stops_immediately_on_focus_loss() {
+        let capture = hid_sink::Capture::start();
+        let mut checks = 0usize;
+        let outcome = type_text_global_unicode_guarded(PromptInput::Allow, "abc\r\n", 0, || {
+            checks += 1;
+            if checks <= 2 {
+                Ok(())
+            } else {
+                Err("focus left Go-to-Folder sheet".to_owned())
+            }
+        })
+        .expect("mid-stream abort returns structured outcome");
+        match outcome {
+            GlobalUnicodeTypeOutcome::AbortedMidStream {
+                posted_keys,
+                total_keys,
+                reason,
+            } => {
+                assert_eq!(posted_keys, 2);
+                assert_eq!(total_keys, 4);
+                assert!(reason.contains("focus left"));
+            }
+            other => panic!("expected AbortedMidStream, got {other:?}"),
+        }
+        let events = capture.events();
+        assert_eq!(events.len(), 4, "only 'a' and 'b' down/up may be posted");
+        assert_eq!(events[0].unicode.as_deref(), Some("a"));
+        assert_eq!(events[2].unicode.as_deref(), Some("b"));
+        assert!(
+            events.iter().all(|e| e.key_code != 36),
+            "trailing Return must never be posted after focus loss"
+        );
+    }
+
+    #[test]
+    fn type_text_global_unicode_guarded_aborts_before_first_key_with_zero_posts() {
+        let capture = hid_sink::Capture::start();
+        let outcome = type_text_global_unicode_guarded(PromptInput::Allow, "abc\n", 0, || {
+            Err("front process changed".to_owned())
+        })
+        .expect("pre-dispatch abort returns structured outcome");
+        assert!(matches!(
+            outcome,
+            GlobalUnicodeTypeOutcome::AbortedBeforeDispatch(_)
+        ));
+        assert_eq!(capture.posted(), 0);
+    }
+
+    #[test]
+    fn inter_char_sleep_is_monotonic_and_respects_effective_key_gap() {
+        let default_gap = std::time::Duration::from_millis(8);
+        assert_eq!(inter_char_sleep(0, default_gap), default_gap);
+        assert_eq!(inter_char_sleep(8, default_gap), default_gap);
         assert_eq!(
-            capture.posted(),
-            16,
-            "8 characters * 2 (down+up) HID events"
+            inter_char_sleep(9, default_gap),
+            std::time::Duration::from_millis(9)
+        );
+        assert!(inter_char_sleep(9, default_gap) > inter_char_sleep(8, default_gap));
+        let slow_gap = std::time::Duration::from_millis(100);
+        assert_eq!(inter_char_sleep(0, slow_gap), slow_gap);
+        assert_eq!(
+            inter_char_sleep(120, slow_gap),
+            std::time::Duration::from_millis(120)
         );
     }
 }

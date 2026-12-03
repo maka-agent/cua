@@ -159,6 +159,10 @@ fn ax_state_changed(before: &AxKeyState, after: &AxKeyState) -> bool {
         || matches!((before.selected, after.selected), (Some(before), Some(after)) if before != after)
 }
 
+fn use_foreground_hid_transport(fg: bool, _px_focus: bool) -> bool {
+    fg
+}
+
 fn action_record(confirmed: bool, foreground: bool) -> ActionExecutionRecord {
     let effect = if confirmed {
         ActionEffect::Confirmed
@@ -488,11 +492,11 @@ impl Tool for PressKeyTool {
                     let m: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                     // Foreground rung: keep the exact target frontmost through a genuine
                     // physical HID key down/up pair, then restore. PID-routed events without the
-                    // authentication envelope reach NSMenu, but Chromium/Electron may
-                    // silently discard them even while frontmost; the guarded HID route
-                    // is accepted by both. Skipped when px-focus already handled the
-                    // target-specific foreground transition.
-                    if fg && !px_focus {
+                    // authentication envelope reach NSMenu, but Chromium/Electron and AppKit
+                    // modal AXSheets (e.g. NSOpenPanel Go-to-Folder) silently discard them even
+                    // while frontmost; the guarded HID route is accepted by all of them,
+                    // including after px_focus clicks to focus a control.
+                    if use_foreground_hid_transport(fg, px_focus) {
                         let wid = window_id.ok_or_else(|| {
                             anyhow::anyhow!(
                                 "delivery_mode=foreground requires window_id for press_key"
@@ -578,6 +582,18 @@ impl Tool for PressKeyTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_px_focus_keeps_guarded_hid_transport_matching_action_record() {
+        assert!(use_foreground_hid_transport(true, false));
+        assert!(use_foreground_hid_transport(true, true));
+        assert!(!use_foreground_hid_transport(false, false));
+        assert!(!use_foreground_hid_transport(false, true));
+        let fg_record = action_record(false, use_foreground_hid_transport(true, true));
+        assert_eq!(fg_record.transport, ActionTransport::MacosCgEventHid);
+        let bg_record = action_record(false, use_foreground_hid_transport(false, true));
+        assert_eq!(bg_record.transport, ActionTransport::MacosCgEventPid);
+    }
 
     #[test]
     fn the_oracle_returns_on_the_first_changed_read() {

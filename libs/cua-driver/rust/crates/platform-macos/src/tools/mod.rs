@@ -236,7 +236,7 @@ mod pid_window_target_tests {
 /// sends process-scoped key events anyway. `None` leaves the call refused.
 fn pid_focused_window(pid: i64) -> Option<u64> {
     let pid = i32::try_from(pid).ok()?;
-    crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| u64::from(window.root))
+    crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| u64::from(window.root()))
 }
 
 fn pid_window_guarded<T: Tool + 'static>(
@@ -443,7 +443,7 @@ pub(crate) fn default_window_for_pid(args: &mut serde_json::Value) {
     else {
         return;
     };
-    let focused = crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.root);
+    let focused = crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.root());
     let window_id = focused.or_else(|| {
         crate::windows::all_windows()
             .into_iter()

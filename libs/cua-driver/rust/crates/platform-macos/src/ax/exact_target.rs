@@ -169,25 +169,88 @@ unsafe fn element_in_app_menu_bar(app: AXUIElementRef, element: AXUIElementRef) 
     found
 }
 
-/// The window ids an AX window or sheet answers to: its own CGWindowID and
-/// the top-level window it is attached to. A window is both. A sheet is its
-/// own WindowServer window but is modal to its parent, so input addressed to
-/// the parent reaches it, while input addressed to the sheet must not reach
-/// the parent (issue #4392).
+/// The window identity an AX window or modal sheet answers to.
+///
+/// Preserves the distinction between:
+/// - [`AxWindowId::Window`]: an ordinary top-level `AXWindow`;
+/// - [`AxWindowId::Sheet`]: a proven `AXSheet` with its own CGWindowID (`own`)
+///   and the top-level `AXWindow` it is attached to (`root`, or `own` when no
+///   parent window is proven);
+/// - [`AxWindowId::UnaddressableSheet`]: a proven `AXSheet` attached to `root`
+///   whose own CGWindowID could not be read via `_AXUIElementGetWindow`. It
+///   answers to `root`, but has no safe sheet CGWindowID to make key and must
+///   never be treated as an ordinary host window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AxWindowId {
-    pub own: u32,
-    pub root: u32,
+pub enum AxWindowId {
+    Window(u32),
+    Sheet { own: u32, root: u32 },
+    UnaddressableSheet { root: u32 },
 }
 
 impl AxWindowId {
     pub fn window(id: u32) -> Self {
-        Self { own: id, root: id }
+        Self::Window(id)
     }
 
-    /// Whether a request addressed to `window_id` covers this window.
+    pub fn sheet(own: u32, root: u32) -> Self {
+        Self::Sheet { own, root }
+    }
+
+    pub fn unaddressable_sheet(root: u32) -> Self {
+        Self::UnaddressableSheet { root }
+    }
+
+    /// The element's own CGWindowID when readable.
+    pub fn own(self) -> Option<u32> {
+        match self {
+            Self::Window(id) | Self::Sheet { own: id, .. } => Some(id),
+            Self::UnaddressableSheet { .. } => None,
+        }
+    }
+
+    /// The top-level host window id (or the sheet's own id when no parent
+    /// `AXWindow` was proven).
+    pub fn root(self) -> u32 {
+        match self {
+            Self::Window(id)
+            | Self::Sheet { root: id, .. }
+            | Self::UnaddressableSheet { root: id } => id,
+        }
+    }
+
+    /// Whether a request addressed to `window_id` covers this window or sheet.
     pub fn is(self, window_id: u32) -> bool {
-        self.own == window_id || self.root == window_id
+        match self {
+            Self::Window(id) => id == window_id,
+            Self::Sheet { own, root } => own == window_id || root == window_id,
+            Self::UnaddressableSheet { root } => root == window_id,
+        }
+    }
+
+    /// Whether this AX identity is a modal `AXSheet`.
+    pub fn is_sheet(self) -> bool {
+        matches!(self, Self::Sheet { .. } | Self::UnaddressableSheet { .. })
+    }
+
+    /// Whether this AX identity is a sheet covered by a request for `window_id`
+    /// (whether addressed by its host window or by the sheet's own id).
+    pub fn is_sheet_for(self, window_id: u32) -> bool {
+        self.is_sheet() && self.is(window_id)
+    }
+
+    /// Whether this is a proven sheet for `window_id` without a readable own
+    /// CGWindowID.
+    pub fn is_unaddressable_sheet_for(self, window_id: u32) -> bool {
+        matches!(self, Self::UnaddressableSheet { root } if root == window_id)
+    }
+
+    /// The sheet's own CGWindowID when this is an addressable sheet covered by
+    /// `window_id` (addressed either by the host window or by the sheet itself).
+    pub fn addressable_sheet_id_for(self, window_id: u32) -> Option<u32> {
+        match self {
+            Self::Sheet { own, .. } if self.is(window_id) => Some(own),
+            _ => None,
+        }
     }
 }
 
@@ -332,6 +395,7 @@ fn resolve_owning_window<E>(
     parent: impl Fn(&E) -> Option<E>,
     window_id: impl Fn(&E) -> Option<u32>,
 ) -> Option<AxWindowId> {
+    let start_is_sheet = role(&start).as_deref() == Some("AXSheet");
     let own = window_id(&start);
     let mut current = start;
     let mut root = None;
@@ -349,10 +413,15 @@ fn resolve_owning_window<E>(
             None => break,
         }
     }
-    match (own, root) {
-        (Some(own), Some(root)) => Some(AxWindowId { own, root }),
-        (Some(id), None) | (None, Some(id)) => Some(AxWindowId::window(id)),
-        (None, None) => None,
+    if start_is_sheet {
+        match (own, root) {
+            (Some(own), Some(root)) => Some(AxWindowId::sheet(own, root)),
+            (Some(own), None) => Some(AxWindowId::sheet(own, own)),
+            (None, Some(root)) => Some(AxWindowId::unaddressable_sheet(root)),
+            (None, None) => None,
+        }
+    } else {
+        own.or(root).map(AxWindowId::window)
     }
 }
 
@@ -596,7 +665,7 @@ mod tests {
     }
 
     fn resolve(tree: &[FakeNode], start: usize) -> Option<u32> {
-        ids(tree, start).map(|window| window.root)
+        ids(tree, start).map(AxWindowId::root)
     }
 
     #[test]
@@ -639,12 +708,11 @@ mod tests {
         ];
         let in_sheet = ids(&tree, 1);
         let in_parent = ids(&tree, 0);
+        assert_eq!(in_sheet, Some(AxWindowId::sheet(15304, 167)));
+        assert_eq!(in_sheet.unwrap().addressable_sheet_id_for(167), Some(15304));
         assert_eq!(
-            in_sheet,
-            Some(AxWindowId {
-                own: 15304,
-                root: 167
-            })
+            in_sheet.unwrap().addressable_sheet_id_for(15304),
+            Some(15304)
         );
         // Addressed to the sheet: its own controls only, never the parent's.
         assert_eq!(element_ancestry(in_sheet, false, 15304), ProvenDescendant);
@@ -685,7 +753,35 @@ mod tests {
             ("AXSheet", Some(1), Some(180)),
         ];
         assert_eq!(resolve(&tree, 2), Some(167));
-        assert_eq!(ids(&tree, 2).map(|window| window.own), Some(180));
+        assert_eq!(ids(&tree, 2).and_then(AxWindowId::own), Some(180));
+        assert_eq!(ids(&tree, 2), Some(AxWindowId::sheet(180, 167)));
+    }
+
+    #[test]
+    fn sheet_without_own_window_id_remains_distinct_from_host_window() {
+        let tree = [("AXWindow", None, Some(167)), ("AXSheet", Some(0), None)];
+        let resolved = ids(&tree, 1).expect("parent host window is proven");
+        assert_eq!(resolved, AxWindowId::unaddressable_sheet(167));
+        assert_eq!(resolved.own(), None);
+        assert_eq!(resolved.root(), 167);
+        assert!(resolved.is(167));
+        assert!(resolved.is_sheet_for(167));
+        assert!(resolved.is_unaddressable_sheet_for(167));
+        assert_eq!(resolved.addressable_sheet_id_for(167), None);
+        assert!(!resolved.is(200));
+    }
+
+    #[test]
+    fn detached_sheet_is_still_marked_as_a_sheet_for_its_own_id() {
+        let tree = [
+            ("AXApplication", None, None),
+            ("AXSheet", Some(0), Some(172)),
+        ];
+        let resolved = ids(&tree, 1).expect("detached sheet keeps its own id");
+        assert_eq!(resolved, AxWindowId::sheet(172, 172));
+        assert!(resolved.is_sheet_for(172));
+        assert_eq!(resolved.addressable_sheet_id_for(172), Some(172));
+        assert!(!resolved.is(167));
     }
 
     #[test]

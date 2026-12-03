@@ -91,7 +91,7 @@ pub(crate) async fn position_desktop_keyboard_cursor(state: &ToolState, args: &V
     }
     let window_id = tokio::task::spawn_blocking(|| {
         let pid = crate::apps::frontmost_pid()?;
-        crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.root)
+        crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.root())
     })
     .await
     .ok()

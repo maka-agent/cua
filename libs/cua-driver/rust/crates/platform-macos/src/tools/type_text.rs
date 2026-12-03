@@ -421,6 +421,35 @@ impl Tool for TypeTextTool {
                 let wid = window_id.expect("background refusals require a window target");
                 return super::background_refusal_result(pid, wid, &refusal);
             }
+            Ok(Ok(TypeTextDelivery::TargetFocusUnconfirmed(reason))) => {
+                return ToolResult::error(&reason).with_structured(serde_json::json!({
+                    "code": "target_focus_unconfirmed",
+                    "effect": "refused",
+                    "dispatched": false,
+                    "message": reason,
+                }));
+            }
+            Ok(Ok(TypeTextDelivery::FocusLostMidStream {
+                path,
+                posted_keys,
+                total_keys,
+                reason,
+            })) => {
+                let message = format!(
+                    "type_text stopped after posting {posted_keys} of {total_keys} logical key(s) because keyboard focus/destination changed ({reason}); remaining input was not posted — inspect current focus and field state before retrying"
+                );
+                return ToolResult::error(&message).with_structured(serde_json::json!({
+                    "code": "type_text_focus_lost",
+                    "path": path,
+                    "effect": "indeterminate",
+                    "verified": false,
+                    "requested_chars": char_count,
+                    "posted_keys": posted_keys,
+                    "total_keys": total_keys,
+                    "retryable": false,
+                    "message": message,
+                }));
+            }
             Ok(Ok(TypeTextDelivery::SynthesisRefused {
                 path,
                 refusal,
@@ -611,7 +640,6 @@ const PATH_KEY_EVENTS_FG: &str = "key_events_fg";
 // Atomic AX writes are deliberately excluded: their cost does not scale per
 // character and a single write remains the preferred route for large text.
 const SYNTHESIS_BUDGET_MS: u64 = 100_000;
-const KEY_DOWN_GAP_MS: u64 = crate::input::keyboard::DEFAULT_KEY_GAP.as_millis() as u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TextDeliveryRoute {
@@ -647,24 +675,28 @@ impl AxAttempt {
     }
 }
 
-fn synthesis_preflight(
+fn synthesis_preflight_with_gap(
     route: TextDeliveryRoute,
     requested_chars: usize,
     delay_ms: u64,
+    key_gap: std::time::Duration,
 ) -> Option<SynthesisRefusal> {
     if route == TextDeliveryRoute::AtomicAx {
         return None;
     }
+    let key_gap_ms = key_gap.as_millis() as u64;
+    let after_up_ms =
+        crate::input::keyboard::inter_char_sleep(delay_ms, key_gap).as_millis() as u64;
     let per_character_ms = match route {
         TextDeliveryRoute::AtomicAx => unreachable!(),
-        // PID-routed and desktop Unicode paths post one key-down and one
-        // key-up, sleeping 8ms after the down and max(delay, 8) after the up.
-        TextDeliveryRoute::UnicodeSynthesis => {
-            KEY_DOWN_GAP_MS.saturating_add(delay_ms.max(KEY_DOWN_GAP_MS))
+        // Unicode paths post one key-down and one key-up, sleeping `key_gap`
+        // after key-down and `inter_char_sleep(delay_ms, key_gap)` after key-up.
+        TextDeliveryRoute::UnicodeSynthesis => key_gap_ms.saturating_add(after_up_ms),
+        // Physical HID may need Shift down/up around each printable key (three
+        // intra-chord key gaps plus the post-character sleep).
+        TextDeliveryRoute::PhysicalSynthesis => {
+            key_gap_ms.saturating_mul(3).saturating_add(after_up_ms)
         }
-        // Physical HID may need Shift down/up around each printable key. Use
-        // that four-event worst case for a payload-independent safe bound.
-        TextDeliveryRoute::PhysicalSynthesis => 24u64.saturating_add(delay_ms.max(8)),
     };
     let drain_ms = DELIVERY_DRAIN_TIMEOUT.as_millis() as u64;
     let estimated_duration_ms = (requested_chars as u64)
@@ -683,6 +715,19 @@ fn synthesis_preflight(
         per_character_ms,
         max_chunk_chars,
     })
+}
+
+fn synthesis_preflight(
+    route: TextDeliveryRoute,
+    requested_chars: usize,
+    delay_ms: u64,
+) -> Option<SynthesisRefusal> {
+    synthesis_preflight_with_gap(
+        route,
+        requested_chars,
+        delay_ms,
+        crate::input::keyboard::effective_key_gap(),
+    )
 }
 
 fn synthesis_refusal_result(
@@ -863,6 +908,13 @@ enum BackgroundKeyboardPolicy {
 enum TypeTextDelivery {
     Typed(TypeTextOutcome),
     Refused(BackgroundRefusal),
+    TargetFocusUnconfirmed(String),
+    FocusLostMidStream {
+        path: &'static str,
+        posted_keys: usize,
+        total_keys: usize,
+        reason: String,
+    },
     SynthesisRefused {
         path: &'static str,
         refusal: SynthesisRefusal,
@@ -968,7 +1020,17 @@ fn typed_progress(before: Option<&str>, after: Option<&str>, text: &str) -> Type
     let Some(after) = after else {
         return TypedProgress::Unverifiable;
     };
-    if after.contains(text) {
+    // An unchanged pre-existing value is never positive evidence that new
+    // characters landed, even if the field already contained `text`.
+    if before == Some(after) {
+        return if text.contains(['\n', '\r', '\t']) {
+            TypedProgress::Unverifiable
+        } else {
+            TypedProgress::Unchanged
+        };
+    }
+    let before_occurrences = before.map_or(0, |b| b.matches(text).count());
+    if after == text || after.matches(text).count() > before_occurrences {
         return TypedProgress::Complete;
     }
     // Enter, Tab and Return are not characters a field keeps: they submit,
@@ -1558,45 +1620,32 @@ fn type_text_in_key_window(
                 )?;
                 ((false, None), true)
             }
-            Some(wid) if target_is_attached_sheet(pid, wid, element_ptr_and_idx) => {
-                // Modal AppKit sheets (such as NSOpenPanel's Go-to-Folder sheet)
-                // silently discard CGEventPostToPid/SLEventPostToPid keystrokes
-                // even when frontmost, while global HID Unicode events land
-                // reliably. Guard the exact host window (preserving the sheet's
-                // focus) and verify read-back via AXValue.
-                let mut typed_delivery = (false, None);
-                crate::input::skylight::with_foreground_hid_activation(
-                    pid as libc::pid_t,
+            Some(wid)
+                if !matches!(
+                    resolve_sheet_target(pid, wid, element_ptr_and_idx),
+                    SheetTarget::NotASheet
+                ) =>
+            {
+                let sheet_wid = match resolve_sheet_target(pid, wid, element_ptr_and_idx) {
+                    SheetTarget::AddressableSheet(sheet_wid) => sheet_wid,
+                    SheetTarget::UnaddressableSheet => {
+                        return Ok(TypeTextDelivery::TargetFocusUnconfirmed(
+                            "attached modal sheet has no addressable CGWindowID; refusing foreground HID typing to avoid changing host window focus"
+                                .to_owned(),
+                        ));
+                    }
+                    SheetTarget::NotASheet => unreachable!(),
+                };
+                return type_text_on_foreground_sheet(
+                    pid,
                     wid,
-                    || {
-                        ensure_enabled()?;
-                        if let Some((ptr, _)) = element_ptr_and_idx {
-                            let _ = crate::input::ax_actions::focus_element(ptr);
-                            if foreground_settle_ms > 0
-                                && !crate::input::ax_actions::is_element_focused(pid, ptr)
-                            {
-                                std::thread::sleep(FOCUS_REAPPLY_DELAY);
-                                let _ = crate::input::ax_actions::focus_element(ptr);
-                            }
-                        }
-                        if foreground_settle_ms > 0 {
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                foreground_settle_ms,
-                            ));
-                        }
-                        crate::input::keyboard::type_text_global_unicode(prompt, text, delay_ms)?;
-                        let deadline = std::time::Instant::now() + DELIVERY_DRAIN_TIMEOUT;
-                        typed_delivery = await_typed_delivery(
-                            before.as_deref(),
-                            text,
-                            deadline,
-                            || read_axvalue_bound(pid, element_ptr_and_idx, Some(wid)),
-                            || false,
-                        );
-                        Ok(())
-                    },
-                )?;
-                (typed_delivery, true)
+                    sheet_wid,
+                    text,
+                    delay_ms,
+                    foreground_settle_ms,
+                    element_ptr_and_idx,
+                    prompt,
+                );
             }
             Some(wid) if is_browser_pid(pid) => {
                 // A browser needs a real activation, and its text focus kept.
@@ -1824,8 +1873,12 @@ fn type_text_in_key_window(
         }
         if ax_progress == Some(TypedProgress::Complete) {
             let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
-            let on_attached_sheet = window_id
-                .is_some_and(|wid| target_is_attached_sheet(pid, wid, element_ptr_and_idx));
+            let on_attached_sheet = window_id.is_some_and(|wid| {
+                !matches!(
+                    resolve_sheet_target(pid, wid, element_ptr_and_idx),
+                    SheetTarget::NotASheet
+                )
+            });
             let submitted = match submit_body {
                 Some(body) if on_attached_sheet => {
                     return Ok(TypeTextDelivery::Typed(TypeTextOutcome {
@@ -2042,27 +2095,339 @@ fn replace_utf16_range(value: &str, location: usize, length: usize, body: &str) 
     Some(format!("{head}{body}{tail}"))
 }
 
-fn is_attached_sheet_window(
-    focused: Option<crate::ax::exact_target::AxWindowId>,
-    element_window: Option<crate::ax::exact_target::AxWindowId>,
-    host_window_id: u32,
-) -> bool {
-    let matches_sheet = |window: crate::ax::exact_target::AxWindowId| {
-        window.root == host_window_id && window.own != host_window_id
-    };
-    element_window.is_some_and(matches_sheet) || focused.is_some_and(matches_sheet)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SheetTarget {
+    NotASheet,
+    AddressableSheet(u32),
+    UnaddressableSheet,
 }
 
-fn target_is_attached_sheet(
+fn classify_sheet_target(
+    focused: Option<crate::ax::exact_target::AxWindowId>,
+    element_window: Option<crate::ax::exact_target::AxWindowId>,
+    requested_window_id: u32,
+    has_explicit_element: bool,
+) -> SheetTarget {
+    // When an explicit element is addressed, THAT element's own sheet/window
+    // decides the route — never borrow a nested focused sheet for an outer
+    // sheet's or host window's element.
+    let subject = if has_explicit_element {
+        element_window
+    } else {
+        focused
+    };
+    match subject {
+        Some(window) if window.is_unaddressable_sheet_for(requested_window_id) => {
+            SheetTarget::UnaddressableSheet
+        }
+        Some(window) => match window.addressable_sheet_id_for(requested_window_id) {
+            Some(sheet_wid) => SheetTarget::AddressableSheet(sheet_wid),
+            None => SheetTarget::NotASheet,
+        },
+        None => SheetTarget::NotASheet,
+    }
+}
+
+fn resolve_sheet_target(
     pid: i32,
-    host_window_id: u32,
+    requested_window_id: u32,
     element_ptr_and_idx: Option<(usize, Option<usize>)>,
-) -> bool {
+) -> SheetTarget {
     let element_window = element_ptr_and_idx.and_then(|(ptr, _)| unsafe {
         crate::ax::exact_target::element_window_id(ptr as AXUIElementRef)
     });
     let focused = crate::ax::bindings::focused_window_id_of_pid(pid);
-    is_attached_sheet_window(focused, element_window, host_window_id)
+    classify_sheet_target(
+        focused,
+        element_window,
+        requested_window_id,
+        element_ptr_and_idx.is_some(),
+    )
+}
+
+fn confirm_sheet_element_focus(
+    target: usize,
+    mut focus: impl FnMut(usize) -> anyhow::Result<()>,
+    mut is_focused: impl FnMut(usize) -> bool,
+    mut active_sheet_matches: impl FnMut() -> bool,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    loop {
+        if let Err(err) = focus(target) {
+            return Err(format!(
+                "the addressed sheet element could not be focused ({err}); no input was dispatched"
+            ));
+        }
+        if is_focused(target) && active_sheet_matches() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(
+                "the addressed sheet element did not acquire keyboard focus inside its active sheet; no input was dispatched"
+                    .to_owned(),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn type_text_on_foreground_sheet(
+    pid: i32,
+    requested_wid: u32,
+    sheet_wid: u32,
+    text: &str,
+    delay_ms: u64,
+    foreground_settle_ms: u64,
+    element_ptr_and_idx: Option<(usize, Option<usize>)>,
+    prompt: cua_driver_core::security_prompt::PromptInput,
+) -> anyhow::Result<TypeTextDelivery> {
+    let mut delivery: Option<TypeTextDelivery> = None;
+    crate::input::skylight::with_foreground_hid_activation(
+        pid as libc::pid_t,
+        requested_wid,
+        || {
+            if let Some((ptr, _)) = element_ptr_and_idx {
+                crate::input::ax_actions::ensure_ax_action_enabled_after_activation(
+                    ptr,
+                    "type_text",
+                )?;
+                if let Err(reason) = confirm_sheet_element_focus(
+                    ptr,
+                    crate::input::ax_actions::focus_element,
+                    |target| crate::input::ax_actions::element_has_keyboard_focus(pid, target),
+                    || {
+                        crate::ax::bindings::focused_window_id_of_pid(pid)
+                            .and_then(|w| w.addressable_sheet_id_for(requested_wid))
+                            == Some(sheet_wid)
+                    },
+                ) {
+                    delivery = Some(TypeTextDelivery::TargetFocusUnconfirmed(reason));
+                    return Ok(());
+                }
+            }
+
+            let check_destination = || -> Result<(), String> {
+                if crate::input::skylight::front_process_matches(pid, sheet_wid) != Some(true) {
+                    return Err(format!(
+                        "WindowServer front process no longer matches pid {pid} sheet {sheet_wid}"
+                    ));
+                }
+                let focused = crate::ax::bindings::focused_window_id_of_pid(pid);
+                if focused.and_then(|w| w.addressable_sheet_id_for(requested_wid))
+                    != Some(sheet_wid)
+                {
+                    return Err(format!(
+                        "focused window changed from sheet {sheet_wid} to {focused:?}"
+                    ));
+                }
+                if let Some((ptr, _)) = element_ptr_and_idx {
+                    if !crate::input::ax_actions::element_has_keyboard_focus(pid, ptr) {
+                        return Err("addressed sheet element lost keyboard focus".to_owned());
+                    }
+                }
+                Ok(())
+            };
+
+            // Step 1: Prefer addressed AX insertion for the text body so body
+            // characters never enter the global HID queue. For a single-line
+            // field with a trailing Return/CRLF, insert the body via AX and
+            // send only a single guarded HID Return once read-back confirms
+            // the body landed.
+            let ax_target: Option<(AXUIElementRef, bool, Option<usize>)> = match element_ptr_and_idx
+            {
+                Some((ptr, idx)) => Some((ptr as AXUIElementRef, false, idx)),
+                None => {
+                    unsafe { crate::ax::exact_target::focused_element_in_window(pid, sheet_wid) }
+                        .map(|el| (el, true, None))
+                }
+            };
+            if let Some((element, owns, idx_opt)) = ax_target {
+                let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
+                let title = unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default();
+                let submit_body = single_line_submit_body(&role, text);
+                let eligible_for_ax = is_text_input_role(&role)
+                    && (submit_body.is_some() || !text.contains(['\n', '\r', '\t']));
+                if eligible_for_ax {
+                    let ax_text = submit_body.unwrap_or(text);
+                    let pre_write = unsafe { copy_string_attr(element, "AXValue") };
+                    let expected_after_submit =
+                        submit_body
+                            .zip(pre_write.as_deref())
+                            .and_then(|(body, value)| {
+                                let (location, length) = unsafe { selected_range(element)? };
+                                replace_utf16_range(value, location, length, body)
+                            });
+                    let err = unsafe { set_string_attr(element, "AXSelectedText", ax_text) };
+                    let after = unsafe { copy_string_attr(element, "AXValue") };
+                    let ax_progress = (err == kAXErrorSuccess)
+                        .then(|| typed_progress(pre_write.as_deref(), after.as_deref(), ax_text));
+                    let insert_observed = ax_progress == Some(TypedProgress::Complete)
+                        && (submit_body.is_none()
+                            || submit_read_back_matches(
+                                pre_write.as_deref(),
+                                expected_after_submit.as_deref(),
+                                after.as_deref(),
+                            ));
+                    let partial_or_mutated = err == kAXErrorSuccess
+                        && ax_progress != Some(TypedProgress::Complete)
+                        && !write_left_field_untouched(pre_write.as_deref(), after.as_deref());
+                    if owns {
+                        unsafe {
+                            CFRelease(element as _);
+                        }
+                    }
+
+                    let idx_str = idx_opt.map(|i| format!(" [{i}]")).unwrap_or_default();
+                    if insert_observed {
+                        if let Some(body) = submit_body {
+                            if foreground_settle_ms > 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    foreground_settle_ms,
+                                ));
+                            }
+                            match crate::input::keyboard::type_text_global_unicode_guarded(
+                                prompt,
+                                "\n",
+                                0,
+                                check_destination,
+                            )? {
+                                crate::input::keyboard::GlobalUnicodeTypeOutcome::Completed {
+                                    ..
+                                } => {
+                                    delivery = Some(TypeTextDelivery::Typed(TypeTextOutcome {
+                                        detail: format!(
+                                            " into{idx_str} {role} \"{title}\", then pressed Return"
+                                        ),
+                                        path: PATH_KEY_EVENTS_FG,
+                                        verified: true,
+                                        delivered_chars: Some(text.chars().count()),
+                                    }));
+                                }
+                                crate::input::keyboard::GlobalUnicodeTypeOutcome::AbortedBeforeDispatch(err) => {
+                                    if crate::security_prompt::tool_result(&err).is_some() {
+                                        return Err(err);
+                                    }
+                                    delivery = Some(TypeTextDelivery::Typed(TypeTextOutcome {
+                                        detail: format!(
+                                            " into{idx_str} {role} \"{title}\"; Return was not \
+                                             sent because destination changed ({err})"
+                                        ),
+                                        path: PATH_AX,
+                                        verified: false,
+                                        delivered_chars: Some(body.chars().count()),
+                                    }));
+                                }
+                                crate::input::keyboard::GlobalUnicodeTypeOutcome::AbortedMidStream {
+                                    posted_keys,
+                                    total_keys,
+                                    reason,
+                                } => {
+                                    delivery = Some(TypeTextDelivery::FocusLostMidStream {
+                                        path: PATH_KEY_EVENTS_FG,
+                                        posted_keys,
+                                        total_keys,
+                                        reason,
+                                    });
+                                }
+                            }
+                        } else {
+                            delivery = Some(TypeTextDelivery::Typed(TypeTextOutcome {
+                                detail: format!(" into{idx_str} {role} \"{title}\""),
+                                path: PATH_AX,
+                                verified: true,
+                                delivered_chars: Some(text.chars().count()),
+                            }));
+                        }
+                        return Ok(());
+                    }
+                    if let Some(TypedProgress::Partial(delivered_chars)) = ax_progress {
+                        delivery = Some(TypeTextDelivery::Typed(TypeTextOutcome {
+                            detail: format!(
+                                " via partial AX write into{idx_str} {role} \"{title}\""
+                            ),
+                            path: PATH_AX,
+                            verified: false,
+                            delivered_chars: Some(delivered_chars),
+                        }));
+                        return Ok(());
+                    }
+                    if partial_or_mutated {
+                        delivery = Some(TypeTextDelivery::Typed(TypeTextOutcome {
+                            detail: format!(
+                                " via AX write into{idx_str} {role} \"{title}\", which did not \
+                                 read back the expected value; remaining input was not sent"
+                            ),
+                            path: PATH_AX,
+                            verified: false,
+                            delivered_chars: None,
+                        }));
+                        return Ok(());
+                    }
+                } else if owns {
+                    unsafe {
+                        CFRelease(element as _);
+                    }
+                }
+            }
+
+            // Step 2: Fallback to guarded global HID Unicode typing (e.g., pure
+            // Return/CRLF retry, control keys, or non-AX sheet fields),
+            // revalidating WindowServer front process, exact sheet id, explicit
+            // element focus, and prompt policy at every key dispatch boundary.
+            if foreground_settle_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(foreground_settle_ms));
+            }
+            if let Err(reason) = check_destination() {
+                delivery = Some(TypeTextDelivery::TargetFocusUnconfirmed(reason));
+                return Ok(());
+            }
+            let fresh_before = read_axvalue_bound(pid, element_ptr_and_idx, Some(sheet_wid));
+            match crate::input::keyboard::type_text_global_unicode_guarded(
+                prompt,
+                text,
+                delay_ms,
+                check_destination,
+            )? {
+                crate::input::keyboard::GlobalUnicodeTypeOutcome::Completed { .. } => {
+                    let deadline = std::time::Instant::now() + DELIVERY_DRAIN_TIMEOUT;
+                    let (verified, delivered_chars) = await_typed_delivery(
+                        fresh_before.as_deref(),
+                        text,
+                        deadline,
+                        || read_axvalue_bound(pid, element_ptr_and_idx, Some(sheet_wid)),
+                        || false,
+                    );
+                    delivery = Some(TypeTextDelivery::Typed(TypeTextOutcome {
+                        detail: format!(" via foreground keystrokes ({delay_ms}ms delay)"),
+                        path: PATH_KEY_EVENTS_FG,
+                        delivered_chars,
+                        verified,
+                    }));
+                }
+                crate::input::keyboard::GlobalUnicodeTypeOutcome::AbortedBeforeDispatch(err) => {
+                    if crate::security_prompt::tool_result(&err).is_some() {
+                        return Err(err);
+                    }
+                    delivery = Some(TypeTextDelivery::TargetFocusUnconfirmed(err.to_string()));
+                }
+                crate::input::keyboard::GlobalUnicodeTypeOutcome::AbortedMidStream {
+                    posted_keys,
+                    total_keys,
+                    reason,
+                } => {
+                    delivery = Some(TypeTextDelivery::FocusLostMidStream {
+                        path: PATH_KEY_EVENTS_FG,
+                        posted_keys,
+                        total_keys,
+                        reason,
+                    });
+                }
+            }
+            Ok(())
+        },
+    )?;
+    delivery.ok_or_else(|| anyhow::anyhow!("foreground sheet typing produced no outcome"))
 }
 
 fn is_text_input_role(role: &str) -> bool {
@@ -2734,26 +3099,118 @@ mod tests {
     }
 
     #[test]
-    fn attached_sheet_detection_matches_only_child_sheets_of_target_host() {
+    fn attached_sheet_detection_matches_host_sheet_id_and_explicit_element_strictly() {
         use crate::ax::exact_target::AxWindowId;
 
         let host_win = AxWindowId::window(54482);
-        let sheet = AxWindowId {
-            own: 54655,
-            root: 54482,
-        };
-        let other_sheet = AxWindowId {
-            own: 60001,
-            root: 60000,
-        };
+        let outer_sheet = AxWindowId::sheet(54649, 54482);
+        let inner_sheet = AxWindowId::sheet(54655, 54482);
+        let unaddressable = AxWindowId::unaddressable_sheet(54482);
+        let other_sheet = AxWindowId::sheet(60001, 60000);
 
-        assert!(is_attached_sheet_window(Some(sheet), None, 54482));
-        assert!(is_attached_sheet_window(None, Some(sheet), 54482));
-        assert!(!is_attached_sheet_window(
-            Some(host_win),
-            Some(host_win),
-            54482
-        ));
-        assert!(!is_attached_sheet_window(Some(other_sheet), None, 54482));
+        // Focused sheet addressed via host window id OR via the sheet's own id.
+        assert_eq!(
+            classify_sheet_target(Some(inner_sheet), None, 54482, false),
+            SheetTarget::AddressableSheet(54655)
+        );
+        assert_eq!(
+            classify_sheet_target(Some(inner_sheet), None, 54655, false),
+            SheetTarget::AddressableSheet(54655)
+        );
+        // Unaddressable sheet is preserved distinctly, never treated as ordinary host.
+        assert_eq!(
+            classify_sheet_target(Some(unaddressable), None, 54482, false),
+            SheetTarget::UnaddressableSheet
+        );
+        // Explicit element in outer sheet while nested sheet is focused binds to the
+        // outer sheet (so focus confirmation rejects typing into the nested sheet).
+        assert_eq!(
+            classify_sheet_target(Some(inner_sheet), Some(outer_sheet), 54482, true),
+            SheetTarget::AddressableSheet(54649)
+        );
+        // Explicit element in host window while a sheet is focused is NOT a sheet target.
+        assert_eq!(
+            classify_sheet_target(Some(inner_sheet), Some(host_win), 54482, true),
+            SheetTarget::NotASheet
+        );
+        assert_eq!(
+            classify_sheet_target(Some(host_win), Some(host_win), 54482, true),
+            SheetTarget::NotASheet
+        );
+        assert_eq!(
+            classify_sheet_target(Some(other_sheet), None, 54482, false),
+            SheetTarget::NotASheet
+        );
+    }
+
+    #[test]
+    fn confirm_sheet_element_focus_refuses_when_element_or_sheet_is_not_focused() {
+        let mut focus_calls = 0usize;
+        let err = confirm_sheet_element_focus(
+            1234,
+            |_| {
+                focus_calls += 1;
+                Ok(())
+            },
+            |_| true,
+            || false,
+        )
+        .unwrap_err();
+        assert!(focus_calls >= 2);
+        assert!(err.contains("no input was dispatched"), "{err}");
+
+        let err_focus = confirm_sheet_element_focus(
+            1234,
+            |_| Err(anyhow::anyhow!("AXError -25205")),
+            |_| true,
+            || true,
+        )
+        .unwrap_err();
+        assert!(err_focus.contains("AXError -25205"), "{err_focus}");
+    }
+
+    #[test]
+    fn typed_progress_rejects_unchanged_preexisting_substring() {
+        use TypedProgress::*;
+        assert_eq!(
+            typed_progress(Some("/tmp/foo"), Some("/tmp/foo"), "/tmp/foo"),
+            Unchanged
+        );
+        assert_eq!(
+            typed_progress(Some("prefix foo"), Some("prefix foo"), "foo"),
+            Unchanged
+        );
+        assert_eq!(
+            typed_progress(Some("prefix foo"), Some("prefix foof"), "foo"),
+            Partial(1)
+        );
+        assert_eq!(
+            typed_progress(Some("prefix foo"), Some("prefix foofoo"), "foo"),
+            Complete
+        );
+        assert_eq!(
+            typed_progress(Some("/tmp/foo/bar"), Some("/tmp/foo"), "/tmp/foo"),
+            Complete
+        );
+    }
+
+    #[test]
+    fn synthesis_preflight_uses_effective_key_gap_clock() {
+        let slow_gap = std::time::Duration::from_millis(100);
+        // 1,000 chars at 100ms key gap = 200ms/char = 200s + drain > 100s budget.
+        let refusal =
+            synthesis_preflight_with_gap(TextDeliveryRoute::UnicodeSynthesis, 1_000, 0, slow_gap)
+                .expect("1,000 chars at 100ms key gap must exceed 100s synthesis budget");
+        assert_eq!(refusal.per_character_ms, 200);
+        assert!(refusal.estimated_duration_ms > SYNTHESIS_BUDGET_MS);
+
+        let default_gap = std::time::Duration::from_millis(8);
+        assert!(synthesis_preflight_with_gap(
+            TextDeliveryRoute::UnicodeSynthesis,
+            1_000,
+            0,
+            default_gap,
+        )
+        .is_none());
     }
 }

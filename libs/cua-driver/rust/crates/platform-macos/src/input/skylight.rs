@@ -124,7 +124,7 @@ pub fn prime_exact_window_key(
          window is {:?}, its focused element is in window {:?}), so no keys were sent: they \
          could have gone to another window of the same app. Close the other window, or use \
          delivery_mode:\"foreground\"",
-        now.window.map(|window| window.own),
+        now.window.and_then(|window| window.own()),
         now.element_window
     ))
 }
@@ -325,7 +325,7 @@ fn with_blocker_hint(message: String, blocker: Option<(u32, &str)>) -> String {
 /// hands key back. `Err` when it cannot be confirmed.
 pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeyScope, String> {
     let before = key_focus_of_pid(pid);
-    let previous = before.window.map(|window| window.own);
+    let previous = before.window.and_then(|window| window.own());
     let order_before = app_window_order(pid);
     let primed = prime_exact_window_key(
         target_wid,
@@ -348,7 +348,7 @@ pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeySc
     .map_err(|message| {
         let blocker = key_focus_of_pid(pid)
             .window
-            .map(|window| window.own)
+            .and_then(|window| window.own())
             .filter(|own| *own != target_wid)
             .map(|own| {
                 let title = crate::windows::describe_window(own)
@@ -1558,7 +1558,14 @@ pub fn with_foreground_assist(
         body()?;
         return Ok(false);
     }
-    let focus_wid = active_window_for_focus_id(focused_window, target_wid);
+    let focus_wid = match active_window_for_focus_id(focused_window, target_wid) {
+        FocusTarget::Window(wid) | FocusTarget::Sheet(wid) => wid,
+        FocusTarget::UnaddressableSheet => {
+            anyhow::bail!(
+                "attached modal sheet has no addressable CGWindowID; refusing to change host window focus"
+            );
+        }
+    };
     if unsafe { set_front(target_psn.as_ptr() as *const c_void, focus_wid, 0x400) } != 0 {
         anyhow::bail!("WindowServer rejected foreground input activation");
     }
@@ -1567,21 +1574,31 @@ pub fn with_foreground_assist(
     // key window. Without this the app is "frontmost" to WindowServer while
     // remaining, from AppKit's point of view, unfocused — so the AXFocused
     // write in the body has no responder chain to attach to.
-    if !focus_exact_window(target_pid, target_wid) {
-        if prev_ok {
-            unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
-        }
+    if !focus_exact_window(target_pid, target_wid, false) {
+        restore_previous_process_if_still_target(set_front, prev_ok, prev_psn, target_psn);
         anyhow::bail!("exact target window did not become focused for foreground input");
     }
 
     let result = body();
 
-    if prev_ok {
-        unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
-    }
+    restore_previous_process_if_still_target(set_front, prev_ok, prev_psn, target_psn);
 
     result?;
     Ok(true)
+}
+
+/// Safe focus target resolved from the app's current `AXFocusedWindow` and
+/// the requested `target_wid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusTarget {
+    /// Ordinary top-level window (make key and focus `target_wid`).
+    Window(u32),
+    /// Proven addressable modal `AXSheet` (make key `sheet_wid`, never write
+    /// `AXFocused=true` onto the locked host window).
+    Sheet(u32),
+    /// Proven modal `AXSheet` without a readable own CGWindowID. Refusing is
+    /// safer than forcing key focus onto its locked host window.
+    UnaddressableSheet,
 }
 
 /// When an attached modal `AXSheet` (such as an `NSOpenPanel` or its nested
@@ -1591,23 +1608,62 @@ pub fn with_foreground_assist(
 pub(crate) fn active_window_for_focus_id(
     focused: Option<crate::ax::exact_target::AxWindowId>,
     target_wid: u32,
-) -> u32 {
+) -> FocusTarget {
     match focused {
-        Some(window) if window.root == target_wid && window.own != target_wid => window.own,
-        _ => target_wid,
+        Some(window) if window.is_unaddressable_sheet_for(target_wid) => {
+            FocusTarget::UnaddressableSheet
+        }
+        Some(window) => match window.addressable_sheet_id_for(target_wid) {
+            Some(sheet_wid) => FocusTarget::Sheet(sheet_wid),
+            None => FocusTarget::Window(target_wid),
+        },
+        None => FocusTarget::Window(target_wid),
     }
 }
 
-pub(crate) fn active_window_for_focus(target_pid: libc::pid_t, target_wid: u32) -> u32 {
+pub(crate) fn active_window_for_focus(target_pid: libc::pid_t, target_wid: u32) -> FocusTarget {
     active_window_for_focus_id(
         crate::ax::bindings::focused_window_id_of_pid(target_pid),
         target_wid,
     )
 }
 
-fn focus_exact_window(target_pid: libc::pid_t, target_wid: u32) -> bool {
-    let focus_wid = active_window_for_focus(target_pid, target_wid);
-    let sheet_active = focus_wid != target_wid;
+fn current_front_process_psn() -> Option<[u8; 8]> {
+    let get_front = get_front_process_fn()?;
+    let mut psn = [0u8; 8];
+    (unsafe { get_front(psn.as_mut_ptr() as *mut c_void) } == 0).then_some(psn)
+}
+
+fn should_restore_previous_process(
+    prev_ok: bool,
+    prev_psn: [u8; 8],
+    target_psn: [u8; 8],
+    current_psn: Option<[u8; 8]>,
+) -> bool {
+    prev_ok && prev_psn != target_psn && current_psn == Some(target_psn)
+}
+
+fn restore_previous_process_if_still_target(
+    set_front: SetFrontProcessFn,
+    prev_ok: bool,
+    prev_psn: [u8; 8],
+    target_psn: [u8; 8],
+) {
+    if should_restore_previous_process(prev_ok, prev_psn, target_psn, current_front_process_psn()) {
+        unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
+    }
+}
+
+fn focus_exact_window(
+    target_pid: libc::pid_t,
+    target_wid: u32,
+    require_front_process: bool,
+) -> bool {
+    let (focus_wid, sheet_active) = match active_window_for_focus(target_pid, target_wid) {
+        FocusTarget::Window(wid) => (wid, false),
+        FocusTarget::Sheet(sheet_wid) => (sheet_wid, true),
+        FocusTarget::UnaddressableSheet => return false,
+    };
     make_exact_window_key(target_pid, focus_wid);
     // Making the process frontmost is not sufficient when another window of
     // that same process is already key. Complete the exact-window sequence
@@ -1637,7 +1693,7 @@ fn focus_exact_window(target_pid: libc::pid_t, target_wid: u32) -> bool {
             }
         }
     }
-    await_window_focused(target_pid, target_wid)
+    await_window_focused(target_pid, target_wid, require_front_process, focus_wid)
 }
 
 /// Upper bound on how long [`with_foreground_assist`] waits for a requested
@@ -1649,23 +1705,25 @@ const ACTIVATION_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_m
 /// app pays roughly one tick, long enough not to spin on the WindowServer.
 const ACTIVATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// Block until `target_wid` is the application's focused AX window, or the
-/// timeout expires. Returns whether that state was observed.
-///
-/// The predicate is deliberately `AXFocusedWindow` and not
-/// `NSWorkspace.frontmostApplication`. The latter does not observe a
-/// SkyLight-level front-process change at all: polling it every 15ms across a
-/// full foreground `type_text` against WhatsApp showed zero transitions while
-/// the target was demonstrably being fronted, so a frontmost-based wait always
-/// burns its whole timeout and never actually gates on anything. `AXFocusedWindow`
-/// is the same proof [`preserves_exact_existing_focus`] already trusts to decide
-/// whether a window is focused.
+/// Block until `target_wid` is the application's focused AX window (and, when
+/// `require_front_process` is true for global HID dispatch, WindowServer also
+/// confirms the target process is frontmost via `_SLPSGetFrontProcess`), or the
+/// timeout expires.
 ///
 /// Callers must refuse delivery when this exact focus proof is unavailable.
-fn await_window_focused(pid: libc::pid_t, window_id: u32) -> bool {
+fn await_window_focused(
+    pid: libc::pid_t,
+    window_id: u32,
+    require_front_process: bool,
+    front_wid: u32,
+) -> bool {
     let deadline = std::time::Instant::now() + ACTIVATION_WAIT_TIMEOUT;
     loop {
-        if crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|w| w.is(window_id)) {
+        let ax_ready = crate::ax::bindings::focused_window_id_of_pid(pid)
+            .is_some_and(|w| w.is(window_id) && !w.is_unaddressable_sheet_for(window_id));
+        let front_ready =
+            !require_front_process || front_process_matches(pid, front_wid) == Some(true);
+        if ax_ready && front_ready {
             return true;
         }
         if std::time::Instant::now() >= deadline {
@@ -1684,7 +1742,7 @@ fn focus_failure_hint(pid: libc::pid_t, target_wid: u32) -> String {
     let target = crate::windows::describe_window(target_wid);
     let focused = crate::ax::bindings::focused_window_id_of_pid(pid)
         .filter(|focused| !focused.is(target_wid))
-        .map(|focused| focused.own);
+        .and_then(|focused| focused.own());
     focus_failure_hint_from(
         target.as_ref().map(|window| {
             window.is_on_screen && window.bounds.width >= 2.0 && window.bounds.height >= 2.0
@@ -1760,24 +1818,34 @@ pub fn with_foreground_hid_activation(
         return action();
     }
 
-    let focus_wid = active_window_for_focus_id(focused_window_id, target_wid);
+    let focus_wid = match active_window_for_focus_id(focused_window_id, target_wid) {
+        FocusTarget::Window(wid) | FocusTarget::Sheet(wid) => wid,
+        FocusTarget::UnaddressableSheet => {
+            anyhow::bail!(
+                "attached modal sheet has no addressable CGWindowID; refusing foreground HID activation"
+            );
+        }
+    };
     let activated = unsafe { set_front(target_psn.as_ptr() as *const c_void, focus_wid, 0x400) };
     if activated != 0 {
         anyhow::bail!("WindowServer rejected foreground HID activation");
     }
 
     // A slow app can take longer than one wait to install its key window.
-    // Keep both attempts tied to the exact requested window (or its focused sheet).
-    let mut focused = focus_exact_window(target_pid, target_wid);
+    // Keep both attempts tied to the exact requested window (or its focused sheet)
+    // and require WindowServer's front process to match before running global HID input.
+    let mut focused = focus_exact_window(target_pid, target_wid, true);
     if !focused {
-        let retry_wid = active_window_for_focus(target_pid, target_wid);
-        unsafe { set_front(target_psn.as_ptr() as *const c_void, retry_wid, 0x400) };
-        focused = focus_exact_window(target_pid, target_wid);
+        match active_window_for_focus(target_pid, target_wid) {
+            FocusTarget::Window(retry_wid) | FocusTarget::Sheet(retry_wid) => {
+                unsafe { set_front(target_psn.as_ptr() as *const c_void, retry_wid, 0x400) };
+                focused = focus_exact_window(target_pid, target_wid, true);
+            }
+            FocusTarget::UnaddressableSheet => {}
+        }
     }
     if !focused {
-        if prev_ok {
-            unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
-        }
+        restore_previous_process_if_still_target(set_front, prev_ok, prev_psn, target_psn);
         // The raise above may still have covered the agent cursor's overlay.
         crate::cursor::overlay::request_repin();
         anyhow::bail!(
@@ -1789,9 +1857,9 @@ pub fn with_foreground_hid_activation(
     let result = action();
     std::thread::sleep(std::time::Duration::from_millis(40));
 
-    if prev_ok {
-        unsafe { set_front(prev_psn.as_ptr() as *const c_void, 0, 0x400) };
-    }
+    // Only restore the previous process if WindowServer still has our target
+    // frontmost; never override a subsequent user switch to another app.
+    restore_previous_process_if_still_target(set_front, prev_ok, prev_psn, target_psn);
     // The raise put the target window over the agent cursor's overlay.
     crate::cursor::overlay::request_repin();
 
@@ -1807,7 +1875,9 @@ fn preserves_exact_existing_focus(
 ) -> bool {
     previous_process_known
         && previous_psn == target_psn
-        && focused_window_id.is_some_and(|focused| focused.is(target_window_id))
+        && focused_window_id.is_some_and(|focused| {
+            focused.is(target_window_id) && !focused.is_unaddressable_sheet_for(target_window_id)
+        })
 }
 
 #[cfg(test)]
@@ -1832,17 +1902,71 @@ mod tests {
 
     #[test]
     fn active_window_for_focus_targets_attached_sheet_only_for_its_host() {
-        let sheet = AxWindowId {
-            own: 54655,
-            root: 54482,
-        };
-        assert_eq!(super::active_window_for_focus_id(Some(sheet), 54482), 54655);
-        assert_eq!(super::active_window_for_focus_id(Some(sheet), 99999), 99999);
+        use super::FocusTarget;
+        let sheet = AxWindowId::sheet(54655, 54482);
+        assert_eq!(
+            super::active_window_for_focus_id(Some(sheet), 54482),
+            FocusTarget::Sheet(54655)
+        );
+        assert_eq!(
+            super::active_window_for_focus_id(Some(sheet), 54655),
+            FocusTarget::Sheet(54655)
+        );
+        assert_eq!(
+            super::active_window_for_focus_id(Some(sheet), 99999),
+            FocusTarget::Window(99999)
+        );
+        let unaddressable = AxWindowId::unaddressable_sheet(54482);
+        assert_eq!(
+            super::active_window_for_focus_id(Some(unaddressable), 54482),
+            FocusTarget::UnaddressableSheet
+        );
+        assert_eq!(
+            super::active_window_for_focus_id(Some(unaddressable), 99999),
+            FocusTarget::Window(99999)
+        );
         assert_eq!(
             super::active_window_for_focus_id(Some(AxWindowId::window(54482)), 54482),
-            54482
+            FocusTarget::Window(54482)
         );
-        assert_eq!(super::active_window_for_focus_id(None, 54482), 54482);
+        assert_eq!(
+            super::active_window_for_focus_id(None, 54482),
+            FocusTarget::Window(54482)
+        );
+    }
+
+    #[test]
+    fn previous_process_restore_yields_to_user_switch_or_uncertainty() {
+        let prev = [1; 8];
+        let target = [2; 8];
+        let third = [3; 8];
+        assert!(super::should_restore_previous_process(
+            true,
+            prev,
+            target,
+            Some(target)
+        ));
+        assert!(!super::should_restore_previous_process(
+            true,
+            prev,
+            target,
+            Some(third)
+        ));
+        assert!(!super::should_restore_previous_process(
+            true, prev, target, None
+        ));
+        assert!(!super::should_restore_previous_process(
+            true,
+            target,
+            target,
+            Some(target)
+        ));
+        assert!(!super::should_restore_previous_process(
+            false,
+            prev,
+            target,
+            Some(target)
+        ));
     }
 
     #[test]
@@ -1916,10 +2040,18 @@ mod tests {
     #[test]
     fn a_focused_sheet_avoids_reactivation_for_the_sheet_and_its_window() {
         let psn = [1, 2, 3, 4, 5, 6, 7, 8];
-        let sheet = Some(AxWindowId { own: 43, root: 42 });
+        let sheet = Some(AxWindowId::sheet(43, 42));
         assert!(preserves_exact_existing_focus(true, psn, psn, sheet, 42));
         assert!(preserves_exact_existing_focus(true, psn, psn, sheet, 43));
         assert!(!preserves_exact_existing_focus(true, psn, psn, sheet, 41));
+        let unaddressable = Some(AxWindowId::unaddressable_sheet(42));
+        assert!(!preserves_exact_existing_focus(
+            true,
+            psn,
+            psn,
+            unaddressable,
+            42
+        ));
     }
 
     #[test]
@@ -1969,10 +2101,7 @@ mod key_prime_tests {
     /// Sheet 15304 attached to window 167 is the app's focused window.
     fn sheet_focused() -> KeyFocus {
         KeyFocus {
-            window: Some(AxWindowId {
-                own: 15304,
-                root: 167,
-            }),
+            window: Some(AxWindowId::sheet(15304, 167)),
             element_window: Some(15304),
         }
     }
