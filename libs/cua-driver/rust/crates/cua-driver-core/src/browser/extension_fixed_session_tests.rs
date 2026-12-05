@@ -519,3 +519,89 @@ async fn canceled_fixed_preparation_keeps_the_original_issued_receipt_without_re
     assert!(provider.pending_completions().await.unwrap().is_empty());
     provider.close().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fixed_session_preparation_and_recovery_decode_tab_logical_lease_without_top_level_field() {
+    let mut capabilities = fixed_test_capabilities();
+    capabilities["logicalLeasePersistence"] = json!(true);
+    let (provider, mut server) = fixture_with_capabilities(capabilities);
+    let view = fixed_test_view(&provider, "turn-logical");
+    let expected_lease = json!({
+        "chromeSessionId": "00000000-0000-4000-8000-000000000001",
+        "logicalLeaseId": "00000000-0000-4000-8000-000000000002",
+        "tabId": 11,
+        "hostSessionId": "fixed-owner",
+        "hostTurnId": "turn-logical",
+        "origin": "user_claimed",
+        "status": null,
+        "phase": "live",
+        "sequence": 1
+    });
+
+    let preparing = view.clone();
+    let call = tokio::spawn(async move {
+        preparing
+            .prepare_fixed_session_tab(11, &ExtensionPreparationPolicy::default(), &fixed_test_ui())
+            .await
+    });
+    let sent = request(&mut server).await;
+    let id = sent["request"]["id"].as_u64().unwrap();
+    let scope = sent["request"]["scopeId"].as_str().unwrap().to_owned();
+    let mut payload = fixed_test_result(&scope, 11);
+    payload["tab"]["logicalLease"] = expected_lease.clone();
+    control_result(&mut server, id, payload).await;
+
+    let prepared = bounded(call).await.unwrap().unwrap();
+    let lease = prepared
+        .tab
+        .logical_lease
+        .as_ref()
+        .expect("prepare_fixed_session_tab must preserve tab.logicalLease");
+    assert_eq!(lease.logical_lease_id, "00000000-0000-4000-8000-000000000002");
+    assert_eq!(lease.tab_id, 11);
+    assert_eq!(lease.host_session_id, "fixed-owner");
+    assert_eq!(lease.host_turn_id, "turn-logical");
+    assert_eq!(lease.phase, crate::browser::ExtensionLogicalLeasePhase::Live);
+
+    let mut events = provider.subscribe_events();
+    let preparing = view.clone();
+    let canceled = tokio::spawn(async move {
+        preparing
+            .prepare_fixed_session_tab(11, &ExtensionPreparationPolicy::default(), &fixed_test_ui())
+            .await
+    });
+    let sent = request(&mut server).await;
+    let recover_id = sent["request"]["id"].as_u64().unwrap();
+    let recover_scope = sent["request"]["scopeId"].as_str().unwrap().to_owned();
+    canceled.abort();
+    let _ = canceled.await;
+    let mut recover_payload = fixed_test_result(&recover_scope, 11);
+    recover_payload["tab"]["logicalLease"] = expected_lease;
+    control_result(&mut server, recover_id, recover_payload).await;
+    loop {
+        if matches!(
+            bounded(events.recv()).await.unwrap(),
+            ExtensionProviderEvent::CompletionReady { id: actual } if actual == recover_id
+        ) {
+            break;
+        }
+    }
+    let ExtensionRecoveredOperation::FixedSessionPrepared(recovered) =
+        provider.recover_completion(recover_id).await.unwrap()
+    else {
+        panic!("expected recovered fixed session preparation");
+    };
+    let recovered_lease = recovered
+        .tab
+        .logical_lease
+        .as_ref()
+        .expect("recover_completion must preserve tab.logicalLease");
+    assert_eq!(
+        recovered_lease.logical_lease_id,
+        "00000000-0000-4000-8000-000000000002"
+    );
+    assert_eq!(recovered_lease.phase, crate::browser::ExtensionLogicalLeasePhase::Live);
+    provider.acknowledge_completion(recover_id).await.unwrap();
+    provider.close().await;
+}

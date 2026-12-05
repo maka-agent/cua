@@ -275,6 +275,8 @@ export class ExtensionBrowserConnector extends PreparedBrowserConnector {
       if (logical.status === 'handoff') {
         record.logicalLease = captureLogicalTabProjection({ ...logical, status: null, phase: 'handoff' }, this.chromeSessionId);
         record.owner = null; record.generation = null;
+        delete record.logicalPreparation; delete record.preparation; delete record.headerScope;
+        delete record.headerCleanupPromise;
         kept.push(record.logicalLease);
       } else {
         released.push({ logicalLeaseId: logical.logicalLeaseId, tabId: logical.tabId,
@@ -282,6 +284,8 @@ export class ExtensionBrowserConnector extends PreparedBrowserConnector {
         delete record.logicalLease;
         if (record.finalizedBadge || record.presentationTracked) {
           record.owner = null; record.generation = null; record.presentationMetadata = true;
+          delete record.logicalPreparation; delete record.preparation; delete record.headerScope;
+          delete record.headerCleanupPromise;
           if (!record.finalizedBadge) record.pendingRestore = true;
         }
         else this.records.delete(record.tabId);
@@ -403,7 +407,7 @@ export class ExtensionBrowserConnector extends PreparedBrowserConnector {
       params = { ...params, knownTabIds };
     }
     const result = await this.dispatchPrepared(owner, method, params, wireContext);
-    let logical, acknowledgedClaim;
+    let logical, acknowledgedClaim, acknowledgedFixedScope, acknowledgedPreparedTabId;
     try {
       if (context && method === 'attach' && typeof result?.claim === 'string') {
         const record = this.owned(owner, result.claim);
@@ -426,12 +430,14 @@ export class ExtensionBrowserConnector extends PreparedBrowserConnector {
           || scope?.kind !== 'session' || scope.scopeId !== result.preparation?.scopeId
           || scope.phase !== 'ready' || !this.fixedSessionCurrent(record, scope))
           throw new ConnectorError('outcome_unknown', 'fixed session preparation ended before logical acknowledgement');
+        acknowledgedFixedScope = { tabId: result.tab.id, scopeId: scope.scopeId };
         const created = [...this.creations.values()].some((receipt) => receipt.owner === owner
           && receipt.tabId === result.tab.id && receipt.creationAck && !receipt.closed);
         logical = this.rememberLogicalTab(owner, result.tab.id, context,
           created ? 'agent_created' : 'user_claimed', requestOrder);
       } else if (context && method === 'prepareUserTab' && params?.sessionOnly === true
         && Number.isSafeInteger(result.tab?.id)) {
+        acknowledgedPreparedTabId = result.tab.id;
         const created = [...this.creations.values()].some((receipt) => receipt.owner === owner
           && receipt.tabId === result.tab.id && receipt.creationAck && !receipt.closed);
         logical = this.rememberLogicalTab(owner, result.tab.id, context,
@@ -449,15 +455,11 @@ export class ExtensionBrowserConnector extends PreparedBrowserConnector {
       let committed;
       try { committed = await this.persistLogicalTabs(); }
       catch (error) { throw this.logicalPostEffectError(method, result, error); }
-      if (logical && !committed.some((value) => value.logicalLeaseId === logical.logicalLeaseId
+      if (!committed.some((value) => value.logicalLeaseId === logical.logicalLeaseId
         && value.hostSessionId === logical.hostSessionId && value.hostTurnId === logical.hostTurnId
         && value.status === logical.status))
         throw this.logicalPostEffectError(method, result,
           new ConnectorError('outcome_unknown', 'logical resource changed before its durable acknowledgement'));
-      if (logical) {
-        result.logicalLease = logical;
-        if (result.tab) result.tab.logicalLease = logical;
-      }
     }
     if (acknowledgedClaim) {
       const record = this.claims.get(acknowledgedClaim);
@@ -465,6 +467,27 @@ export class ExtensionBrowserConnector extends PreparedBrowserConnector {
         || !record.attachedAck || !this.live(record))
         throw this.logicalPostEffectError(method, result,
           new ConnectorError('outcome_unknown', 'fresh claim ended during durable logical acknowledgement'));
+    }
+    if (acknowledgedFixedScope) {
+      const record = this.records.get(acknowledgedFixedScope.tabId);
+      const scope = record?.logicalPreparation;
+      if (!record || record.owner !== owner || record.generation !== this.generation
+        || scope?.kind !== 'session' || scope.scopeId !== acknowledgedFixedScope.scopeId
+        || scope.phase !== 'ready' || !this.fixedSessionCurrent(record, scope)
+        || record.logicalLease?.logicalLeaseId !== logical.logicalLeaseId)
+        throw this.logicalPostEffectError(method, result,
+          new ConnectorError('outcome_unknown', 'fixed session preparation ended during durable logical acknowledgement'));
+    }
+    if (acknowledgedPreparedTabId !== undefined) {
+      const record = this.records.get(acknowledgedPreparedTabId);
+      if (!record || record.tabRemoved || record.owner !== owner || record.generation !== this.generation
+        || record.logicalLease?.logicalLeaseId !== logical.logicalLeaseId)
+        throw this.logicalPostEffectError(method, result,
+          new ConnectorError('outcome_unknown', 'prepared tab ended during durable logical acknowledgement'));
+    }
+    if (logical) {
+      if (method !== 'prepareSessionTab') result.logicalLease = logical;
+      if (result.tab) result.tab.logicalLease = logical;
     }
     if (context && result?.tab) {
       const projection = this.records.get(result.tab.id)?.logicalLease;
@@ -668,6 +691,11 @@ export class ExtensionBrowserConnector extends PreparedBrowserConnector {
       record.logicalPreparation = null;
       record.preparation = null;
       record.preparationKey = null;
+      if (record.headerScope?.claim === scope.scopeId
+        && this.headers.statusForClaim(record.headerScope).cleanupConfirmed) {
+        record.headerScope = null;
+        record.headerCleanupPromise = null;
+      }
     }
     this.retire(record);
     return { tabId: record.tabId, scopeId: scope.scopeId, cleanupConfirmed: true };
