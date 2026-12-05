@@ -321,6 +321,12 @@ pub(crate) fn bootstrap_handoff(
 ///
 /// A extension-origin candidate requires an explicit, privately owned sidecar from
 /// connector setup. Its ID is never inferred from argv or a browser profile.
+/// Run explicit browser connector setup commands (browser install|uninstall|extension|restore)
+/// from an already-parsed argument slice.
+pub fn bootstrap_setup(arguments: &[std::ffi::OsString]) -> Option<ExitCode> {
+    super::extension_install::bootstrap_setup(arguments)
+}
+
 pub fn bootstrap_installed() -> Option<ExitCode> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if let Some(exit) = super::extension_install::bootstrap_setup(&arguments) {
