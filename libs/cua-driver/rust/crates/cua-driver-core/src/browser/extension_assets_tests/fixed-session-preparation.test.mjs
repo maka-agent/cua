@@ -293,7 +293,8 @@ function prepared(reply, scopeId = SCOPE_A) {
   assert.equal(reply.result.sessionOnly, true);
   assert.equal(reply.result.tab.logicalLease?.tabId, TAB);
   assert.equal(reply.result.tab.logicalLease?.phase, 'live');
-  assert.equal(reply.result.logicalLease?.logicalLeaseId, reply.result.tab.logicalLease?.logicalLeaseId);
+  assert.equal(reply.result.logicalLease, undefined);
+  assert.deepEqual(Object.keys(reply.result).sort(), ['preparation', 'sessionOnly', 'tab']);
   assert.equal(reply.result.preparation.scopeId, scopeId);
   assert.equal(reply.result.preparation.foreignInstalled, true);
   assert.equal(reply.result.preparation.popupInstalled, true);
@@ -928,4 +929,78 @@ test('prepareSessionTab persists and returns live logicalLease projection for us
     assert.equal(cleared.error, undefined, JSON.stringify(cleared));
     const finished = await f.request('finishTurn', { keep: null });
     assert.equal(finished.error, undefined, JSON.stringify(finished));
+  });
+
+test('handed-off fixed session tab can be prepared by a subsequent session without headerScope tab_busy',
+  { timeout: 5000 }, async () => {
+    const f = await fixture();
+    const policyWithoutHeaders = { popupEnabled: true, headerEnabled: false, headers: [] };
+    const firstPrepare = await f.request('prepareSessionTab', {
+      tabId: TAB, scopeId: SCOPE_A, policy: policyWithoutHeaders, ui: structuredClone(UI),
+    });
+    assert.equal(firstPrepare.error, undefined, JSON.stringify(firstPrepare));
+    const attached = await f.request('attach', { tabId: TAB });
+    assert.equal(attached.error, undefined, JSON.stringify(attached));
+    const marked = await f.request('markTab', { claim: attached.result.claim, status: 'handoff' });
+    assert.equal(marked.error, undefined, JSON.stringify(marked));
+    const cleared = await f.clear(SCOPE_A);
+    assert.equal(cleared.error, undefined, JSON.stringify(cleared));
+    const detached = await f.request('detach', { claim: attached.result.claim });
+    assert.equal(detached.error, undefined, JSON.stringify(detached));
+    const finished = await f.request('finishTurn', { keep: null });
+    assert.equal(finished.error, undefined, JSON.stringify(finished));
+    assert.equal(finished.result.logicalLeaseCommit.kept.length, 1);
+    assert.equal(finished.result.logicalLeaseCommit.kept[0].phase, 'handoff');
+    f.connector.closeOwner(OWNER);
+
+    const nextWire = {
+      hostSessionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      hostTurnId: 'host-turn-2',
+    };
+    const secondPrepare = await f.requestAs('owner-next', 'prepareSessionTab', {
+      tabId: TAB, scopeId: SCOPE_B, policy: policyWithoutHeaders, ui: structuredClone(UI),
+    }, nextWire);
+    assert.equal(secondPrepare.error, undefined, JSON.stringify(secondPrepare));
+    assert.equal(secondPrepare.result.logicalLease, undefined);
+    assert.equal(secondPrepare.result.tab.logicalLease.hostSessionId, nextWire.hostSessionId);
+    assert.equal(secondPrepare.result.tab.logicalLease.hostTurnId, nextWire.hostTurnId);
+    assert.equal(secondPrepare.result.tab.logicalLease.phase, 'live');
+    assert.notEqual(
+      secondPrepare.result.tab.logicalLease.logicalLeaseId,
+      firstPrepare.result.tab.logicalLease.logicalLeaseId,
+    );
+  });
+
+test('prepareSessionTab fails outcome_unknown if the tab is removed during durable logical persistence',
+  { timeout: 5000 }, async () => {
+    const f = await fixture();
+    const originalSet = f.chrome.storage.session.set;
+    let enteredWrite;
+    const writeStarted = new Promise((resolve) => { enteredWrite = resolve; });
+    let releaseWrite;
+    const writeGate = new Promise((resolve) => { releaseWrite = resolve; });
+    let intercepted = false;
+    f.chrome.storage.session.set = async (items) => {
+      if (!intercepted) {
+        intercepted = true;
+        enteredWrite();
+        await writeGate;
+      }
+      return originalSet(items);
+    };
+
+    const pending = f.prepare();
+    await writeStarted;
+    f.chrome.tabs.onRemoved.fire(TAB, { windowId: 7, isWindowClosing: false });
+    releaseWrite();
+
+    const reply = await pending;
+    assert.equal(reply.result, undefined);
+    assert.equal(reply.error.kind, 'outcome_unknown');
+    assert.match(reply.error.details.logicalError, /ended during durable logical acknowledgement/);
+    assert.equal(reply.error.details.acknowledgedResult.tab.logicalLease, undefined);
+    assert.equal(reply.error.details.acknowledgedResult.logicalLease, undefined);
+    const stored = await f.chrome.storage.session.get();
+    const entries = Object.values(stored).find((v) => Array.isArray(v?.tabs))?.tabs ?? [];
+    assert.deepEqual(entries, []);
   });
