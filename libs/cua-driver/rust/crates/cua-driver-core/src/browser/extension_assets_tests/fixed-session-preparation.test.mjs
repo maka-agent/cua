@@ -79,7 +79,14 @@ async function fixture({ missingScripting = false, initialUiOutcome = 'ready' } 
     }
   }
 
+  const sessionStorage = {};
   const chrome = {
+    storage: {
+      session: {
+        get: async () => structuredClone(sessionStorage),
+        set: async (next) => Object.assign(sessionStorage, structuredClone(next)),
+      },
+    },
     runtime: { id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', onMessage: signal() },
     downloads: { onCreated: signal(), onChanged: signal() },
     tabs: {
@@ -284,6 +291,9 @@ function prepared(reply, scopeId = SCOPE_A) {
   assert.equal(reply.error, undefined, JSON.stringify(reply));
   assert.equal(reply.result.tab.id, TAB);
   assert.equal(reply.result.sessionOnly, true);
+  assert.equal(reply.result.tab.logicalLease?.tabId, TAB);
+  assert.equal(reply.result.tab.logicalLease?.phase, 'live');
+  assert.equal(reply.result.logicalLease?.logicalLeaseId, reply.result.tab.logicalLease?.logicalLeaseId);
   assert.equal(reply.result.preparation.scopeId, scopeId);
   assert.equal(reply.result.preparation.foreignInstalled, true);
   assert.equal(reply.result.preparation.popupInstalled, true);
@@ -508,17 +518,21 @@ test('a refused competing fixed preparation cannot reserve another owner created
     assert.equal(creation.owner, creator);
     assert.equal(creation.creationAck, true);
     assert.equal(creation.settled, true);
-    assert.equal(f.connector.records.size, 0);
+    assert.equal(f.connector.records.get(TAB)?.owner, creator);
+    assert.equal(f.connector.records.get(TAB)?.logicalPreparation ?? null, null);
     const creationState = { owner: creation.owner, generation: creation.generation,
       tabId: creation.tabId, closed: creation.closed, closeStarted: creation.closeStarted,
       settled: creation.settled };
+    await new Promise((resolve) => setImmediate(resolve));
     const before = f.calls.length;
     const refused = await f.prepare();
     assert.equal(refused.error.kind, 'tab_busy');
     assert.deepEqual(f.calls.slice(before), [],
       'a competing created-tab owner must be rejected before every Chrome effect');
-    assert.equal(f.connector.records.size, 0,
-      'a known-refused preparation must not allocate competing resource custody');
+    assert.equal(f.connector.records.get(TAB)?.owner, creator,
+      'a known-refused preparation must not replace creator resource custody');
+    assert.equal(f.connector.records.get(TAB)?.logicalPreparation ?? null, null,
+      'a known-refused preparation must not allocate competing preparation custody');
     assert.equal(f.connector.creations.get(created.result.creation), creation);
     assert.deepEqual({ owner: creation.owner, generation: creation.generation,
       tabId: creation.tabId, closed: creation.closed, closeStarted: creation.closeStarted,
@@ -895,3 +909,23 @@ test('missing fixed UI transport refuses preparation before any effect', { timeo
   assert.deepEqual(f.calls.filter((call) =>
     call.api === 'scripting.executeScript' || call.api === 'dnr.updateSessionRules'), []);
 });
+
+test('prepareSessionTab persists and returns live logicalLease projection for user_claimed tab',
+  { timeout: 5000 }, async () => {
+    const f = await fixture();
+    const reply = await f.prepare();
+    prepared(reply);
+    assert.equal(reply.result.tab.logicalLease.hostSessionId, WIRE.hostSessionId);
+    assert.equal(reply.result.tab.logicalLease.hostTurnId, WIRE.hostTurnId);
+    assert.equal(reply.result.tab.logicalLease.origin, 'user_claimed');
+    assert.equal(reply.result.tab.logicalLease.phase, 'live');
+    const stored = await f.chrome.storage.session.get();
+    const entries = Object.values(stored).find((v) => Array.isArray(v?.tabs))?.tabs ?? [];
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].tabId, TAB);
+    assert.equal(entries[0].logicalLeaseId, reply.result.tab.logicalLease.logicalLeaseId);
+    const cleared = await f.clear();
+    assert.equal(cleared.error, undefined, JSON.stringify(cleared));
+    const finished = await f.request('finishTurn', { keep: null });
+    assert.equal(finished.error, undefined, JSON.stringify(finished));
+  });

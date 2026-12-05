@@ -372,7 +372,8 @@ export class ExtensionBrowserConnector extends PreparedBrowserConnector {
     return false;
   }
   logicalPostEffectError(method, result, error) {
-    if (['attach', 'createTab', 'createPopupTab', 'createSessionPopupTab'].includes(method))
+    if (['attach', 'createTab', 'createPopupTab', 'createSessionPopupTab', 'prepareSessionTab'].includes(method)
+      || (method === 'prepareUserTab' && result?.sessionOnly === true))
       return new ConnectorError('outcome_unknown', 'physical resource ACK exists but logical settlement is unconfirmed',
         { acknowledgedResult: result, logicalError: String(error?.message ?? error) });
     return error;
@@ -417,6 +418,24 @@ export class ExtensionBrowserConnector extends PreparedBrowserConnector {
       } else if (context && ['createTab', 'createPopupTab', 'createSessionPopupTab'].includes(method)
         && typeof result?.creation === 'string' && Number.isSafeInteger(result.tab?.id)) {
         logical = this.rememberLogicalTab(owner, result.tab.id, context, 'agent_created', requestOrder);
+      } else if (context && method === 'prepareSessionTab' && result?.sessionOnly === true
+        && Number.isSafeInteger(result.tab?.id)) {
+        const record = this.records.get(result.tab.id);
+        const scope = record?.logicalPreparation;
+        if (!record || record.owner !== owner || record.generation !== this.generation
+          || scope?.kind !== 'session' || scope.scopeId !== result.preparation?.scopeId
+          || scope.phase !== 'ready' || !this.fixedSessionCurrent(record, scope))
+          throw new ConnectorError('outcome_unknown', 'fixed session preparation ended before logical acknowledgement');
+        const created = [...this.creations.values()].some((receipt) => receipt.owner === owner
+          && receipt.tabId === result.tab.id && receipt.creationAck && !receipt.closed);
+        logical = this.rememberLogicalTab(owner, result.tab.id, context,
+          created ? 'agent_created' : 'user_claimed', requestOrder);
+      } else if (context && method === 'prepareUserTab' && params?.sessionOnly === true
+        && Number.isSafeInteger(result.tab?.id)) {
+        const created = [...this.creations.values()].some((receipt) => receipt.owner === owner
+          && receipt.tabId === result.tab.id && receipt.creationAck && !receipt.closed);
+        logical = this.rememberLogicalTab(owner, result.tab.id, context,
+          created ? 'agent_created' : 'user_claimed', requestOrder);
       } else if (context && method === 'markTab' && result?.marked === true) {
         const record = this.owned(owner, params.claim);
         if (!record.logicalLease || record.logicalLease.hostSessionId !== context.hostSessionId

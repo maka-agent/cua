@@ -102,7 +102,13 @@ pub(super) fn discover(
     let Some(path) = registration(browser)? else {
         return Ok(None);
     };
-    let original = read_host(&path)?;
+    let original = match read_host(&path) {
+        Ok(original) => original,
+        Err(HandoffError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     let root = profile_root(browser)?;
     let profiles = match std::fs::read_dir(&root) {
         Ok(profiles) => profiles.collect::<Result<Vec<_>, _>>()?,
@@ -213,5 +219,28 @@ mod tests {
         )
         .unwrap()
         .is_none());
+    }
+
+    #[test]
+    fn missing_original_executable_in_manifest_is_not_found_io_for_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = temp.path().join("com.openai.codexextension.json");
+        let missing = temp.path().join("missing-vendor-host");
+        std::fs::write(
+            &manifest,
+            serde_json::json!({
+                "name": CHATGPT_HOST_NAME,
+                "type": "stdio",
+                "path": missing,
+                "allowed_origins": ["chrome-extension://hehggadaopoacecdllhhajmbjkdcmajg/"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let error = read_host(&manifest).unwrap_err();
+        assert!(matches!(
+            error,
+            HandoffError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound
+        ));
     }
 }
