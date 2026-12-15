@@ -6,9 +6,8 @@ use dispatch2::DispatchQueue;
 use objc2::{declare_class, msg_send_id, mutability, rc::Retained, ClassType, DeclaredClass};
 use objc2_app_kit::{
     NSAccessibility, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSEvent, NSFont,
-    NSLineBreakMode, NSPanel, NSScreen, NSStatusWindowLevel, NSTextField, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior, NSWindowSharingType,
-    NSWindowStyleMask,
+    NSLineBreakMode, NSPanel, NSScreen, NSStatusWindowLevel, NSTextField, NSView,
+    NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 use std::{
@@ -299,7 +298,7 @@ fn new_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
             NSRect::new(NSPoint::ZERO, NSSize::new(1., 1.)),
-            NSWindowStyleMask::NonactivatingPanel,
+            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
             NSBackingStoreType::NSBackingStoreBuffered,
             false,
         );
@@ -319,7 +318,7 @@ fn new_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
         );
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
-        panel.setHasShadow(true);
+        panel.setHasShadow(false);
         panel
     }
 }
@@ -333,11 +332,21 @@ impl ConfirmPrompt {
     }
 }
 
+#[repr(C)]
+struct CGColor {
+    _private: [u8; 0],
+}
+// SAFETY: CoreGraphics CGColorRef has Objective-C type encoding `^{CGColor=}`.
+unsafe impl objc2::RefEncode for CGColor {
+    const ENCODING_REF: objc2::Encoding =
+        objc2::Encoding::Pointer(&objc2::Encoding::Struct("CGColor", &[]));
+}
+
 fn make_card(
     mtm: MainThreadMarker,
     prompt: ConfirmPrompt,
     ticket: &Arc<AtomicBool>,
-) -> Option<(NSRect, Retained<NSVisualEffectView>)> {
+) -> Option<(NSRect, Retained<NSView>)> {
     let screens: Vec<_> = NSScreen::screens(mtm)
         .iter()
         .map(|s| (s.frame(), s.visibleFrame()))
@@ -369,10 +378,39 @@ fn make_card(
         }
         let width = x + 6.;
         let size = NSSize::new(width, height);
-        let frame = placement(&screens, prompt.anchor, size)?;
-        let card = NSVisualEffectView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::ZERO, size));
-        card.setMaterial(NSVisualEffectMaterial::Popover);
-        card.setState(NSVisualEffectState::Active);
+        let pad = 16.;
+        let pill_frame = placement(&screens, prompt.anchor, size)?;
+        let panel_size = NSSize::new(width + pad * 2., height + pad * 2.);
+        let panel_frame = NSRect::new(
+            NSPoint::new(pill_frame.origin.x - pad, pill_frame.origin.y - pad),
+            panel_size,
+        );
+
+        let root = NSView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::ZERO, panel_size));
+        root.setWantsLayer(true);
+
+        // Draw rounded surface & soft drop shadow on a child CALayer inside transparent padding
+        // so macOS WindowServer never paints opaque rectangular corners around the pill.
+        let shadow_host =
+            NSView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::new(pad, pad), size));
+        shadow_host.setWantsLayer(true);
+        let shadow_layer = shadow_host.layer()?;
+        let surface = NSColor::colorWithSRGBRed_green_blue_alpha(0.14, 0.14, 0.17, 0.96);
+        let border = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.16);
+        let shadow_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 1.0);
+        let surface_cg: *const CGColor = objc2::msg_send![&*surface, CGColor];
+        let border_cg: *const CGColor = objc2::msg_send![&*border, CGColor];
+        let shadow_cg: *const CGColor = objc2::msg_send![&*shadow_color, CGColor];
+        let _: () = objc2::msg_send![&*shadow_layer, setBackgroundColor: surface_cg];
+        let _: () = objc2::msg_send![&*shadow_layer, setBorderColor: border_cg];
+        shadow_layer.setBorderWidth(1.0);
+        shadow_layer.setCornerRadius(17.);
+        let _: () = objc2::msg_send![&*shadow_layer, setShadowColor: shadow_cg];
+        shadow_layer.setShadowOpacity(0.28);
+        shadow_layer.setShadowRadius(10.0);
+        shadow_layer.setShadowOffset(NSSize::new(0., -3.));
+
+        let card = NSView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::ZERO, size));
         card.setWantsLayer(true);
         let layer = card.layer()?;
         layer.setCornerRadius(17.);
@@ -388,15 +426,19 @@ fn make_card(
             card.addSubview(&field);
             field
         };
+        let primary_fg = NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.96, 0.98, 1.0);
+        let secondary_fg = NSColor::colorWithSRGBRed_green_blue_alpha(0.72, 0.72, 0.76, 1.0);
         let title_y = if let Some(detail) = prompt.detail {
-            label(&detail, 12., &NSFont::systemFontOfSize(12.))
-                .setTextColor(Some(&NSColor::secondaryLabelColor()));
+            label(&detail, 12., &NSFont::systemFontOfSize(12.)).setTextColor(Some(&secondary_fg));
             31.
         } else {
             16.
         };
-        label(&prompt.title, title_y, &NSFont::boldSystemFontOfSize(13.));
-        Some((frame, card))
+        label(&prompt.title, title_y, &NSFont::boldSystemFontOfSize(13.))
+            .setTextColor(Some(&primary_fg));
+        shadow_host.addSubview(&card);
+        root.addSubview(&shadow_host);
+        Some((panel_frame, root))
     }
 }
 
