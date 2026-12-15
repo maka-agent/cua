@@ -32,12 +32,13 @@ foreign-types = "0.5"
 libc = "0.2"
 mach2 = "0.6"
 block2 = "0.5"
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 # objc2 and its AppKit/CoreFoundation bindings
 # Swift-backed NSScreen arrays can encode count as signed NSInteger. The
 # ABI is identical to NSUInteger; retain all other message encoding checks.
 objc2 = { version = "0.5", features = ["relax-sign-encoding"] }
 objc2-foundation = { version = "0.2", features = [
-    "NSArray", "NSString", "NSDictionary", "NSRunLoop",
+    "NSArray", "NSEnumerator", "NSString", "NSDictionary", "NSRunLoop",
     "NSThread", "NSObject", "NSValue",
     "NSAppleEventDescriptor", "NSNotification", "NSOperation",
     "NSURL", "NSDate", "NSError",
@@ -47,6 +48,8 @@ objc2-foundation = { version = "0.2", features = [
 ] }
 objc2-app-kit = { version = "0.2", features = [
     "NSApplication", "NSWindow", "NSScreen", "NSColor",
+    "NSPanel", "NSGraphics", "NSVisualEffectView", "objc2-quartz-core",
+    "NSButton", "NSButtonCell", "NSFont", "NSParagraphStyle", "NSAccessibilityProtocols",
     "NSEvent", "NSRunningApplication", "NSWorkspace",
     "NSView", "NSGraphicsContext", "NSResponder",
     # Picture-in-picture preview window (experimental) — NSImageView /

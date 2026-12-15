@@ -741,14 +741,7 @@ pub fn resolve_app_info(name: &str) -> anyhow::Result<AppInfo> {
             std::path::PathBuf::from(path)
         }
     };
-    let mut info = read_app_plist(&path.join("Contents/Info.plist"))
-        .context("application bundle has no readable identity metadata")?;
-    anyhow::ensure!(
-        info.bundle_id
-            .as_deref()
-            .is_some_and(|bundle_id| !bundle_id.trim().is_empty()),
-        "application bundle has no bundle identifier"
-    );
+    let mut info = load_app_identity(&path.join("Contents/Info.plist")).map_err(anyhow::Error::msg)?;
     info.launch_path = Some(path.to_string_lossy().into_owned());
     info.kind = Some("desktop".to_owned());
     info.last_used = fs_last_used(&path);
@@ -1036,8 +1029,19 @@ fn plist_flag(plist: &CFDictionary, key: &str) -> bool {
 }
 
 fn read_app_plist(plist_path: &std::path::Path) -> Option<AppInfo> {
-    let plist = read_bundle_plist(plist_path)?;
-    let bundle_id = plist_string(&plist, "CFBundleIdentifier")?;
+    load_app_identity(plist_path).ok()
+}
+
+fn load_app_identity(plist_path: &std::path::Path) -> Result<AppInfo, &'static str> {
+    const UNREADABLE: &str = "application bundle has no readable identity metadata";
+    let plist = read_bundle_plist(plist_path).ok_or(UNREADABLE)?;
+    let id = plist_value(&plist, "CFBundleIdentifier")
+        .and_then(|value| value.downcast::<CFString>())
+        .ok_or(UNREADABLE)?;
+    let bundle_id = id.to_string().trim().to_owned();
+    if bundle_id.is_empty() {
+        return Err("application bundle has no bundle identifier");
+    }
     let name = plist_string(&plist, "CFBundleDisplayName")
         .or_else(|| plist_string(&plist, "CFBundleName"))
         .unwrap_or_else(|| {
@@ -1051,10 +1055,10 @@ fn read_app_plist(plist_path: &std::path::Path) -> Option<AppInfo> {
         });
 
     if name.is_empty() {
-        return None;
+        return Err(UNREADABLE);
     }
 
-    Some(AppInfo {
+    Ok(AppInfo {
         name,
         pid: 0,
         bundle_id: Some(bundle_id),

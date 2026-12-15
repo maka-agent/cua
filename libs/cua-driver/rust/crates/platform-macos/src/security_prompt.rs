@@ -433,7 +433,11 @@ fn button_labels(path: &str, key_prefixes: &[&str]) -> Vec<String> {
                 && value.chars().count() <= MAX_LABEL_CHARS
                 && !value.contains("%@")
             {
-                labels.push(value.trim().to_owned());
+                let label = value.trim();
+                if label.contains('’') {
+                    labels.push(label.replace('’', "'"));
+                }
+                labels.push(label.to_owned());
             }
         }
     }

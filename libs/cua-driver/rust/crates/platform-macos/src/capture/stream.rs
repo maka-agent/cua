@@ -131,16 +131,20 @@ impl FrameSubscription {
 }
 
 impl FrameTarget {
-    fn filter(self) -> Result<SCContentFilter> {
+    fn filter(self) -> Result<(SCContentFilter, Option<crate::confirm_pill::DisplayCapture>)> {
         let content = SCShareableContent::get()?;
-        Ok(match self {
+        match self {
             Self::Window(id) => {
+                ensure!(
+                    !crate::confirm_pill::is_pill(id),
+                    "private confirmation window"
+                );
                 let window = content
                     .windows()
                     .into_iter()
                     .find(|w| w.window_id() == id)
                     .with_context(|| format!("window {id} unavailable"))?;
-                SCContentFilter::create().with_window(&window).build()
+                Ok((SCContentFilter::create().with_window(&window).build(), None))
             }
             Self::Display(id) => {
                 let display = content
@@ -148,14 +152,12 @@ impl FrameTarget {
                     .into_iter()
                     .find(|d| d.display_id() == id)
                     .with_context(|| format!("display {id} unavailable"))?;
-                let mut filter = SCContentFilter::create()
-                    .with_display(&display)
-                    .with_excluding_windows(&[])
-                    .build();
+                let guard = crate::confirm_pill::DisplayCapture::begin()?;
+                let mut filter = super::display_filter(&content, &display, &guard, None)?;
                 filter.set_include_menu_bar(true);
-                filter
+                Ok((filter, Some(guard)))
             }
-        })
+        }
     }
 
     pub fn bounds(self) -> Result<WindowBounds> {
@@ -189,7 +191,7 @@ fn run(
     runtime: tokio::runtime::Handle,
 ) -> Result<()> {
     super::refuse_without_direct_capture_consent()?;
-    let filter = target.filter()?;
+    let (filter, _guard) = target.filter()?;
     let mut size = dimensions(&target.bounds()?)?;
     let config = |(w, h)| {
         window_capture_config(w, h, None)

@@ -23,6 +23,7 @@ use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use std::{sync::Arc, time::Duration};
 
 pub use super::PointerButton as Button;
+pub(crate) use control::EVENT_TAG;
 pub use control::{Cancellation, DesktopInput, Stop};
 pub use cua_driver_core::interactive_input::TargetedDelivery;
 

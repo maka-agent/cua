@@ -78,6 +78,10 @@ impl FrozenWindowCapture {
             screenshot_manager::SCScreenshotManager,
         };
 
+        anyhow::ensure!(
+            !crate::confirm_pill::is_pill(self.geometry.window_id),
+            "private confirmation window"
+        );
         let content = SCShareableContent::get()
             .map_err(|error| anyhow::anyhow!("ScreenCaptureKit content lookup failed: {error}"))?;
         let window = content

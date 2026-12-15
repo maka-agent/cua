@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const EVENT_TAG: i64 = i64::from_be_bytes(*b"maka-cua");
+pub(crate) const EVENT_TAG: i64 = i64::from_be_bytes(*b"maka-cua");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Stop {

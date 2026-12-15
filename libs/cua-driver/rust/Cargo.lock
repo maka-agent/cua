@@ -3571,6 +3571,7 @@ dependencies = [
  "cua-driver-contract",
  "cua-driver-core",
  "cursor-overlay",
+ "dispatch2",
  "foreign-types 0.5.0",
  "futures-util",
  "getrandom 0.4.2",

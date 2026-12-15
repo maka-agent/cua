@@ -31,6 +31,8 @@ pub mod capture;
 #[cfg(target_os = "macos")]
 pub mod capture_consent;
 #[cfg(target_os = "macos")]
+pub mod confirm_pill;
+#[cfg(target_os = "macos")]
 pub mod cursor;
 #[cfg(target_os = "macos")]
 pub mod display_awake;

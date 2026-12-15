@@ -1044,6 +1044,10 @@ pub fn screenshot_window_bytes(window_id: u32) -> anyhow::Result<Vec<u8>> {
 /// ([`CapturedImage::encode`]). Same backends and fallbacks as
 /// [`screenshot_window_bytes`].
 pub fn screenshot_window_image(window_id: u32) -> anyhow::Result<CapturedImage> {
+    anyhow::ensure!(
+        !crate::confirm_pill::is_pill(window_id),
+        "private confirmation window"
+    );
     refuse_without_direct_capture_consent()?;
     let off_space = crate::windows::window_on_current_space_by_id(window_id) == Some(false);
     capture_window_with_space_route(
@@ -1168,6 +1172,18 @@ pub fn screenshot_window(window_id: u32) -> anyhow::Result<(String, u32, u32)> {
 /// Returns raw PNG bytes or an error.
 pub fn screenshot_display_bytes() -> anyhow::Result<Vec<u8>> {
     refuse_without_direct_capture_consent()?;
+    let capture_guard = crate::confirm_pill::DisplayCapture::begin()?;
+    if capture_guard.window_id().is_some() {
+        return run_native_capture_worker(
+            display_capture_gate(),
+            DISPLAY_CAPTURE_NATIVE_TIMEOUT,
+            || screenshot_main_display_sck(None),
+        );
+    }
+    screenshot_display_shell()
+}
+
+fn screenshot_display_shell() -> anyhow::Result<Vec<u8>> {
     let capture = SecureCapturePath::new("display.png")?;
     let tmp_path = capture.file.to_string_lossy().into_owned();
 
@@ -1247,31 +1263,25 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
 )> {
     use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
     refuse_without_direct_capture_consent()?;
+    let guard = crate::confirm_pill::DisplayCapture::begin()?;
     capture_excluding_overlays(&OverlayExcluder, |overlay| {
-        let Some(&target) = overlay else {
-            return match run_native_capture_worker(
-                display_capture_gate(),
-                DISPLAY_CAPTURE_NATIVE_TIMEOUT,
-                || screenshot_main_display_sck(None),
-            ) {
-                Ok(bytes) => Ok((bytes, ResidualCheck::Clean)),
-                Err(error) => {
-                    tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
-                    Ok((screenshot_display_bytes()?, ResidualCheck::Clean))
-                }
-            };
-        };
+        let target = overlay.copied();
         match run_native_capture_worker(
             display_capture_gate(),
             DISPLAY_CAPTURE_NATIVE_TIMEOUT,
-            move || screenshot_main_display_sck(Some(target)),
+            move || screenshot_main_display_sck(target),
         ) {
             Ok(bytes) => Ok((bytes, ResidualCheck::Clean)),
+            Err(error) if guard.window_id().is_some() => Err(error),
+            Err(error) if target.is_none() => {
+                tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
+                Ok((screenshot_display_shell()?, ResidualCheck::Clean))
+            }
             Err(error) => {
                 tracing::warn!(
                     "ScreenCaptureKit display capture without the overlay failed: {error:#}"
                 );
-                let bytes = screenshot_display_bytes()?;
+                let bytes = screenshot_display_shell()?;
                 Ok((
                     bytes,
                     ResidualCheck::Residual {
@@ -1287,6 +1297,35 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
     })
 }
 
+pub(crate) fn display_filter(
+    content: &screencapturekit::prelude::SCShareableContent,
+    display: &screencapturekit::prelude::SCDisplay,
+    guard: &crate::confirm_pill::DisplayCapture,
+    overlay: Option<u32>,
+) -> anyhow::Result<screencapturekit::prelude::SCContentFilter> {
+    use screencapturekit::prelude::SCContentFilter;
+
+    let mut excluded = Vec::new();
+    let windows;
+    if overlay.is_some() || guard.window_id().is_some() {
+        windows = content.windows();
+        for id in [overlay, guard.window_id()].into_iter().flatten() {
+            excluded.push(
+                windows
+                    .iter()
+                    .find(|w| w.window_id() == id)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("ScreenCaptureKit does not list private window {id}")
+                    })?,
+            );
+        }
+    }
+    Ok(SCContentFilter::create()
+        .with_display(display)
+        .with_excluding_windows(&excluded)
+        .build())
+}
+
 /// Main display at native pixel size through a ScreenCaptureKit display
 /// filter, with `target` (the overlay) left out. Requires macOS 14
 /// for `SCScreenshotManager`.
@@ -1298,9 +1337,10 @@ fn screenshot_main_display_sck(
     target: Option<crate::cursor::overlay::OverlayCaptureTarget>,
 ) -> anyhow::Result<Vec<u8>> {
     use core_graphics::display::CGMainDisplayID;
-    use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStreamConfiguration};
+    use screencapturekit::prelude::{SCShareableContent, SCStreamConfiguration};
     use screencapturekit::screenshot_manager::SCScreenshotManager;
 
+    let guard = crate::confirm_pill::DisplayCapture::begin()?;
     let content = SCShareableContent::get()
         .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
     let main_display_id = unsafe { CGMainDisplayID() };
@@ -1315,23 +1355,7 @@ fn screenshot_main_display_sck(
         .ok_or_else(|| {
             anyhow::anyhow!("ScreenCaptureKit does not list the main display {main_display_id}")
         })?;
-    let overlay = target
-        .map(|target| {
-            let window_id = target.window_id;
-            content
-                .windows()
-                .into_iter()
-                .find(|window| window.window_id() == window_id)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("ScreenCaptureKit does not list the overlay window {window_id}")
-                })
-        })
-        .transpose()?;
-
-    let mut filter = SCContentFilter::create()
-        .with_display(&display)
-        .with_excluding_windows(&overlay.iter().collect::<Vec<_>>())
-        .build();
+    let mut filter = display_filter(&content, &display, &guard, target.map(|t| t.window_id))?;
     // `screencapture` includes the menu bar; keep the same image.
     filter.set_include_menu_bar(true);
 
@@ -1373,7 +1397,7 @@ fn refuse_without_direct_capture_consent() -> anyhow::Result<()> {
 /// the consent appears there, while the user expects system prompts, and not
 /// later over their window. Returns whether the frame came back.
 pub fn capture_probe_frame() -> bool {
-    use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStreamConfiguration};
+    use screencapturekit::prelude::{SCShareableContent, SCStreamConfiguration};
     use screencapturekit::screenshot_manager::SCScreenshotManager;
 
     let Ok(content) = SCShareableContent::get() else {
@@ -1382,10 +1406,12 @@ pub fn capture_probe_frame() -> bool {
     let Some(display) = content.displays().into_iter().next() else {
         return false;
     };
-    let filter = SCContentFilter::create()
-        .with_display(&display)
-        .with_excluding_windows(&[])
-        .build();
+    let Ok(guard) = crate::confirm_pill::DisplayCapture::begin() else {
+        return false;
+    };
+    let Ok(filter) = display_filter(&content, &display, &guard, None) else {
+        return false;
+    };
     let config = SCStreamConfiguration::new()
         .with_width(16)
         .with_height(16)

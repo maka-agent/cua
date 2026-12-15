@@ -38,9 +38,7 @@ use std::time::{Duration, Instant};
 
 use cua_driver_core::video::{VideoBackend, VideoBackendFactory, VideoMetadata};
 
-use screencapturekit::prelude::{
-    SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration,
-};
+use screencapturekit::prelude::{SCShareableContent, SCStream, SCStreamConfiguration};
 use screencapturekit::recording_output::{
     SCRecordingOutput, SCRecordingOutputCodec, SCRecordingOutputConfiguration,
     SCRecordingOutputDelegate, SCRecordingOutputFileType,
@@ -145,6 +143,7 @@ impl VideoBackendFactory for SckitVideoBackendFactory {
 
 pub struct SckitVideoBackend {
     stream: SCStream,
+    _display: crate::confirm_pill::DisplayCapture,
     // SCStream's add_recording_output is non-owning — Apple's API requires
     // the SCRecordingOutput stay alive for the stream's lifetime, so we
     // keep it parked here. Dropping it before the finish callback aborts
@@ -186,10 +185,8 @@ impl SckitVideoBackend {
             .next()
             .ok_or_else(|| anyhow::anyhow!("no displays available for ScreenCaptureKit"))?;
 
-        let filter = SCContentFilter::create()
-            .with_display(&display)
-            .with_excluding_windows(&[])
-            .build();
+        let guard = crate::confirm_pill::DisplayCapture::begin()?;
+        let filter = crate::capture::display_filter(&content, &display, &guard, None)?;
 
         // Match the Swift recorder's pixel resolution + 30fps target. The
         // display's reported width/height are in pixels (already
@@ -238,6 +235,7 @@ impl SckitVideoBackend {
 
         Ok(Self {
             stream,
+            _display: guard,
             _recording: recording,
             finish,
             output_path: output_path.to_path_buf(),

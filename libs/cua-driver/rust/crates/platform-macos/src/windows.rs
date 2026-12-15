@@ -420,6 +420,9 @@ fn parse_description(item: core_foundation::base::CFTypeRef) -> Option<WindowDes
 
     let window_id = get_num("kCGWindowNumber") as u32;
     let pid = get_num("kCGWindowOwnerPID") as i32;
+    if pid == std::process::id() as i32 && crate::confirm_pill::is_pill(window_id) {
+        return None;
+    }
     let app_name = get_str("kCGWindowOwnerName");
     let title = get_str("kCGWindowName");
     let layer = get_num("kCGWindowLayer") as i32;

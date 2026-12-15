@@ -214,7 +214,7 @@ mod native {
                     && platform_macos::ax::bindings::focused_window_id_of_pid(
                         std::process::id() as i32
                     )
-                    .map(|window| window.own)
+                    .and_then(|window| window.own())
                         == Some(original_wid as u32);
                 if ready {
                     if stable_since.get_or_insert_with(Instant::now).elapsed()

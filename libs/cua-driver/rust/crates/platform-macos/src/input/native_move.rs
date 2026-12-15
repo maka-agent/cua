@@ -91,7 +91,7 @@ unsafe impl RefEncode for OpaqueCGEvent {
     const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
 }
 
-fn retained_cg_event(native: &NSEvent) -> Option<CGEvent> {
+pub(crate) fn retained_cg_event(native: &NSEvent) -> Option<CGEvent> {
     // SAFETY: the getter's exact opaque-pointer encoding is supplied above;
     // `native` is live for the getter and until the borrowed value is retained.
     let raw: *mut OpaqueCGEvent = unsafe { objc2::msg_send![native, CGEvent] };
