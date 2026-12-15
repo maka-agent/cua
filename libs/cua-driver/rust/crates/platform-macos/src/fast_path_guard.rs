@@ -125,7 +125,7 @@ pub fn record_window(pid: i32, window_id: u32) {
     if !fp::mode().checks() {
         return;
     }
-    if let Some(info) = crate::windows::window_info_by_id(window_id) {
+    if let Some(info) = crate::windows::window_server_description(window_id) {
         let scale = global()
             .window(pid, u64::from(window_id))
             .map(|w| w.scale)

@@ -291,7 +291,7 @@ fn wait_frontmost(pid: i32, want: bool, timeout: Duration) -> bool {
     }
 }
 
-fn ax_frontmost(pid: i32) -> Option<bool> {
+pub(super) fn ax_frontmost(pid: i32) -> Option<bool> {
     use crate::ax::bindings::{copy_bool_attr, AXUIElementCreateApplication};
     unsafe {
         let app = AXUIElementCreateApplication(pid);

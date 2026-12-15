@@ -351,7 +351,7 @@ pub fn enter_exact_window_key(pid: pid_t, target_wid: u32) -> Result<WindowKeySc
             .and_then(|window| window.own())
             .filter(|own| *own != target_wid)
             .map(|own| {
-                let title = crate::windows::describe_window(own)
+                let title = crate::windows::window_server_description(own)
                     .map(|info| info.title)
                     .unwrap_or_default();
                 (own, title)
@@ -1739,7 +1739,7 @@ fn await_window_focused(
 /// (a closed Chrome omnibox popup) and can never be key. Empty when neither
 /// is proven.
 fn focus_failure_hint(pid: libc::pid_t, target_wid: u32) -> String {
-    let target = crate::windows::describe_window(target_wid);
+    let target = crate::windows::window_server_description(target_wid);
     let focused = crate::ax::bindings::focused_window_id_of_pid(pid)
         .filter(|focused| !focused.is(target_wid))
         .and_then(|focused| focused.own());
@@ -1748,7 +1748,7 @@ fn focus_failure_hint(pid: libc::pid_t, target_wid: u32) -> String {
             window.is_on_screen && window.bounds.width >= 2.0 && window.bounds.height >= 2.0
         }),
         focused.map(|window_id| {
-            let title = crate::windows::describe_window(window_id)
+            let title = crate::windows::window_server_description(window_id)
                 .map(|window| window.title)
                 .unwrap_or_default();
             (window_id, title)

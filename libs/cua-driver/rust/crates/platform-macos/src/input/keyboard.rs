@@ -123,14 +123,17 @@ fn control_key_for_char(ch: char) -> Option<u16> {
 /// reads the flags field to infer modifier state, and without this an
 /// uppercase char (e.g. 'E') is seen as Shift+e and the modifier leaks into
 /// the next character (Swift fix: event.flags = []).
-fn char_key_events(source: &CGEventSource, ch: char) -> anyhow::Result<(CGEvent, CGEvent)> {
+pub(super) fn char_key_events(
+    source: &CGEventSource,
+    ch: char,
+) -> anyhow::Result<(CGEvent, CGEvent)> {
     match control_key_for_char(ch) {
         Some(code) => key_events(source, code, None),
         None => key_events(source, 0, Some(ch.encode_utf8(&mut [0; 4]))),
     }
 }
 
-fn key_events(
+pub(super) fn key_events(
     source: &CGEventSource,
     key_code: u16,
     payload: Option<&str>,
@@ -388,7 +391,7 @@ pub(super) fn with_global_modifier_keys<T>(
 }
 
 /// Hand one key event to the global HID queue.
-fn post_hid_key(event: &CGEvent) {
+pub(super) fn post_hid_key(event: &CGEvent) {
     #[cfg(test)]
     if hid_sink::record(event) {
         return;
@@ -406,6 +409,7 @@ pub(crate) mod hid_sink {
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) struct CapturedHidEvent {
+        pub(crate) kind: u32,
         pub(crate) key_code: u16,
         pub(crate) key_down: bool,
         pub(crate) flags: u64,
@@ -437,6 +441,7 @@ pub(crate) mod hid_sink {
         }
         let unicode = (actual > 0).then(|| String::from_utf16_lossy(&buf[..actual.min(buf.len())]));
         CapturedHidEvent {
+            kind: event.get_type() as u32,
             key_code,
             key_down,
             flags,
@@ -512,7 +517,7 @@ fn release_global_modifiers(
     }
 }
 
-fn modifier_key_code_and_flag(modifier: &str) -> Option<(u16, CGEventFlags)> {
+pub(super) fn modifier_key_code_and_flag(modifier: &str) -> Option<(u16, CGEventFlags)> {
     match modifier.to_lowercase().as_str() {
         "cmd" | "command" | "super" | "meta" | "win" => {
             Some((55, CGEventFlags::CGEventFlagCommand))

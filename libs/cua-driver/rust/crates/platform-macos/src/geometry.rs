@@ -40,7 +40,7 @@ pub fn window_geometry_on_main_thread(
     expected_pid: i32,
     window_id: u32,
 ) -> anyhow::Result<NativeWindowGeometry> {
-    let window = windows::window_info_by_id(window_id)
+    let window = windows::window_server_description(window_id)
         .ok_or_else(|| anyhow::anyhow!("window_id_not_found: {window_id}"))?;
     if window.pid != expected_pid {
         anyhow::bail!(

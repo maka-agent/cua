@@ -61,6 +61,7 @@ const kCGNullWindowID: u32 = 0;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    fn CGWindowLevelForKey(key: i32) -> i32;
     fn CGWindowListCopyWindowInfo(
         option: u32,
         relativeToWindow: u32,
@@ -70,16 +71,44 @@ extern "C" {
     ) -> core_foundation::array::CFArrayRef;
 }
 
-/// `window_id` as an enumeration with `kCGWindowListExcludeDesktopElements`
-/// would list it, read without describing every window in the session.
-///
-/// Every enumeration describes all windows (over a thousand on a busy
-/// desktop, several milliseconds each time); a lookup by id asks WindowServer
-/// for the one window. Desktop elements (wallpaper, desktop icons and the
-/// layers around them) all sit far below the normal window level, so a window
-/// below it is checked against the enumeration to apply exactly the same
-/// exclusion.
-pub(crate) fn describe_window(window_id: u32) -> Option<WindowDescription> {
+pub use describe_window as window_info_by_id;
+
+pub fn describe_window(window_id: u32) -> Option<WindowDescription> {
+    let mut window = window_server_description(window_id)?;
+    let pid = window.pid;
+    window.process_generation = crate::ax::enablement::process_start_stamp(pid)
+        .map(|(seconds, micros)| format!("{pid}:{seconds}:{micros}"));
+    window.minimized = if window.is_on_screen {
+        Some(false)
+    } else {
+        ax_minimized(pid, window_id)
+    };
+    Some(window)
+}
+
+fn ax_minimized(pid: i32, window_id: u32) -> Option<bool> {
+    use crate::ax::bindings::*;
+    use core_foundation::base::CFRelease;
+    // SAFETY: Create and Copy return owned references. Release every AXWindows entry.
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return None;
+        }
+        let windows = copy_ax_windows(app);
+        CFRelease(app.cast());
+        let minimized = windows
+            .iter()
+            .find(|&&w| ax_get_window_id(w) == Some(window_id))
+            .and_then(|&w| copy_bool_attr(w, "AXMinimized"));
+        for window in windows {
+            CFRelease(window.cast());
+        }
+        minimized
+    }
+}
+
+pub(crate) fn window_server_description(window_id: u32) -> Option<WindowDescription> {
     use core_foundation::{
         array::{CFArray, CFArrayCreate},
         base::{kCFAllocatorDefault, CFTypeRef, TCFType},
@@ -106,19 +135,16 @@ pub(crate) fn describe_window(window_id: u32) -> Option<WindowDescription> {
         .iter()
         .filter_map(|item| parse_description(*item))
         .find(|window| window.window_id == window_id)?;
-    if window.layer >= 0 {
-        return Some(window);
+    // IncludingWindow omits off-screen windows. The desktop extends through
+    // the layer immediately above kCGDesktopIconWindowLevel.
+    const DESKTOP_ICON_WINDOW_LEVEL_KEY: i32 = 18;
+    // SAFETY: the key is kCGDesktopIconWindowLevelKey from CGWindowLevel.h.
+    if window.layer < 0
+        && window.layer <= unsafe { CGWindowLevelForKey(DESKTOP_ICON_WINDOW_LEVEL_KEY) } + 1
+    {
+        return None;
     }
-    enumerate_windows(
-        kCGWindowListExcludeDesktopElements,
-        LayerFilter::AnyLayer,
-        Some(window.pid),
-        false,
-    )
-    .windows
-    .iter()
-    .any(|listed| listed.window_id == window_id)
-    .then_some(window)
+    Some(window)
 }
 
 /// Enumerate all windows (including off-screen).
@@ -315,16 +341,18 @@ enum LayerFilter {
 /// One window as WindowServer describes it, before Space membership and
 /// stacking order are attached.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct WindowDescription {
-    pub(crate) window_id: u32,
-    pub(crate) pid: i32,
-    pub(crate) app_name: String,
-    pub(crate) title: String,
-    pub(crate) bounds: WindowBounds,
-    pub(crate) layer: i32,
-    pub(crate) is_on_screen: bool,
+pub struct WindowDescription {
+    pub window_id: u32,
+    pub pid: i32,
+    pub process_generation: Option<String>,
+    pub minimized: Option<bool>,
+    pub app_name: String,
+    pub title: String,
+    pub bounds: WindowBounds,
+    pub layer: i32,
+    pub is_on_screen: bool,
     /// `kCGWindowAlpha`: 0 is fully transparent.
-    pub(crate) alpha: f64,
+    pub alpha: f64,
 }
 
 /// Parse one CGWindowList description dictionary.
@@ -430,6 +458,8 @@ fn parse_description(item: core_foundation::base::CFTypeRef) -> Option<WindowDes
     };
 
     Some(WindowDescription {
+        process_generation: None,
+        minimized: None,
         window_id,
         pid,
         app_name,
@@ -631,12 +661,6 @@ pub(crate) fn retain_ax_reachable(windows: &mut Vec<WindowInfo>, current_space_i
     }
 }
 
-pub fn window_info_by_id(window_id: u32) -> Option<WindowInfo> {
-    all_windows_any_layer()
-        .into_iter()
-        .find(|w| w.window_id == window_id)
-}
-
 /// Whether `window_id` is on the current Space of its display. `None` when
 /// WindowServer does not know the window or Space membership is unreadable.
 pub fn window_on_current_space_by_id(window_id: u32) -> Option<bool> {
@@ -657,7 +681,7 @@ pub(crate) struct WindowSpaceView {
 pub(crate) fn window_space_view_by_id(window_id: u32) -> Option<WindowSpaceView> {
     // The same layer-0 window `all_windows` would list, with Space membership
     // read for this window alone rather than for every window in the session.
-    let window = describe_window(window_id).filter(|window| window.layer == 0)?;
+    let window = window_server_description(window_id).filter(|window| window.layer == 0)?;
     let on_current_space = crate::input::skylight::SpaceQuery::new().and_then(|query| {
         let space_ids = query.window_space_ids(window_id);
         let display_space_id = space_ids
@@ -676,7 +700,7 @@ pub(crate) fn window_space_view_by_id(window_id: u32) -> Option<WindowSpaceView>
 /// Returns `None` if the window is not currently known to WindowServer
 /// (e.g. it was closed or the window_id is stale).
 pub fn window_bounds_by_id(window_id: u32) -> Option<WindowBounds> {
-    describe_window(window_id).map(|w| w.bounds)
+    window_server_description(window_id).map(|w| w.bounds)
 }
 
 /// Who owns a requested CGWindowID, as seen by a caller that asked about `pid`.
@@ -713,7 +737,7 @@ pub fn resolve_window_owner_in(windows: &[WindowInfo], pid: i32, window_id: u32)
 /// Resolve whether `pid` really owns `window_id`. Blocking (one WindowServer
 /// lookup of that window).
 pub fn resolve_window_owner(pid: i32, window_id: u32) -> WindowOwner {
-    match describe_window(window_id) {
+    match window_server_description(window_id) {
         None => WindowOwner::Unknown,
         Some(w) if w.pid == pid => WindowOwner::SamePid,
         Some(w) => WindowOwner::ForeignPid {
@@ -803,6 +827,14 @@ fn poll_until_no_menu(
 mod tests {
     use super::*;
 
+    #[test]
+    fn invalid_ids_have_no_window_or_owner() {
+        for id in [0, u32::MAX] {
+            assert_eq!(window_info_by_id(id), None);
+            assert_eq!(window_bounds_by_id(id), None);
+        }
+    }
+
     /// Every per-window lookup must agree with the enumeration it replaced,
     /// for every window in the live session (desktop elements included).
     #[test]
@@ -825,6 +857,12 @@ mod tests {
                     assert_eq!(described.bounds, enumerated.bounds);
                     assert_eq!(described.layer, enumerated.layer);
                     assert_eq!(described.is_on_screen, enumerated.is_on_screen);
+                    if described.is_on_screen {
+                        assert_eq!(described.minimized, Some(false));
+                    }
+                    if let Some(generation) = &described.process_generation {
+                        assert!(generation.starts_with(&format!("{}:", enumerated.pid)));
+                    }
                 }
                 (enumerated, described) => panic!(
                     "window {} (layer {}) enumerated={} described={}",
@@ -994,6 +1032,8 @@ mod tests {
         y: f64,
     ) -> WindowDescription {
         WindowDescription {
+            process_generation: None,
+            minimized: None,
             window_id,
             pid,
             app_name: "Google Chrome".into(),

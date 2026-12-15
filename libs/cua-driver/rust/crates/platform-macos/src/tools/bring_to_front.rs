@@ -629,7 +629,7 @@ impl BringToFrontTool {
         };
 
         if let Some(window_id) = window_id {
-            let Some(window) = crate::windows::window_info_by_id(window_id) else {
+            let Some(window) = crate::windows::window_server_description(window_id) else {
                 return ToolResult::error(format!(
                     "bring_to_front: window_id {window_id} is stale or unknown."
                 ))

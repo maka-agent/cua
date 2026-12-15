@@ -560,7 +560,10 @@ fn modifier_flags(modifiers: &[Modifier]) -> CGEventFlags {
         })
 }
 
-fn pointer_event_type(phase: PointerPhase, button: PointerButton) -> (CGEventType, CGMouseButton) {
+pub(super) fn pointer_event_type(
+    phase: PointerPhase,
+    button: PointerButton,
+) -> (CGEventType, CGMouseButton) {
     match (phase, button) {
         (PointerPhase::Down, PointerButton::Left) => {
             (CGEventType::LeftMouseDown, CGMouseButton::Left)

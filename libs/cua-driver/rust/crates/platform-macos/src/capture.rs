@@ -53,6 +53,7 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod frozen;
+pub mod stream;
 pub(crate) use frozen::take_for_target;
 pub use frozen::{with_frozen_window_capture, FrozenWindowCapture, NativeScreenshotEncoding};
 
@@ -355,7 +356,7 @@ impl WindowCaptureIdentity {
 }
 
 fn current_window_capture_identity(window_id: u32) -> anyhow::Result<WindowCaptureIdentity> {
-    let info = crate::windows::describe_window(window_id)
+    let info = crate::windows::window_server_description(window_id)
         .ok_or_else(|| anyhow::anyhow!("WindowServer no longer lists window id {window_id}"))?;
     Ok(WindowCaptureIdentity::new(
         info.pid,
