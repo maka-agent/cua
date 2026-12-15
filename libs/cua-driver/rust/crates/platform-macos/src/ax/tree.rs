@@ -51,8 +51,11 @@ pub(crate) const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 2.0;
 /// [`super::enablement::flush_pending_web_updates`]).
 const MAX_WEB_FLUSH_WINDOWS: usize = 4;
 
-unsafe fn set_messaging_timeout(element: AXUIElementRef) {
-    let _ = AXUIElementSetMessagingTimeout(element, AX_MESSAGING_TIMEOUT_SECONDS);
+unsafe fn set_messaging_timeout_for(element: AXUIElementRef, limit: Option<std::time::Duration>) {
+    let secs = limit
+        .map(|d| d.as_secs_f32().clamp(0.15, AX_MESSAGING_TIMEOUT_SECONDS))
+        .unwrap_or(AX_MESSAGING_TIMEOUT_SECONDS);
+    let _ = AXUIElementSetMessagingTimeout(element, secs);
 }
 
 /// A single node in the AX tree.
@@ -381,7 +384,7 @@ fn walk_tree_with_web_content(
                 ax_enumeration: None,
             };
         }
-        set_messaging_timeout(app_elem);
+        set_messaging_timeout_for(app_elem, budget.time_limit());
 
         // A window-scoped walk of an app that is still launching waits, within
         // the caller's budget, for the app to answer AX (see `super::launch`).
@@ -413,8 +416,14 @@ fn walk_tree_with_web_content(
                 let walk = top_level.clone();
                 break (top_level, walk);
             };
-            let decision =
-                scope_top_level(&mut top_level, pid, wid, ax_windows_error, &mut enumeration);
+            let decision = scope_top_level(
+                &mut top_level,
+                pid,
+                wid,
+                ax_windows_error,
+                &mut enumeration,
+                budget.time_limit(),
+            );
             if matches!(decision.scope, WindowScope::AxUnresolved { .. }) {
                 match launch_wait.step(attempt_started, Instant::now(), || is_still_launching(pid))
                 {
@@ -579,10 +588,11 @@ unsafe fn scope_top_level(
     wid: u32,
     ax_windows_error: Option<AXError>,
     enumeration: &mut AXEnumerationSummary,
+    limit: Option<std::time::Duration>,
 ) -> ScopeDecision {
     let mut candidates: Vec<TopLevelCandidate> = top_level
         .iter()
-        .map(|&child| top_level_candidate(child))
+        .map(|&child| top_level_candidate(child, limit))
         .collect();
     enumeration.count_windows(&candidates);
     if !candidates
@@ -599,7 +609,7 @@ unsafe fn scope_top_level(
             .into_iter()
             .flat_map(|window| super::exact_target::attached_sheets(window))
         {
-            let candidate = top_level_candidate(sheet);
+            let candidate = top_level_candidate(sheet, limit);
             if candidate.ax_window_id == Some(wid)
                 && !candidates.iter().any(|c| c.ax_window_id == Some(wid))
             {
@@ -615,8 +625,11 @@ unsafe fn scope_top_level(
     })
 }
 
-unsafe fn top_level_candidate(child: AXUIElementRef) -> TopLevelCandidate {
-    set_messaging_timeout(child);
+unsafe fn top_level_candidate(
+    child: AXUIElementRef,
+    limit: Option<std::time::Duration>,
+) -> TopLevelCandidate {
+    set_messaging_timeout_for(child, limit);
     let [role, subrole, identifier] =
         copy_string_attrs(child, ["AXRole", "AXSubrole", "AXIdentifier"]);
     let role = role.unwrap_or_default();
@@ -694,7 +707,7 @@ unsafe fn walk_element(
 
     // Messaging timeouts are per AX object, not inherited from the application
     // element, so every descendant must be bounded before any attribute read.
-    set_messaging_timeout(element);
+    set_messaging_timeout_for(element, budget.time_limit());
 
     // One round trip for every attribute this node can need (see
     // `super::batch`); the reads below only convert the reply.

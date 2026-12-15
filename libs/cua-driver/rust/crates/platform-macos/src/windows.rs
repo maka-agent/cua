@@ -763,9 +763,20 @@ pub fn resolve_main_window_id(pid: i32) -> anyhow::Result<u32> {
     if pid_windows.is_empty() {
         anyhow::bail!("pid {pid} has no windows");
     }
+    if pid_windows
+        .iter()
+        .any(|w| w.bounds.width >= 40.0 && w.bounds.height >= 40.0)
+    {
+        pid_windows.retain(|w| w.bounds.width >= 40.0 && w.bounds.height >= 40.0);
+    }
     let mut on_screen: Vec<&WindowInfo> = pid_windows.iter().filter(|w| w.is_on_screen).collect();
     if !on_screen.is_empty() {
-        on_screen.sort_by_key(|window| std::cmp::Reverse(window.z_index));
+        on_screen.sort_by_key(|window| {
+            (
+                std::cmp::Reverse(!window.title.trim().is_empty()),
+                std::cmp::Reverse(window.z_index),
+            )
+        });
         return Ok(on_screen[0].window_id);
     }
     let largest = pid_windows.iter().max_by(|a, b| {
@@ -776,6 +787,21 @@ pub fn resolve_main_window_id(pid: i32) -> anyhow::Result<u32> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     Ok(largest.unwrap().window_id)
+}
+
+/// On-screen popup/context menu windows owned by pid (back-to-front order for compositing).
+pub fn open_menu_windows(pid: i32) -> Vec<WindowInfo> {
+    let mut menus: Vec<WindowInfo> = pid_on_screen_windows_any_layer(pid)
+        .into_iter()
+        .filter(|w| {
+            w.is_on_screen
+                && w.layer == MENU_WINDOW_LAYER
+                && w.bounds.width >= 4.0
+                && w.bounds.height >= 4.0
+        })
+        .collect();
+    menus.sort_by_key(|w| w.z_index);
+    menus
 }
 
 /// kCGPopUpMenuWindowLevel: the WindowServer layer of an open menu's window.

@@ -556,9 +556,11 @@ pub fn focused_window_id_of_pid(pid: i32) -> Option<super::exact_target::AxWindo
         if app.is_null() {
             return None;
         }
+        let _ = AXUIElementSetMessagingTimeout(app, 0.35);
         let window = copy_element_attr(app, "AXFocusedWindow");
         CFRelease(app as CFTypeRef);
         let window = window?;
+        let _ = AXUIElementSetMessagingTimeout(window, 0.35);
         let window_id = super::exact_target::owning_window_id(window);
         CFRelease(window as CFTypeRef);
         window_id

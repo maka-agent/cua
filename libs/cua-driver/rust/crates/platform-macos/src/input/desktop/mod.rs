@@ -231,9 +231,21 @@ impl DesktopBatch<'_> {
     }
 
     pub fn hold(&mut self, name: &str) -> Result<()> {
+        self.hold_at(name, None)
+    }
+
+    pub fn hold_at(&mut self, name: &str, point: Option<[f64; 2]>) -> Result<()> {
         let target = Target::parse(name)?;
         if matches!(target, Target::Mouse(_)) {
-            if self.point.is_none() {
+            if matches!(self.route()?, Route::Background(_))
+                && self.requested != TargetedDelivery::Background
+                && self.control.lock()?.len() == 0
+            {
+                self.drive()?;
+            }
+            if let Some(p) = point {
+                self.move_to(p)?;
+            } else if self.point.is_none() {
                 let p = CGEvent::new(self.source.clone())
                     .map_err(|_| anyhow!("cannot read pointer"))?
                     .location();
@@ -280,6 +292,33 @@ impl DesktopBatch<'_> {
             Some((code, flag)) => Target::Modifier(code, flag),
             None => Target::Key(keyboard::layout_key_code(key, &names)?),
         });
+        let has_command = names.iter().any(|m| {
+            matches!(
+                m.to_ascii_lowercase().as_str(),
+                "cmd" | "command" | "super" | "meta" | "win"
+            )
+        });
+        if has_command {
+            if let Route::Background(pid) = self.route()? {
+                if crate::apps::frontmost_pid() != Some(pid) {
+                    let mod_strings: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
+                    if duration_ms.is_none() {
+                        if let Some(combo) =
+                            crate::tools::menu_equivalent::Combo::parse(&mod_strings, key)
+                        {
+                            if crate::tools::menu_equivalent::try_press_enabled(pid, &combo) {
+                                return self.check();
+                            }
+                        }
+                    }
+                    if self.requested != TargetedDelivery::Background
+                        && self.control.lock()?.len() == 0
+                    {
+                        self.drive()?;
+                    }
+                }
+            }
+        }
         self.keyboard_route()?;
         let start = self.control.lock()?.len();
         let result = (|| {
@@ -342,6 +381,14 @@ impl DesktopBatch<'_> {
     pub fn move_to(&mut self, point: [f64; 2]) -> Result<()> {
         let [x, y] = self.geometry.screen_point(point)?;
         self.prepare_pointer()?;
+        if let (Route::Background(pid), FrameTarget::Window(id)) = (self.route()?, self.target) {
+            if self.requested != TargetedDelivery::Background
+                && self.control.lock()?.len() == 0
+                && crate::windows::same_app_surface_over(pid, id, x, y).is_some()
+            {
+                self.drive()?;
+            }
+        }
         ensure!(
             self.target.bounds()? == self.geometry.bounds,
             "target geometry changed"
@@ -390,12 +437,42 @@ impl DesktopBatch<'_> {
     }
 
     pub fn drag(&mut self, from: [f64; 2], to: [f64; 2]) -> Result<()> {
-        self.geometry.screen_point(to)?;
-        self.move_to(from)?;
-        self.hold("mouse_left")?;
-        let result = self.move_to(to);
-        self.release("mouse_left")?;
-        result
+        self.drag_path(&[from, to])
+    }
+
+    pub fn drag_path(&mut self, points: &[[f64; 2]]) -> Result<()> {
+        ensure!(points.len() >= 2, "drag path requires at least two points");
+        for &p in points {
+            self.geometry.screen_point(p)?;
+        }
+        if matches!(self.route()?, Route::Background(_))
+            && self.requested != TargetedDelivery::Background
+            && self.control.lock()?.len() == 0
+        {
+            self.drive()?;
+        }
+        self.move_to(points[0])?;
+        self.hold_at("mouse_left", Some(points[0]))?;
+        let result = (|| -> Result<()> {
+            self.wait(Duration::from_millis(8))?;
+            let segments = points.len() - 1;
+            let max_per_segment = (160usize / segments).clamp(2, 24);
+            for pair in points.windows(2) {
+                let [x0, y0] = pair[0];
+                let [x1, y1] = pair[1];
+                let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+                let steps = ((dist / 12.0).ceil() as usize).clamp(2, max_per_segment);
+                for i in 1..=steps {
+                    let t = i as f64 / steps as f64;
+                    self.move_to([x0 + (x1 - x0) * t, y0 + (y1 - y0) * t])?;
+                    self.wait(Duration::from_millis(4))?;
+                }
+            }
+            self.wait(Duration::from_millis(8))?;
+            Ok(())
+        })();
+        let release = self.release("mouse_left");
+        result.and(release)
     }
 
     pub fn scroll(&mut self, point: [f64; 2], dx: i32, dy: i32) -> Result<()> {
