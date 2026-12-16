@@ -1683,12 +1683,12 @@ impl VptrSession {
         self.sync()
     }
 
-    fn motion(&mut self, px: u32, py: u32) -> anyhow::Result<()> {
+    pub fn motion(&mut self, px: u32, py: u32) -> anyhow::Result<()> {
         let (w, h) = (self.output_w, self.output_h);
         self.send(|vptr| vptr.motion_absolute(event_time_ms(), px, py, w, h))
     }
 
-    fn press(&mut self, button: u32) -> anyhow::Result<()> {
+    pub fn press(&mut self, button: u32) -> anyhow::Result<()> {
         let (conn, vptr) = (&self.conn, &self.vptr);
         crate::input::action::admit(|| {
             vptr.button(event_time_ms(), button, ButtonState::Pressed);
@@ -1700,7 +1700,7 @@ impl VptrSession {
     }
 
     /// Release `button`. Cleanup: it goes out even once the call is over.
-    fn release(&mut self, button: u32) -> anyhow::Result<()> {
+    pub fn release(&mut self, button: u32) -> anyhow::Result<()> {
         self.held.retain(|held| *held != button);
         self.vptr
             .button(event_time_ms(), button, ButtonState::Released);
@@ -1709,7 +1709,7 @@ impl VptrSession {
     }
 
     /// Destroy the virtual pointer once the action is complete.
-    fn finish(mut self) -> anyhow::Result<()> {
+    pub fn finish(mut self) -> anyhow::Result<()> {
         self.done = true;
         self.vptr.destroy();
         self.sync()

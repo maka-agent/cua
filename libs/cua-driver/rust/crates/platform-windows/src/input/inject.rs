@@ -557,6 +557,28 @@ pub(crate) unsafe fn target_visible_at_point(target: HWND, sx: i32, sy: i32) -> 
     !top_root.0.is_null() && top_root == target_root
 }
 
+/// Verify that `hwnd` owns the top-level window at screen point `(sx, sy)`.
+/// Used before coordinate-routed pointer button-down so an always-on-top
+/// occluder cannot silently absorb a drag aimed at a foreground target.
+pub fn ensure_target_visible_at_point(hwnd: u64, sx: i32, sy: i32) -> anyhow::Result<()> {
+    if hwnd == 0 {
+        return Ok(());
+    }
+    let target = HWND(hwnd as usize as *mut _);
+    // SAFETY: Win32 hit-test and ancestor queries tolerate arbitrary HWND values.
+    unsafe {
+        if target_visible_at_point(target, sx, sy) {
+            return Ok(());
+        }
+        let owner = WindowFromPoint(POINT { x: sx, y: sy });
+        anyhow::bail!(
+            "foreground_unavailable: the drag start ({sx},{sy}) is covered by HWND {:?}, not target HWND {:?}; no mouse input was sent",
+            GetAncestor(owner, GA_ROOT).0,
+            target.0
+        );
+    }
+}
+
 /// True when screen point `(x, y)` lies within `hwnd`'s window rectangle.
 ///
 /// Guards **element_index** clicks: an element's cached center can fall outside

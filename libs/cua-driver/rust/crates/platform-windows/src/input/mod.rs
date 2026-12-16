@@ -20,7 +20,7 @@ pub(crate) mod owned;
 
 pub(crate) use inject::{force_foreground_assisted, force_foreground_attached};
 pub use inject::{
-    inject_click_screen, point_in_window_bounds, point_on_virtual_desktop, window_is_iconic,
+    ensure_target_visible_at_point, inject_click_screen, point_in_window_bounds, point_on_virtual_desktop, window_is_iconic,
     ForegroundLockGuard, NoActivateGuard,
 };
 pub use keyboard::{
