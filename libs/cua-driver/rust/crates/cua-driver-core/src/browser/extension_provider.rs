@@ -310,13 +310,13 @@ impl ExtensionBrowserProvider {
     pub async fn create_tab(
         &self,
         url: Option<&str>,
+        group_title: Option<&str>,
     ) -> Result<ExtensionTabInfo, ExtensionProviderError> {
-        let val = self
-            .call(
-                "tabs.create",
-                json!({ "url": url.unwrap_or("about:blank"), "active": true }),
-            )
-            .await?;
+        let mut params = json!({ "url": url.unwrap_or("about:blank"), "active": false });
+        if let Some(title) = group_title.map(str::trim).filter(|s| !s.is_empty()) {
+            params["groupTitle"] = json!(title);
+        }
+        let val = self.call("tabs.create", params).await?;
         serde_json::from_value(val.get("tab").cloned().unwrap_or(Value::Null))
             .map_err(|e| ExtensionProviderError::Protocol(format!("decode created tab: {e}")))
     }

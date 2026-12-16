@@ -96,3 +96,48 @@ test('tabs.create succeeds even when tabGroups fails and never injects page UI',
 
   onDisconnect();
 });
+
+test('tabs.create defaults to background, mutes until user activates, and applies custom groupTitle', async () => {
+  const updates = [];
+  const groupUpdates = [];
+  let onActivatedCb = null;
+  const api = {
+    tabs: {
+      create: async (opts) => ({
+        id: 42,
+        windowId: 7,
+        url: opts.url,
+        active: Boolean(opts.active),
+        pinned: false,
+        groupId: -1,
+      }),
+      update: async (id, patch) => {
+        updates.push({ id, patch });
+        return { id, windowId: 7, ...patch };
+      },
+      group: async () => 99,
+      onActivated: { addListener: (cb) => { onActivatedCb = cb; } },
+      onRemoved: { addListener: () => {} },
+    },
+    tabGroups: {
+      query: async () => [],
+      update: async (groupId, patch) => { groupUpdates.push({ groupId, patch }); },
+    },
+  };
+  const connector = createConnector(api);
+  connector.registerListeners();
+
+  const res = await connector.handleRequest('tabs.create', {
+    url: 'https://example.com',
+    groupTitle: '  Release Verification  ',
+  });
+  assert.equal(res.tab.active, false);
+  assert.equal(res.tab.groupTitle, 'Release Verification');
+  assert.deepEqual(updates, [{ id: 42, patch: { muted: true } }]);
+  assert.deepEqual(groupUpdates, [{ groupId: 99, patch: { title: 'Release Verification', color: 'blue' } }]);
+
+  // When user clicks the tab, auto-mute is automatically lifted.
+  onActivatedCb({ tabId: 42 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(updates[1], { id: 42, patch: { muted: false } });
+});

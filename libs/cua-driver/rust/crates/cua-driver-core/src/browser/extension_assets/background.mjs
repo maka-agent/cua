@@ -46,6 +46,7 @@ function serializeDownload(item) {
 export function createConnector(api = globalThis.chrome) {
   let port = null;
   const attachedTabs = new Set();
+  const autoMutedTabs = new Set();
   const reassembler = new ChunkReassembler();
 
   function setBadge(connected) {
@@ -91,22 +92,49 @@ export function createConnector(api = globalThis.chrome) {
     return map;
   }
 
-  async function tryGroupTab(tab) {
+  function normalizeGroupTitle(raw) {
+    if (typeof raw !== 'string') return MAKA_GROUP_TITLE;
+    const trimmed = raw.trim();
+    if (!trimmed) return MAKA_GROUP_TITLE;
+    return trimmed.length > 32 ? trimmed.slice(0, 31) + '…' : trimmed;
+  }
+
+  async function tryGroupTab(tab, rawTitle) {
     if (!api.tabs?.group || !api.tabGroups) return null;
+    const title = normalizeGroupTitle(rawTitle);
     try {
       const existing = await api.tabGroups.query({
         windowId: tab.windowId,
-        title: MAKA_GROUP_TITLE,
+        title,
       });
       if (existing.length > 0) {
         await api.tabs.group({ groupId: existing[0].id, tabIds: [tab.id] });
-        return MAKA_GROUP_TITLE;
+        return title;
       }
       const groupId = await api.tabs.group({ tabIds: [tab.id] });
-      await api.tabGroups.update(groupId, { title: MAKA_GROUP_TITLE, color: 'blue' });
-      return MAKA_GROUP_TITLE;
+      await api.tabGroups.update(groupId, { title, color: 'blue' });
+      return title;
     } catch {
       return null;
+    }
+  }
+
+  async function muteInactiveTab(tab) {
+    if (!tab || tab.active || !api.tabs?.update) return;
+    try {
+      await api.tabs.update(tab.id, { muted: true });
+      autoMutedTabs.add(tab.id);
+    } catch {
+      // Best-effort mute so background tabs never play surprise audio.
+    }
+  }
+
+  async function unmuteAutoMutedTab(tabId) {
+    if (!autoMutedTabs.delete(tabId) || !api.tabs?.update) return;
+    try {
+      await api.tabs.update(tabId, { muted: false });
+    } catch {
+      // Tab may already be closed.
     }
   }
 
@@ -127,10 +155,11 @@ export function createConnector(api = globalThis.chrome) {
       case 'tabs.create': {
         const createOpts = {
           url: typeof params.url === 'string' && params.url.length > 0 ? params.url : 'about:blank',
-          active: params.active ?? true,
+          active: params.active ?? false,
         };
         const tab = await api.tabs.create(createOpts);
-        const groupTitle = await tryGroupTab(tab);
+        await muteInactiveTab(tab);
+        const groupTitle = await tryGroupTab(tab, params.groupTitle);
         const info = serializeTab(tab, new Map());
         if (groupTitle) info.groupTitle = groupTitle;
         return { tab: info };
@@ -138,6 +167,7 @@ export function createConnector(api = globalThis.chrome) {
 
       case 'tabs.activate': {
         const tabId = params.tabId;
+        await unmuteAutoMutedTab(tabId);
         const tab = await api.tabs.update(tabId, { active: true });
         if (tab?.windowId != null && api.windows?.update) {
           try {
@@ -151,6 +181,7 @@ export function createConnector(api = globalThis.chrome) {
 
       case 'tabs.close': {
         const tabId = params.tabId;
+        autoMutedTabs.delete(tabId);
         if (attachedTabs.has(tabId)) {
           attachedTabs.delete(tabId);
           try {
@@ -235,6 +266,10 @@ export function createConnector(api = globalThis.chrome) {
         // Ignore already-closed tabs.
       }
     }
+    const muted = Array.from(autoMutedTabs);
+    for (const tabId of muted) {
+      await unmuteAutoMutedTab(tabId);
+    }
   }
 
   function disconnect() {
@@ -286,8 +321,14 @@ export function createConnector(api = globalThis.chrome) {
       attachedTabs.delete(source.tabId);
       sendEvent('debugger.detached', { tabId: source.tabId, reason: reason ?? 'detached' });
     });
+    api.tabs?.onActivated?.addListener((info) => {
+      if (typeof info?.tabId === 'number') {
+        void unmuteAutoMutedTab(info.tabId);
+      }
+    });
     api.tabs?.onRemoved?.addListener((tabId) => {
       attachedTabs.delete(tabId);
+      autoMutedTabs.delete(tabId);
       sendEvent('tabs.removed', { tabId });
     });
     api.downloads?.onCreated?.addListener((item) => {
