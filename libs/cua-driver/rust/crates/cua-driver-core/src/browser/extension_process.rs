@@ -222,12 +222,7 @@ fn run_extension_host(
                     Err(_) => break,
                 };
                 for frame in frames {
-                    let bytes =
-                        match extension_framing::encode_json(&frame, Direction::HostToChrome) {
-                            Ok(b) => b,
-                            Err(_) => return,
-                        };
-                    if extension_framing::write_frame(&mut lock, &bytes, Direction::HostToChrome)
+                    if extension_framing::write_frame(&mut lock, &frame, Direction::HostToChrome)
                         .is_err()
                     {
                         return;
@@ -401,4 +396,25 @@ fn run_extension_host(
         let _ = endpoint.cleanup();
         Ok(())
     })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_to_chrome_frame_serializes_as_json_object_not_byte_array() {
+        let msg = json!({ "type": "req", "id": 1, "method": "ping", "params": {} });
+        let frames = split_native_outgoing(&msg).unwrap();
+        assert_eq!(frames.len(), 1);
+        let mut wire = Vec::new();
+        extension_framing::write_frame(&mut wire, &frames[0], Direction::HostToChrome).unwrap();
+        let mut cursor = std::io::Cursor::new(wire);
+        let raw = extension_framing::read_frame(&mut cursor, Direction::HostToChrome)
+            .unwrap()
+            .unwrap();
+        let decoded: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded, msg);
+    }
 }
