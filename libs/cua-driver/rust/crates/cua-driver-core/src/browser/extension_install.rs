@@ -477,24 +477,6 @@ fn manifest_matches_executable(recorded: &Path, expected_executable: &Path) -> b
     }
 }
 
-#[cfg(windows)]
-fn remove_maka_manifest_if_present(
-    path: &Path,
-    expected_executable: &Path,
-) -> Result<bool, InstallError> {
-    let Some(bytes) = read_existing_manifest(path)? else {
-        return Ok(false);
-    };
-    let recorded_path = extension_host::parse_maka_manifest_path(&bytes)?;
-    if !manifest_matches_executable(&recorded_path, expected_executable) {
-        return Err(InstallError::Refused(
-            "refusing to remove a changed manifest registration".to_owned(),
-        ));
-    }
-    std::fs::remove_file(path)?;
-    Ok(true)
-}
-
 #[cfg(any(unix, test))]
 fn sync_maka_unix_home(
     platform: Platform,
@@ -697,13 +679,19 @@ fn sync_maka_current_user(
             all_dev_ids = merge_dev_id_lists(&all_dev_ids, &existing_dev_ids)?;
         }
         let mut report = SyncReport::default();
-        match extension_host::merge_maka_manifest(current.as_deref(), &executable, &all_dev_ids)? {
-            None => report.unchanged_entries += 1,
-            Some(json) => {
-                write_manifest_atomic(&manifest_path, json.as_bytes())?;
-                report.updated_entries += 1;
-            }
-        }
+        let manifest_written =
+            match extension_host::merge_maka_manifest(current.as_deref(), &executable, &all_dev_ids)?
+            {
+                None => {
+                    report.unchanged_entries += 1;
+                    false
+                }
+                Some(json) => {
+                    write_manifest_atomic(&manifest_path, json.as_bytes())?;
+                    report.updated_entries += 1;
+                    true
+                }
+            };
         let manifest_str = manifest_path
             .to_str()
             .ok_or_else(|| InstallError::Refused("manifest path is not Unicode".to_owned()))?
@@ -727,13 +715,24 @@ fn sync_maka_current_user(
                 Err(err) => errors.push(format!("{key}: {err}")),
             }
         }
-        if reg_succeeded > 0 && all_dev_ids != stored_ids {
+        if reg_succeeded == 0 {
+            if manifest_written {
+                match current.as_deref() {
+                    Some(previous) => {
+                        let _ = write_manifest_atomic(&manifest_path, previous);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&manifest_path);
+                    }
+                }
+            }
+            return Err(InstallError::Refused(errors.join("; ")));
+        }
+        if all_dev_ids != stored_ids {
             save_registered_dev_ids(&runtime_dir, &all_dev_ids)?;
         }
-        if !errors.is_empty() {
-            if mode == SyncMode::Strict || reg_succeeded == 0 {
-                return Err(InstallError::Refused(errors.join("; ")));
-            }
+        if !errors.is_empty() && mode == SyncMode::Strict {
+            return Err(InstallError::Refused(errors.join("; ")));
         }
         Ok(report)
     }
@@ -781,7 +780,19 @@ pub(crate) fn uninstall_current_user() -> Result<(), InstallError> {
             .to_str()
             .ok_or_else(|| InstallError::Refused("manifest path is not Unicode".to_owned()))?
             .to_owned();
-        let mut removed_any = false;
+        // Phase 1: verify manifest ownership and all registry keys before mutating anything.
+        let remove_manifest = if let Some(bytes) = read_existing_manifest(&manifest_path)? {
+            let recorded_path = extension_host::parse_maka_manifest_path(&bytes)?;
+            if !manifest_matches_executable(&recorded_path, &executable) {
+                return Err(InstallError::Refused(
+                    "refusing to remove a changed manifest registration".to_owned(),
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        let mut keys_to_remove = Vec::new();
         for (_, key) in extension_host::chromium_windows_registry_targets(MAKA_HOST_NAME) {
             let entry = extension_host::RegistryEntry {
                 key,
@@ -793,11 +804,17 @@ pub(crate) fn uninstall_current_user() -> Result<(), InstallError> {
                         "refusing to remove a changed registry registration".to_owned(),
                     ));
                 }
-                registry::remove_exact(&entry)?;
-                removed_any = true;
+                keys_to_remove.push(entry);
             }
         }
-        if remove_maka_manifest_if_present(&manifest_path, &executable)? {
+        // Phase 2: remove validated registry keys and manifest.
+        let mut removed_any = false;
+        for entry in keys_to_remove {
+            registry::remove_exact(&entry)?;
+            removed_any = true;
+        }
+        if remove_manifest {
+            std::fs::remove_file(&manifest_path)?;
             removed_any = true;
         }
         let dev_ids_path = maka_dev_ids_path(&runtime_dir);
