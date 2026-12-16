@@ -9,7 +9,7 @@
 use base64::Engine;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -166,26 +166,14 @@ pub(crate) enum RelayAction {
 pub(crate) struct RelayState {
     next_broker_id: u64,
     pending: HashMap<u64, (u64, u64, Option<u64>)>,
-    attached_by_client: HashMap<u64, HashMap<u64, usize>>,
+    attached_by_client: HashMap<u64, HashSet<u64>>,
 }
 
 impl RelayState {
-    fn dec_attachment(&mut self, client_id: u64, tab_id: u64) {
-        if let Some(tabs) = self.attached_by_client.get_mut(&client_id) {
-            if let Some(count) = tabs.get_mut(&tab_id) {
-                if *count > 1 {
-                    *count -= 1;
-                } else {
-                    tabs.remove(&tab_id);
-                }
-            }
-        }
-    }
-
     fn any_attached(&self, tab_id: u64) -> bool {
         self.attached_by_client
             .values()
-            .any(|tabs| tabs.contains_key(&tab_id))
+            .any(|tabs| tabs.contains(&tab_id))
     }
 
     pub(crate) fn register_request(
@@ -195,18 +183,21 @@ impl RelayState {
         method: &str,
         params: &Value,
     ) -> RelayAction {
-        let mut attach_tab = None;
+        let mut newly_attached_tab = None;
         if let Some(tab_id) = params.get("tabId").and_then(Value::as_u64) {
             if method == "debugger.attach" {
-                *self
+                let inserted = self
                     .attached_by_client
                     .entry(client_id)
                     .or_default()
-                    .entry(tab_id)
-                    .or_insert(0) += 1;
-                attach_tab = Some(tab_id);
+                    .insert(tab_id);
+                if inserted {
+                    newly_attached_tab = Some(tab_id);
+                }
             } else if method == "debugger.detach" {
-                self.dec_attachment(client_id, tab_id);
+                if let Some(tabs) = self.attached_by_client.get_mut(&client_id) {
+                    tabs.remove(&tab_id);
+                }
                 if self.any_attached(tab_id) {
                     return RelayAction::LocalOk;
                 }
@@ -219,15 +210,17 @@ impl RelayState {
         self.next_broker_id += 1;
         let broker_id = self.next_broker_id;
         self.pending
-            .insert(broker_id, (client_id, client_req_id, attach_tab));
+            .insert(broker_id, (client_id, client_req_id, newly_attached_tab));
         RelayAction::Forward(broker_id)
     }
 
     pub(crate) fn take_response(&mut self, broker_id: u64, ok: bool) -> Option<(u64, u64)> {
-        let (client_id, client_req_id, attach_tab) = self.pending.remove(&broker_id)?;
+        let (client_id, client_req_id, newly_attached_tab) = self.pending.remove(&broker_id)?;
         if !ok {
-            if let Some(tab_id) = attach_tab {
-                self.dec_attachment(client_id, tab_id);
+            if let Some(tab_id) = newly_attached_tab {
+                if let Some(tabs) = self.attached_by_client.get_mut(&client_id) {
+                    tabs.remove(&tab_id);
+                }
             }
         }
         Some((client_id, client_req_id))
@@ -247,7 +240,7 @@ impl RelayState {
             return Vec::new();
         };
         owned
-            .into_keys()
+            .into_iter()
             .filter(|tab_id| !self.any_attached(*tab_id))
             .collect()
     }
@@ -310,8 +303,9 @@ mod tests {
     }
 
     #[test]
-    fn same_client_overlapping_attach_suppresses_stale_detach() {
+    fn same_client_reattach_is_idempotent_so_final_detach_forwards_once() {
         let mut state = RelayState::default();
+        // Client 1 attaches tab 7 twice (re-attach; provider suppresses stale detach).
         assert!(matches!(
             state.register_request(1, 1, "debugger.attach", &json!({ "tabId": 7 })),
             RelayAction::Forward(_)
@@ -320,12 +314,9 @@ mod tests {
             state.register_request(1, 2, "debugger.attach", &json!({ "tabId": 7 })),
             RelayAction::Forward(_)
         ));
-        assert_eq!(
-            state.register_request(1, 3, "debugger.detach", &json!({ "tabId": 7 })),
-            RelayAction::LocalOk
-        );
+        // When the final route drops, its single debugger.detach must forward to Chrome.
         assert!(matches!(
-            state.register_request(1, 4, "debugger.detach", &json!({ "tabId": 7 })),
+            state.register_request(1, 3, "debugger.detach", &json!({ "tabId": 7 })),
             RelayAction::Forward(_)
         ));
     }
