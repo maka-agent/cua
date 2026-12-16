@@ -60,11 +60,13 @@ pub(crate) struct ExtensionProcessConfig {
     pub(crate) runtime_directory: PathBuf,
 }
 
-fn load_installed_config() -> Result<Option<ExtensionProcessConfig>, ProcessError> {
-    let executable = std::env::current_exe()?;
-    let runtime_directory = local_ipc::current_user_runtime_directory()?;
+
+fn load_installed_config_for(
+    executable: &std::path::Path,
+    runtime_directory: PathBuf,
+) -> Result<Option<ExtensionProcessConfig>, ProcessError> {
     let catalog =
-        extension_catalog::load(&executable).map_err(|e| ProcessError::Protocol(e.to_string()))?;
+        extension_catalog::load(executable).map_err(|e| ProcessError::Protocol(e.to_string()))?;
     let entry = match catalog.entry(MAKA_HOST_NAME) {
         Ok(entry) => entry,
         Err(_) => return Ok(None),
@@ -77,6 +79,49 @@ fn load_installed_config() -> Result<Option<ExtensionProcessConfig>, ProcessErro
         expected_extension,
         runtime_directory,
     }))
+}
+
+pub(crate) fn resolve_maka_invocation_config(
+    first_arg: &str,
+    runtime_directory: &std::path::Path,
+    executable: Option<&std::path::Path>,
+) -> Result<Option<ExtensionProcessConfig>, ProcessError> {
+    let Some(id) = first_arg
+        .strip_prefix("chrome-extension://")
+        .and_then(|rest| rest.strip_suffix('/'))
+    else {
+        return Ok(None);
+    };
+    let expected_extension = match ExtensionOrigin::from_id(id) {
+        Ok(origin) => origin,
+        Err(_) => return Ok(None),
+    };
+    if id == OFFICIAL_MAKA_EXTENSION_ID {
+        let registration = AdapterRegistration::maka(expected_extension.clone());
+        return Ok(Some(ExtensionProcessConfig {
+            registration,
+            expected_extension,
+            runtime_directory: runtime_directory.to_path_buf(),
+        }));
+    }
+    let registered_dev_ids = super::extension_install::load_registered_dev_ids(runtime_directory)
+        .map_err(|e| ProcessError::Protocol(e.to_string()))?;
+    if registered_dev_ids.iter().any(|registered| registered == id) {
+        let registration = AdapterRegistration::maka(expected_extension.clone());
+        return Ok(Some(ExtensionProcessConfig {
+            registration,
+            expected_extension,
+            runtime_directory: runtime_directory.to_path_buf(),
+        }));
+    }
+    if let Some(exe) = executable {
+        if let Some(legacy) = load_installed_config_for(exe, runtime_directory.to_path_buf())? {
+            if legacy.expected_extension.id() == id {
+                return Ok(Some(legacy));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub fn discover_extension_endpoints() -> Result<Vec<ValidatedExtensionEndpoint>, IpcError> {
@@ -123,36 +168,23 @@ pub fn bootstrap_installed() -> Option<ExitCode> {
     if !first.starts_with("chrome-extension://") {
         return None;
     }
-    let official_origin = format!("chrome-extension://{OFFICIAL_MAKA_EXTENSION_ID}/");
-    let config = if first == official_origin {
-        match local_ipc::current_user_runtime_directory()
-            .map_err(ProcessError::Ipc)
-            .and_then(|runtime_directory| {
-                let expected_extension = ExtensionOrigin::from_id(OFFICIAL_MAKA_EXTENSION_ID)?;
-                let registration = AdapterRegistration::maka(expected_extension.clone());
-                Ok(ExtensionProcessConfig {
-                    registration,
-                    expected_extension,
-                    runtime_directory,
-                })
-            }) {
-            Ok(config) => config,
-            Err(error) => {
-                eprintln!("Maka extension host failed to initialize official config: {error}");
-                return Some(ExitCode::FAILURE);
-            }
+    let runtime_directory = match local_ipc::current_user_runtime_directory() {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("Maka extension host failed to resolve runtime directory: {error}");
+            return Some(ExitCode::FAILURE);
         }
-    } else {
-        match load_installed_config() {
-            Ok(Some(config)) => config,
-            Ok(None) => {
-                eprintln!("Maka extension host is not registered for this executable");
-                return Some(ExitCode::FAILURE);
-            }
-            Err(error) => {
-                eprintln!("Maka extension host failed to load config: {error}");
-                return Some(ExitCode::FAILURE);
-            }
+    };
+    let executable = std::env::current_exe().ok();
+    let config = match resolve_maka_invocation_config(first, &runtime_directory, executable.as_deref()) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            eprintln!("Maka extension host is not registered for this extension");
+            return Some(ExitCode::FAILURE);
+        }
+        Err(error) => {
+            eprintln!("Maka extension host failed to load config: {error}");
+            return Some(ExitCode::FAILURE);
         }
     };
     let platform = match std::env::consts::OS {

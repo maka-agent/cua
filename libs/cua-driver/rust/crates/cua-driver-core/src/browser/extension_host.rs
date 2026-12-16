@@ -357,114 +357,175 @@ pub(crate) fn registration_plan(
 }
 
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinuxConfigEnv {
+    pub(crate) chrome_config_home: Option<PathBuf>,
+    pub(crate) xdg_config_home: Option<PathBuf>,
+}
+
+impl LinuxConfigEnv {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn current() -> Self {
+        let abs_env = |name: &str| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        };
+        Self {
+            chrome_config_home: abs_env("CHROME_CONFIG_HOME"),
+            xdg_config_home: abs_env("XDG_CONFIG_HOME"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChromiumBrowserTarget {
     pub(crate) profile_root: PathBuf,
     pub(crate) hosts_dir: PathBuf,
-    pub(crate) always_create: bool,
 }
 
 #[cfg(any(unix, test))]
 pub(crate) fn chromium_native_messaging_dirs(
     platform: Platform,
     home: &Path,
+    linux_env: &LinuxConfigEnv,
 ) -> Vec<ChromiumBrowserTarget> {
-    let entries: &[(&str, bool)] = match platform {
-        Platform::Macos => &[
-            ("Library/Application Support/Google/Chrome", true),
-            ("Library/Application Support/Google/Chrome Beta", false),
-            ("Library/Application Support/Google/Chrome Canary", false),
-            ("Library/Application Support/Chromium", false),
-            ("Library/Application Support/Microsoft Edge", false),
-            ("Library/Application Support/BraveSoftware/Brave-Browser", false),
-            ("Library/Application Support/Arc/User Data", false),
-            ("Library/Application Support/Vivaldi", false),
-            ("Library/Application Support/Dia/User Data", false),
-        ],
-        Platform::Linux => &[
-            (".config/google-chrome", true),
-            (".config/google-chrome-beta", false),
-            (".config/chromium", false),
-            (".config/microsoft-edge", false),
-            (".config/BraveSoftware/Brave-Browser", false),
-            (".config/vivaldi", false),
-        ],
-        Platform::Windows => &[],
-    };
-    entries
+    match platform {
+        Platform::Macos => [
+            "Library/Application Support/Google/Chrome",
+            "Library/Application Support/Google/Chrome Beta",
+            "Library/Application Support/Google/Chrome Canary",
+            "Library/Application Support/Chromium",
+            "Library/Application Support/Microsoft Edge",
+            "Library/Application Support/BraveSoftware/Brave-Browser",
+            "Library/Application Support/Arc/User Data",
+            "Library/Application Support/Vivaldi",
+            "Library/Application Support/Dia/User Data",
+        ]
         .iter()
-        .map(|(rel, always_create)| {
+        .map(|rel| {
             let profile_root = home.join(rel);
             let hosts_dir = profile_root.join("NativeMessagingHosts");
             ChromiumBrowserTarget {
                 profile_root,
                 hosts_dir,
-                always_create: *always_create,
             }
         })
-        .collect()
+        .collect(),
+        Platform::Linux => {
+            let xdg_base = linux_env
+                .xdg_config_home
+                .clone()
+                .unwrap_or_else(|| home.join(".config"));
+            let chrome_base = linux_env
+                .chrome_config_home
+                .clone()
+                .unwrap_or_else(|| xdg_base.clone());
+            [
+                (&chrome_base, "google-chrome"),
+                (&chrome_base, "google-chrome-beta"),
+                (&xdg_base, "chromium"),
+                (&xdg_base, "microsoft-edge"),
+                (&xdg_base, "BraveSoftware/Brave-Browser"),
+                (&xdg_base, "vivaldi"),
+            ]
+            .into_iter()
+            .map(|(base, rel)| {
+                let profile_root = base.join(rel);
+                let hosts_dir = profile_root.join("NativeMessagingHosts");
+                ChromiumBrowserTarget {
+                    profile_root,
+                    hosts_dir,
+                }
+            })
+            .collect()
+        }
+        Platform::Windows => Vec::new(),
+    }
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn chromium_windows_registry_targets(host_name: &str) -> Vec<(String, String, bool)> {
-    const PREFIXES: &[(&str, bool)] = &[
-        (r"Software\Google\Chrome", true),
-        (r"Software\Chromium", false),
-        (r"Software\Microsoft\Edge", false),
-        (r"Software\BraveSoftware\Brave-Browser", false),
-        (r"Software\Vivaldi", false),
+pub(crate) fn chromium_windows_registry_targets(host_name: &str) -> Vec<(String, String)> {
+    const PREFIXES: &[&str] = &[
+        r"Software\Google\Chrome",
+        r"Software\Chromium",
+        r"Software\Microsoft\Edge",
+        r"Software\BraveSoftware\Brave-Browser",
+        r"Software\Vivaldi",
     ];
     PREFIXES
         .iter()
-        .map(|(prefix, always)| {
+        .map(|prefix| {
             (
                 (*prefix).to_owned(),
                 format!(r"HKCU\{prefix}\NativeMessagingHosts\{host_name}"),
-                *always,
             )
         })
         .collect()
 }
 
-pub(crate) fn merge_official_manifest(
+pub(crate) fn parse_maka_manifest_dev_ids(bytes: &[u8]) -> Result<Vec<String>, HostError> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| HostError::RegistrationConflict)?;
+    if value.get("name").and_then(serde_json::Value::as_str) != Some(MAKA_HOST_NAME)
+        || value.get("type").and_then(serde_json::Value::as_str) != Some("stdio")
+    {
+        return Err(HostError::RegistrationConflict);
+    }
+    let mut dev_ids = Vec::new();
+    if let Some(arr) = value
+        .get("allowed_origins")
+        .and_then(serde_json::Value::as_array)
+    {
+        for entry in arr {
+            let Some(origin) = entry.as_str() else {
+                return Err(HostError::RegistrationConflict);
+            };
+            if let Some(id) = origin
+                .strip_prefix("chrome-extension://")
+                .and_then(|rest| rest.strip_suffix('/'))
+            {
+                if ExtensionOrigin::from_id(id).is_ok()
+                    && id != OFFICIAL_MAKA_EXTENSION_ID
+                    && !dev_ids.iter().any(|existing| existing == id)
+                {
+                    dev_ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    Ok(dev_ids)
+}
+
+pub(crate) fn merge_maka_manifest(
     existing: Option<&[u8]>,
     executable: &Path,
+    extra_dev_ids: &[String],
 ) -> Result<Option<String>, HostError> {
     let executable = absolute_unicode(executable)?;
     let official_origin = ExtensionOrigin::from_id(OFFICIAL_MAKA_EXTENSION_ID)?.origin;
     let mut origins = vec![official_origin];
 
     let existing_value = if let Some(bytes) = existing {
-        let value: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|_| HostError::RegistrationConflict)?;
-        if value.get("name").and_then(serde_json::Value::as_str) != Some(MAKA_HOST_NAME)
-            || value.get("type").and_then(serde_json::Value::as_str) != Some("stdio")
-        {
-            return Err(HostError::RegistrationConflict);
-        }
-        if let Some(arr) = value
-            .get("allowed_origins")
-            .and_then(serde_json::Value::as_array)
-        {
-            for entry in arr {
-                let Some(origin) = entry.as_str() else {
-                    return Err(HostError::RegistrationConflict);
-                };
-                if let Some(id) = origin
-                    .strip_prefix("chrome-extension://")
-                    .and_then(|rest| rest.strip_suffix('/'))
-                {
-                    if ExtensionOrigin::from_id(id).is_ok() && !origins.iter().any(|o| o == origin)
-                    {
-                        origins.push(origin.to_owned());
-                    }
-                }
+        let dev_ids = parse_maka_manifest_dev_ids(bytes)?;
+        for id in dev_ids {
+            let origin = ExtensionOrigin::from_id(&id)?.origin;
+            if !origins.iter().any(|o| o == &origin) {
+                origins.push(origin);
             }
         }
-        Some(value)
+        Some(serde_json::from_slice::<serde_json::Value>(bytes)?)
     } else {
         None
     };
+
+    for id in extra_dev_ids {
+        let origin = ExtensionOrigin::from_id(id)?.origin;
+        if !origins.iter().any(|o| o == &origin) {
+            origins.push(origin);
+        }
+    }
 
     let manifest = ExtensionManifest {
         name: MAKA_HOST_NAME.to_owned(),
@@ -477,8 +538,7 @@ pub(crate) fn merge_official_manifest(
     if existing_value.as_ref() == Some(&desired_value) {
         return Ok(None);
     }
-    Ok(Some(serde_json::to_string_pretty(&manifest)? + "
-"))
+    Ok(Some(serde_json::to_string_pretty(&manifest)? + "\n"))
 }
 
 #[cfg(test)]
@@ -663,17 +723,18 @@ mod tests {
     }
 
     #[test]
-    fn merge_official_manifest_updates_path_preserves_dev_origin_and_is_idempotent() {
-        let exe1 = Path::new("/Users/test/Downloads/Maka.app/Contents/MacOS/maka");
-        let exe2 = Path::new("/Applications/Maka.app/Contents/MacOS/maka");
-        let created = merge_official_manifest(None, exe1).unwrap().unwrap();
+    fn merge_maka_manifest_updates_path_preserves_dev_origin_and_respects_linux_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe1 = dir.path().join("downloads").join("maka");
+        let exe2 = dir.path().join("applications").join("maka");
+        let created = merge_maka_manifest(None, &exe1, &[]).unwrap().unwrap();
         let val: serde_json::Value = serde_json::from_str(&created).unwrap();
         assert_eq!(val["path"], exe1.to_str().unwrap());
         assert_eq!(
             val["allowed_origins"],
             serde_json::json!([format!("chrome-extension://{OFFICIAL_MAKA_EXTENSION_ID}/")])
         );
-        assert!(merge_official_manifest(Some(created.as_bytes()), exe1)
+        assert!(merge_maka_manifest(Some(created.as_bytes()), &exe1, &[])
             .unwrap()
             .is_none());
 
@@ -685,7 +746,7 @@ mod tests {
             "allowed_origins": ["chrome-extension://fnfmlnagfkpoeadlbbojdeidoapkdihk/"]
         })
         .to_string();
-        let merged = merge_official_manifest(Some(dev.as_bytes()), exe2)
+        let merged = merge_maka_manifest(Some(dev.as_bytes()), &exe2, &[])
             .unwrap()
             .unwrap();
         let merged_val: serde_json::Value = serde_json::from_str(&merged).unwrap();
@@ -698,9 +759,23 @@ mod tests {
             ])
         );
         let foreign = br#"{"name":"other.host","type":"stdio","path":"/bin/true"}"#;
-        assert!(merge_official_manifest(Some(foreign), exe2).is_err());
+        assert!(merge_maka_manifest(Some(foreign), &exe2, &[]).is_err());
+
         let win_targets = chromium_windows_registry_targets(MAKA_HOST_NAME);
         assert!(win_targets.len() >= 5);
-        assert!(win_targets[0].2);
+
+        let linux_env = LinuxConfigEnv {
+            chrome_config_home: Some(dir.path().join("custom-chrome")),
+            xdg_config_home: Some(dir.path().join("custom-xdg")),
+        };
+        let linux_targets = chromium_native_messaging_dirs(Platform::Linux, dir.path(), &linux_env);
+        assert_eq!(
+            linux_targets[0].profile_root,
+            dir.path().join("custom-chrome").join("google-chrome")
+        );
+        assert_eq!(
+            linux_targets[2].profile_root,
+            dir.path().join("custom-xdg").join("chromium")
+        );
     }
 }

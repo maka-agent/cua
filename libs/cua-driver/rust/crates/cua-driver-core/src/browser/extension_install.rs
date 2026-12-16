@@ -98,8 +98,14 @@ fn existing(path: &Path) -> Result<Option<Vec<u8>>, InstallError> {
 }
 
 /// Perform only a setup action selected explicitly by the caller.
-pub(crate) fn install_current_user(extension_id: &str) -> Result<InstallReport, InstallError> {
-    install_plan(current_plan(extension_id)?)
+pub(crate) fn install_current_user(extension_id: &str) -> Result<SyncReport, InstallError> {
+    ExtensionOrigin::from_id(extension_id)?;
+    let extra = if extension_id == OFFICIAL_MAKA_EXTENSION_ID {
+        Vec::new()
+    } else {
+        vec![extension_id.to_owned()]
+    };
+    sync_maka_current_user(&extra, SyncMode::Strict)
 }
 
 fn chatgpt_registration(extension_id: &str) -> Result<AdapterRegistration, InstallError> {
@@ -381,19 +387,124 @@ fn write_manifest_atomic(path: &Path, bytes: &[u8]) -> Result<(), InstallError> 
     Ok(())
 }
 
+const MAKA_DEV_EXTENSIONS_FILE: &str = "maka-dev-extensions.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncMode {
+    BestEffort,
+    Strict,
+}
+
+fn maka_dev_ids_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join(MAKA_DEV_EXTENSIONS_FILE)
+}
+
+pub(crate) fn load_registered_dev_ids(runtime_dir: &Path) -> Result<Vec<String>, InstallError> {
+    let path = maka_dev_ids_path(runtime_dir);
+    let bytes = match local_ipc::load_private_installation_config(&path) {
+        Ok(bytes) => bytes,
+        Err(IpcError::MissingInstallationFile) => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let raw: Vec<String> = serde_json::from_slice(&bytes)?;
+    let mut ids = Vec::new();
+    for id in raw {
+        ExtensionOrigin::from_id(&id)?;
+        if id != OFFICIAL_MAKA_EXTENSION_ID && !ids.iter().any(|existing| existing == &id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+fn save_registered_dev_ids(runtime_dir: &Path, ids: &[String]) -> Result<(), InstallError> {
+    let path = maka_dev_ids_path(runtime_dir);
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let body = serde_json::to_string_pretty(ids)? + "\n";
+    write_manifest_atomic(&path, body.as_bytes())
+}
+
+fn merge_dev_id_lists(base: &[String], extra: &[String]) -> Result<Vec<String>, InstallError> {
+    let mut merged = Vec::new();
+    for id in base.iter().chain(extra.iter()) {
+        ExtensionOrigin::from_id(id)?;
+        if id != OFFICIAL_MAKA_EXTENSION_ID && !merged.iter().any(|existing| existing == id) {
+            merged.push(id.clone());
+        }
+    }
+    Ok(merged)
+}
+
+fn remove_legacy_maka_sidecar_if_present(executable: &Path) -> Result<bool, InstallError> {
+    let mut removed = false;
+    for candidate in [
+        extension_host::installed_adapter_path(executable, MAKA_HOST_NAME),
+        extension_host::installed_sidecar_path(executable),
+    ] {
+        let Ok(path) = candidate else {
+            continue;
+        };
+        let bytes = match local_ipc::load_private_installation_config(&path) {
+            Ok(bytes) => bytes,
+            Err(IpcError::MissingInstallationFile) => continue,
+            Err(IpcError::Io(err)) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let value: Value = serde_json::from_slice(&bytes)?;
+        if value.get("adapter").and_then(Value::as_str) == Some(MAKA_HOST_NAME) {
+            local_ipc::remove_exact_installation_file(&path, &value)?;
+            removed = true;
+        }
+    }
+    Ok(removed)
+}
+
+fn remove_maka_manifest_if_present(path: &Path) -> Result<bool, InstallError> {
+    let Some(bytes) = read_existing_manifest(path)? else {
+        return Ok(false);
+    };
+    extension_host::parse_maka_manifest_dev_ids(&bytes)?;
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
 #[cfg(any(unix, test))]
-fn sync_official_unix_home(
+fn sync_maka_unix_home(
     platform: Platform,
     home: &Path,
+    linux_env: &extension_host::LinuxConfigEnv,
+    runtime_dir: &Path,
     executable: &Path,
+    extra_dev_ids: &[String],
+    mode: SyncMode,
 ) -> Result<SyncReport, InstallError> {
-    let targets = extension_host::chromium_native_messaging_dirs(platform, home);
-    let mut report = SyncReport::default();
-    let mut last_err: Option<InstallError> = None;
-    for target in targets {
-        if !target.always_create && !target.profile_root.is_dir() {
-            continue;
-        }
+    local_ipc::ensure_private_state_directory(runtime_dir)?;
+    let _lock = local_ipc::lock_installation_directory(runtime_dir)?;
+
+    let stored_ids = load_registered_dev_ids(runtime_dir)?;
+    let mut all_dev_ids = merge_dev_id_lists(&stored_ids, extra_dev_ids)?;
+
+    let targets = extension_host::chromium_native_messaging_dirs(platform, home, linux_env);
+    let installed_targets: Vec<_> = targets
+        .into_iter()
+        .filter(|target| target.profile_root.is_dir() || target.hosts_dir.is_dir())
+        .collect();
+
+    if installed_targets.is_empty() {
+        return match mode {
+            SyncMode::BestEffort => Ok(SyncReport::default()),
+            SyncMode::Strict => Err(InstallError::Refused(
+                "no supported Chromium browser profile found for the current user".to_owned(),
+            )),
+        };
+    }
+
+    let mut target_states: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for target in installed_targets {
         let manifest_path = target.hosts_dir.join(format!("{MAKA_HOST_NAME}.json"));
         let current = if !target.hosts_dir.exists() {
             None
@@ -401,47 +512,160 @@ fn sync_official_unix_home(
             match read_existing_manifest(&manifest_path) {
                 Ok(bytes) => bytes,
                 Err(err) => {
-                    last_err = Some(err);
+                    errors.push(format!("{}: {err}", manifest_path.display()));
                     continue;
                 }
             }
         };
-        match extension_host::merge_official_manifest(current.as_deref(), executable) {
+        if let Some(bytes) = current.as_deref() {
+            match extension_host::parse_maka_manifest_dev_ids(bytes) {
+                Ok(existing_dev_ids) => {
+                    all_dev_ids = merge_dev_id_lists(&all_dev_ids, &existing_dev_ids)?;
+                }
+                Err(err) => {
+                    errors.push(format!("{}: {err}", manifest_path.display()));
+                    continue;
+                }
+            }
+        }
+        target_states.push((manifest_path, current));
+    }
+
+    if all_dev_ids != stored_ids {
+        save_registered_dev_ids(runtime_dir, &all_dev_ids)?;
+    }
+
+    let mut report = SyncReport::default();
+    for (manifest_path, current) in target_states {
+        match extension_host::merge_maka_manifest(current.as_deref(), executable, &all_dev_ids) {
             Ok(None) => report.unchanged_entries += 1,
             Ok(Some(json)) => match write_manifest_atomic(&manifest_path, json.as_bytes()) {
                 Ok(()) => report.updated_entries += 1,
-                Err(err) => last_err = Some(err),
+                Err(err) => errors.push(format!("{}: {err}", manifest_path.display())),
             },
-            Err(err) => last_err = Some(err.into()),
+            Err(err) => errors.push(format!("{}: {err}", manifest_path.display())),
         }
     }
-    if report.updated_entries == 0 && report.unchanged_entries == 0 {
-        if let Some(err) = last_err {
-            return Err(err);
+
+    if !errors.is_empty() {
+        if mode == SyncMode::Strict || (report.updated_entries == 0 && report.unchanged_entries == 0)
+        {
+            return Err(InstallError::Refused(errors.join("; ")));
         }
     }
     Ok(report)
 }
 
-pub(crate) fn sync_official_current_user() -> Result<SyncReport, InstallError> {
+#[cfg(any(unix, test))]
+fn uninstall_maka_unix_home(
+    platform: Platform,
+    home: &Path,
+    linux_env: &extension_host::LinuxConfigEnv,
+    runtime_dir: &Path,
+    executable: &Path,
+) -> Result<(), InstallError> {
+    let _lock = if runtime_dir.exists() {
+        Some(local_ipc::lock_installation_directory(runtime_dir)?)
+    } else {
+        None
+    };
+
+    let targets = extension_host::chromium_native_messaging_dirs(platform, home, linux_env);
+    let mut removed_any = false;
+    for target in targets {
+        let manifest_path = target.hosts_dir.join(format!("{MAKA_HOST_NAME}.json"));
+        if remove_maka_manifest_if_present(&manifest_path)? {
+            removed_any = true;
+        }
+    }
+
+    let dev_ids_path = maka_dev_ids_path(runtime_dir);
+    if dev_ids_path.exists() {
+        let bytes = local_ipc::load_private_installation_config(&dev_ids_path)?;
+        let value: Value = serde_json::from_slice(&bytes)?;
+        local_ipc::remove_exact_installation_file(&dev_ids_path, &value)?;
+        removed_any = true;
+    }
+
+    if remove_legacy_maka_sidecar_if_present(executable)? {
+        removed_any = true;
+    }
+
+    if !removed_any {
+        return Err(InstallError::Refused(
+            "Maka browser connector is not registered".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn sync_maka_current_user(
+    extra_dev_ids: &[String],
+    mode: SyncMode,
+) -> Result<SyncReport, InstallError> {
     let executable = std::fs::canonicalize(std::env::current_exe()?)?;
+    let runtime_dir = local_ipc::current_user_runtime_directory()?;
     #[cfg(target_os = "macos")]
     {
         let home = current_home()?;
-        sync_official_unix_home(Platform::Macos, &home, &executable)
+        sync_maka_unix_home(
+            Platform::Macos,
+            &home,
+            &extension_host::LinuxConfigEnv::default(),
+            &runtime_dir,
+            &executable,
+            extra_dev_ids,
+            mode,
+        )
     }
     #[cfg(target_os = "linux")]
     {
         let home = current_home()?;
-        sync_official_unix_home(Platform::Linux, &home, &executable)
+        let linux_env = extension_host::LinuxConfigEnv::current();
+        sync_maka_unix_home(
+            Platform::Linux,
+            &home,
+            &linux_env,
+            &runtime_dir,
+            &executable,
+            extra_dev_ids,
+            mode,
+        )
     }
     #[cfg(windows)]
     {
-        let dir = current_windows_manifest_directory()?;
-        let manifest_path = dir.join(format!("{MAKA_HOST_NAME}.json"));
+        local_ipc::ensure_private_state_directory(&runtime_dir)?;
+        let _lock = local_ipc::lock_installation_directory(&runtime_dir)?;
+
+        let installed_prefixes: Vec<_> =
+            extension_host::chromium_windows_registry_targets(MAKA_HOST_NAME)
+                .into_iter()
+                .filter(|(prefix, _)| registry::prefix_exists(prefix))
+                .collect();
+        if installed_prefixes.is_empty() {
+            return match mode {
+                SyncMode::BestEffort => Ok(SyncReport::default()),
+                SyncMode::Strict => Err(InstallError::Refused(
+                    "no supported Chromium browser registration found for the current user"
+                        .to_owned(),
+                )),
+            };
+        }
+
+        let stored_ids = load_registered_dev_ids(&runtime_dir)?;
+        let mut all_dev_ids = merge_dev_id_lists(&stored_ids, extra_dev_ids)?;
+        let manifest_path = runtime_dir.join(format!("{MAKA_HOST_NAME}.json"));
         let current = read_existing_manifest(&manifest_path)?;
+        if let Some(bytes) = current.as_deref() {
+            let existing_dev_ids = extension_host::parse_maka_manifest_dev_ids(bytes)?;
+            all_dev_ids = merge_dev_id_lists(&all_dev_ids, &existing_dev_ids)?;
+        }
+        if all_dev_ids != stored_ids {
+            save_registered_dev_ids(&runtime_dir, &all_dev_ids)?;
+        }
+
         let mut report = SyncReport::default();
-        match extension_host::merge_official_manifest(current.as_deref(), &executable)? {
+        match extension_host::merge_maka_manifest(current.as_deref(), &executable, &all_dev_ids)? {
             None => report.unchanged_entries += 1,
             Some(json) => {
                 write_manifest_atomic(&manifest_path, json.as_bytes())?;
@@ -452,28 +676,107 @@ pub(crate) fn sync_official_current_user() -> Result<SyncReport, InstallError> {
             .to_str()
             .ok_or_else(|| InstallError::Refused("manifest path is not Unicode".to_owned()))?
             .to_owned();
-        for (prefix, key, always) in
-            extension_host::chromium_windows_registry_targets(MAKA_HOST_NAME)
-        {
-            if !always && !registry::prefix_exists(&prefix) {
-                continue;
-            }
+        let mut errors = Vec::new();
+        for (_, key) in installed_prefixes {
             let entry = extension_host::RegistryEntry {
-                key,
+                key: key.clone(),
                 value: manifest_str.clone(),
             };
-            if registry::upsert_exact(&entry)? {
-                report.updated_entries += 1;
-            } else {
-                report.unchanged_entries += 1;
+            match registry::upsert_exact(&entry) {
+                Ok(true) => report.updated_entries += 1,
+                Ok(false) => report.unchanged_entries += 1,
+                Err(err) => errors.push(format!("{key}: {err}")),
+            }
+        }
+        if !errors.is_empty() {
+            if mode == SyncMode::Strict
+                || (report.updated_entries == 0 && report.unchanged_entries == 0)
+            {
+                return Err(InstallError::Refused(errors.join("; ")));
             }
         }
         Ok(report)
     }
 }
 
+pub(crate) fn sync_official_current_user() -> Result<SyncReport, InstallError> {
+    sync_maka_current_user(&[], SyncMode::BestEffort)
+}
+
 pub(crate) fn uninstall_current_user() -> Result<(), InstallError> {
-    uninstall_selected_current_user(MAKA_HOST_NAME)
+    let executable = std::fs::canonicalize(std::env::current_exe()?)?;
+    let runtime_dir = local_ipc::current_user_runtime_directory()?;
+    #[cfg(target_os = "macos")]
+    {
+        let home = current_home()?;
+        uninstall_maka_unix_home(
+            Platform::Macos,
+            &home,
+            &extension_host::LinuxConfigEnv::default(),
+            &runtime_dir,
+            &executable,
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let home = current_home()?;
+        let linux_env = extension_host::LinuxConfigEnv::current();
+        uninstall_maka_unix_home(
+            Platform::Linux,
+            &home,
+            &linux_env,
+            &runtime_dir,
+            &executable,
+        )
+    }
+    #[cfg(windows)]
+    {
+        let _lock = if runtime_dir.exists() {
+            Some(local_ipc::lock_installation_directory(&runtime_dir)?)
+        } else {
+            None
+        };
+        let manifest_path = runtime_dir.join(format!("{MAKA_HOST_NAME}.json"));
+        let manifest_str = manifest_path
+            .to_str()
+            .ok_or_else(|| InstallError::Refused("manifest path is not Unicode".to_owned()))?
+            .to_owned();
+        let mut removed_any = false;
+        for (_, key) in extension_host::chromium_windows_registry_targets(MAKA_HOST_NAME) {
+            let entry = extension_host::RegistryEntry {
+                key,
+                value: manifest_str.clone(),
+            };
+            if let Some(existing) = registry::read(&entry)? {
+                if existing != manifest_str {
+                    return Err(InstallError::Refused(
+                        "refusing to remove a changed registry registration".to_owned(),
+                    ));
+                }
+                registry::remove_exact(&entry)?;
+                removed_any = true;
+            }
+        }
+        if remove_maka_manifest_if_present(&manifest_path)? {
+            removed_any = true;
+        }
+        let dev_ids_path = maka_dev_ids_path(&runtime_dir);
+        if dev_ids_path.exists() {
+            let bytes = local_ipc::load_private_installation_config(&dev_ids_path)?;
+            let value: Value = serde_json::from_slice(&bytes)?;
+            local_ipc::remove_exact_installation_file(&dev_ids_path, &value)?;
+            removed_any = true;
+        }
+        if remove_legacy_maka_sidecar_if_present(&executable)? {
+            removed_any = true;
+        }
+        if !removed_any {
+            return Err(InstallError::Refused(
+                "Maka browser connector is not registered".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn uninstall_selected_current_user(expected_adapter: &str) -> Result<(), InstallError> {
@@ -742,16 +1045,18 @@ pub(crate) fn bootstrap_setup(arguments: &[OsString]) -> Option<ExitCode> {
         Ok(SetupCommand::Restore) => super::host_handoff::restore_current()
             .map(|()| "Restored the original browser host registration.".to_owned())
             .map_err(|error| InstallError::Refused(error.to_string())),
-        Ok(SetupCommand::InstallOfficial) => sync_official_current_user().map(|report| {
-            format!(
-                "Registered official Maka browser connector ({OFFICIAL_MAKA_EXTENSION_ID}): {} updated, {} unchanged.",
-                report.updated_entries, report.unchanged_entries,
-            )
-        }),
+        Ok(SetupCommand::InstallOfficial) => {
+            sync_maka_current_user(&[], SyncMode::Strict).map(|report| {
+                format!(
+                    "Registered official Maka browser connector ({OFFICIAL_MAKA_EXTENSION_ID}): {} updated, {} unchanged.",
+                    report.updated_entries, report.unchanged_entries,
+                )
+            })
+        }
         Ok(SetupCommand::Install(id)) => install_current_user(&id).map(|report| {
             format!(
-                "Registered own browser connector: {} created, {} unchanged; install or enable the matching own extension in Chrome.",
-                report.created_entries, report.unchanged_entries,
+                "Registered own browser connector: {} updated, {} unchanged; install or enable the matching own extension in Chrome.",
+                report.updated_entries, report.unchanged_entries,
             )
         }),
         Ok(SetupCommand::InstallChatgpt { extension_id }) => {
@@ -1800,26 +2105,58 @@ mod tests {
     }
 
     #[test]
-    fn sync_official_unix_home_updates_installed_browsers_only_and_preserves_dev_id() {
-        let home_tmp = tempfile::tempdir().unwrap();
-        let home_path = std::fs::canonicalize(home_tmp.path()).unwrap();
-        let edge_root = home_path.as_path()
-            .join("Library/Application Support/Microsoft Edge");
-        let arc_root = home_path.as_path()
-            .join("Library/Application Support/Arc/User Data");
-        let brave_root = home_path.as_path()
-            .join("Library/Application Support/BraveSoftware/Brave-Browser");
+    fn sync_maka_unix_home_unified_install_move_and_uninstall_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_dir = home_path.join(".maka-browser");
+        let chrome_root = home_path.join("Library/Application Support/Google/Chrome");
+        let edge_root = home_path.join("Library/Application Support/Microsoft Edge");
+        let arc_root = home_path.join("Library/Application Support/Arc/User Data");
+        let brave_root = home_path.join("Library/Application Support/BraveSoftware/Brave-Browser");
+
+        let exe1 = home_path.join("downloads").join("maka");
+        let exe2 = home_path.join("applications").join("maka");
+
+        // I1: No installed browser -> BestEffort creates nothing, Strict fails clearly.
+        assert_eq!(
+            sync_maka_unix_home(
+                Platform::Macos,
+                &home_path,
+                &extension_host::LinuxConfigEnv::default(),
+                &runtime_dir,
+                &exe1,
+                &[],
+                SyncMode::BestEffort,
+            )
+            .unwrap(),
+            SyncReport {
+                updated_entries: 0,
+                unchanged_entries: 0,
+            }
+        );
+        assert!(!chrome_root.exists(), "must not create Chrome dir when absent");
+        assert!(sync_maka_unix_home(
+            Platform::Macos,
+            &home_path,
+            &extension_host::LinuxConfigEnv::default(),
+            &runtime_dir,
+            &exe1,
+            &[],
+            SyncMode::Strict,
+        )
+        .is_err());
+
+        // Install Chrome, Edge, Arc profiles (Brave absent).
+        std::fs::create_dir_all(&chrome_root).unwrap();
         std::fs::create_dir_all(&edge_root).unwrap();
         std::fs::create_dir_all(&arc_root).unwrap();
 
-        let exe1 = Path::new("/Users/test/Downloads/Maka.app/Contents/MacOS/maka");
-        let exe2 = Path::new("/Applications/Maka.app/Contents/MacOS/maka");
-
-        // Pre-populate Chrome with a local unpacked dev extension ID.
-        let chrome_hosts = home_path.as_path()
-            .join("Library/Application Support/Google/Chrome/NativeMessagingHosts");
+        // Pre-populate Chrome with a legacy unpacked dev extension ID.
+        let chrome_hosts = chrome_root.join("NativeMessagingHosts");
         std::fs::create_dir_all(&chrome_hosts).unwrap();
         let chrome_manifest = chrome_hosts.join(format!("{MAKA_HOST_NAME}.json"));
+        let dev1 = "fnfmlnagfkpoeadlbbojdeidoapkdihk";
+        let dev2 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         std::fs::write(
             &chrome_manifest,
             serde_json::json!({
@@ -1827,14 +2164,23 @@ mod tests {
                 "description": "Maka browser connector",
                 "path": exe1.to_str().unwrap(),
                 "type": "stdio",
-                "allowed_origins": ["chrome-extension://fnfmlnagfkpoeadlbbojdeidoapkdihk/"]
+                "allowed_origins": [format!("chrome-extension://{dev1}/")]
             })
             .to_string(),
         )
         .unwrap();
 
-        // First sync updates Chrome + Edge + Arc and does NOT create Brave directory.
-        let r1 = sync_official_unix_home(Platform::Macos, home_path.as_path(), exe1).unwrap();
+        // B2 + B3: Sync absorbs legacy dev1 into runtime_dir state and updates all 3 browsers.
+        let r1 = sync_maka_unix_home(
+            Platform::Macos,
+            &home_path,
+            &extension_host::LinuxConfigEnv::default(),
+            &runtime_dir,
+            &exe1,
+            &[],
+            SyncMode::BestEffort,
+        )
+        .unwrap();
         assert_eq!(
             r1,
             SyncReport {
@@ -1842,24 +2188,20 @@ mod tests {
                 unchanged_entries: 0
             }
         );
-        assert!(
-            !brave_root.exists(),
-            "uninstalled browser directory must not be created"
-        );
+        assert!(!brave_root.exists());
+        assert_eq!(load_registered_dev_ids(&runtime_dir).unwrap(), vec![dev1.to_owned()]);
 
-        let chrome_val: Value =
-            serde_json::from_slice(&std::fs::read(&chrome_manifest).unwrap()).unwrap();
-        assert_eq!(chrome_val["path"], exe1.to_str().unwrap());
-        assert_eq!(
-            chrome_val["allowed_origins"],
-            serde_json::json!([
-                format!("chrome-extension://{OFFICIAL_MAKA_EXTENSION_ID}/"),
-                "chrome-extension://fnfmlnagfkpoeadlbbojdeidoapkdihk/"
-            ])
-        );
-
-        // Second sync with same binary is a complete no-op.
-        let r2 = sync_official_unix_home(Platform::Macos, home_path.as_path(), exe1).unwrap();
+        // Idempotent second run.
+        let r2 = sync_maka_unix_home(
+            Platform::Macos,
+            &home_path,
+            &extension_host::LinuxConfigEnv::default(),
+            &runtime_dir,
+            &exe1,
+            &[],
+            SyncMode::BestEffort,
+        )
+        .unwrap();
         assert_eq!(
             r2,
             SyncReport {
@@ -1868,8 +2210,40 @@ mod tests {
             }
         );
 
-        // Moving Maka.app to /Applications updates path across all 3 installed browsers.
-        let r3 = sync_official_unix_home(Platform::Macos, home_path.as_path(), exe2).unwrap();
+        // B2: Explicit dev install after official sync does NOT conflict and appends dev2.
+        let r_dev = sync_maka_unix_home(
+            Platform::Macos,
+            &home_path,
+            &extension_host::LinuxConfigEnv::default(),
+            &runtime_dir,
+            &exe1,
+            &[dev2.to_owned()],
+            SyncMode::Strict,
+        )
+        .unwrap();
+        assert_eq!(
+            r_dev,
+            SyncReport {
+                updated_entries: 3,
+                unchanged_entries: 0
+            }
+        );
+        assert_eq!(
+            load_registered_dev_ids(&runtime_dir).unwrap(),
+            vec![dev1.to_owned(), dev2.to_owned()]
+        );
+
+        // B3: Moving executable from exe1 -> exe2 refreshes path across all browsers AND dev IDs remain usable by exe2!
+        let r3 = sync_maka_unix_home(
+            Platform::Macos,
+            &home_path,
+            &extension_host::LinuxConfigEnv::default(),
+            &runtime_dir,
+            &exe2,
+            &[],
+            SyncMode::BestEffort,
+        )
+        .unwrap();
         assert_eq!(
             r3,
             SyncReport {
@@ -1887,6 +2261,118 @@ mod tests {
             )
             .unwrap();
             assert_eq!(v["path"], exe2.to_str().unwrap());
+            assert_eq!(
+                v["allowed_origins"],
+                serde_json::json!([
+                    format!("chrome-extension://{OFFICIAL_MAKA_EXTENSION_ID}/"),
+                    format!("chrome-extension://{dev1}/"),
+                    format!("chrome-extension://{dev2}/"),
+                ])
+            );
         }
+
+        // Verify exe2 resolves both official and dev IDs without needing any sidecar next to exe2.
+        let dev_cfg = super::super::extension_process::resolve_maka_invocation_config(
+            &format!("chrome-extension://{dev2}/"),
+            &runtime_dir,
+            None,
+        )
+        .unwrap()
+        .expect("dev2 must be accepted via user runtime state");
+        assert_eq!(dev_cfg.expected_extension.id(), dev2);
+
+        // B2: Uninstall cleanly removes manifests across all browsers and dev state.
+        uninstall_maka_unix_home(
+            Platform::Macos,
+            &home_path,
+            &extension_host::LinuxConfigEnv::default(),
+            &runtime_dir,
+            &exe2,
+        )
+        .unwrap();
+        for hosts in [
+            &chrome_hosts,
+            &edge_root.join("NativeMessagingHosts"),
+            &arc_root.join("NativeMessagingHosts"),
+        ] {
+            assert!(!hosts.join(format!("{MAKA_HOST_NAME}.json")).exists());
+        }
+        assert!(load_registered_dev_ids(&runtime_dir).unwrap().is_empty());
+        // Uninstalling again fails cleanly.
+        assert!(uninstall_maka_unix_home(
+            Platform::Macos,
+            &home_path,
+            &extension_host::LinuxConfigEnv::default(),
+            &runtime_dir,
+            &exe2,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn sync_maka_strict_reports_partial_failure_and_linux_respects_custom_config_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_dir = home_path.join(".maka-browser");
+        let custom_chrome = home_path.join("chrome-home");
+        let custom_xdg = home_path.join("xdg-home");
+        let chrome_profile = custom_chrome.join("google-chrome");
+        let chromium_profile = custom_xdg.join("chromium");
+        std::fs::create_dir_all(&chrome_profile).unwrap();
+        std::fs::create_dir_all(&chromium_profile).unwrap();
+
+        // Corrupt chromium manifest with a foreign host to trigger partial failure.
+        let chromium_hosts = chromium_profile.join("NativeMessagingHosts");
+        std::fs::create_dir_all(&chromium_hosts).unwrap();
+        std::fs::write(
+            chromium_hosts.join(format!("{MAKA_HOST_NAME}.json")),
+            br#"{"name":"other.host","type":"stdio","path":"/bin/true"}"#,
+        )
+        .unwrap();
+
+        let linux_env = extension_host::LinuxConfigEnv {
+            chrome_config_home: Some(custom_chrome),
+            xdg_config_home: Some(custom_xdg),
+        };
+        let exe = home_path.join("maka");
+
+        // Strict mode must fail on partial error instead of returning false success.
+        assert!(sync_maka_unix_home(
+            Platform::Linux,
+            &home_path,
+            &linux_env,
+            &runtime_dir,
+            &exe,
+            &[],
+            SyncMode::Strict,
+        )
+        .is_err());
+
+        // Chrome manifest was still updated cleanly at custom CHROME_CONFIG_HOME.
+        let chrome_manifest = chrome_profile
+            .join("NativeMessagingHosts")
+            .join(format!("{MAKA_HOST_NAME}.json"));
+        let val: Value =
+            serde_json::from_slice(&std::fs::read(&chrome_manifest).unwrap()).unwrap();
+        assert_eq!(val["path"], exe.to_str().unwrap());
+
+        // BestEffort succeeds because Chrome succeeded.
+        let best_effort = sync_maka_unix_home(
+            Platform::Linux,
+            &home_path,
+            &linux_env,
+            &runtime_dir,
+            &exe,
+            &[],
+            SyncMode::BestEffort,
+        )
+        .unwrap();
+        assert_eq!(
+            best_effort,
+            SyncReport {
+                updated_entries: 0,
+                unchanged_entries: 1,
+            }
+        );
     }
 }
