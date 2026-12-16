@@ -460,6 +460,29 @@ impl CreatedInstallationFile {
 }
 
 /// Publish a new owned installation file; an existing path is never replaced.
+pub(crate) fn replace_private_installation_file(path: &Path, bytes: &[u8]) -> Result<(), IpcError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| rejected("installation file lacks parent"))?;
+    platform::validate_directory(parent)?;
+    let temporary = parent.join(format!(".maka-install-{}.pending", uuid::Uuid::new_v4()));
+    let mut file = platform::create_private_file(&temporary)?;
+    let identity = platform::file_identity(&file)?;
+    let write = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok::<(), IpcError>(())
+    })();
+    drop(file);
+    match write.and_then(|()| std::fs::rename(&temporary, path).map_err(Into::into)) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = platform::remove_owned_file(&temporary, &identity);
+            Err(error)
+        }
+    }
+}
+
 pub(crate) fn create_installation_file(
     path: &Path,
     bytes: &[u8],

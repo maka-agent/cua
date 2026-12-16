@@ -425,7 +425,7 @@ pub(crate) fn chromium_native_messaging_dirs(
             [
                 (&chrome_base, "google-chrome"),
                 (&chrome_base, "google-chrome-beta"),
-                (&xdg_base, "chromium"),
+                (&chrome_base, "chromium"),
                 (&xdg_base, "microsoft-edge"),
                 (&xdg_base, "BraveSoftware/Brave-Browser"),
                 (&xdg_base, "vivaldi"),
@@ -496,6 +496,18 @@ pub(crate) fn parse_maka_manifest_dev_ids(bytes: &[u8]) -> Result<Vec<String>, H
         }
     }
     Ok(dev_ids)
+}
+
+pub(crate) fn parse_maka_manifest_path(bytes: &[u8]) -> Result<PathBuf, HostError> {
+    parse_maka_manifest_dev_ids(bytes)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| HostError::RegistrationConflict)?;
+    let path = value
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(HostError::RegistrationConflict)?;
+    Ok(PathBuf::from(path))
 }
 
 pub(crate) fn merge_maka_manifest(
@@ -775,7 +787,11 @@ mod tests {
         );
         assert_eq!(
             linux_targets[2].profile_root,
-            dir.path().join("custom-xdg").join("chromium")
+            dir.path().join("custom-chrome").join("chromium")
+        );
+        assert_eq!(
+            linux_targets[3].profile_root,
+            dir.path().join("custom-xdg").join("microsoft-edge")
         );
     }
 }

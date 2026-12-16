@@ -423,7 +423,8 @@ fn save_registered_dev_ids(runtime_dir: &Path, ids: &[String]) -> Result<(), Ins
         return Ok(());
     }
     let body = serde_json::to_string_pretty(ids)? + "\n";
-    write_manifest_atomic(&path, body.as_bytes())
+    local_ipc::replace_private_installation_file(&path, body.as_bytes())?;
+    Ok(())
 }
 
 fn merge_dev_id_lists(base: &[String], extra: &[String]) -> Result<Vec<String>, InstallError> {
@@ -461,11 +462,35 @@ fn remove_legacy_maka_sidecar_if_present(executable: &Path) -> Result<bool, Inst
     Ok(removed)
 }
 
-fn remove_maka_manifest_if_present(path: &Path) -> Result<bool, InstallError> {
+fn manifest_matches_executable(recorded: &Path, expected_executable: &Path) -> bool {
+    if recorded == expected_executable {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(recorded),
+        std::fs::canonicalize(expected_executable),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        (Ok(a), Err(_)) => a == expected_executable,
+        (Err(_), Ok(b)) => recorded == b,
+        (Err(_), Err(_)) => false,
+    }
+}
+
+#[cfg(windows)]
+fn remove_maka_manifest_if_present(
+    path: &Path,
+    expected_executable: &Path,
+) -> Result<bool, InstallError> {
     let Some(bytes) = read_existing_manifest(path)? else {
         return Ok(false);
     };
-    extension_host::parse_maka_manifest_dev_ids(&bytes)?;
+    let recorded_path = extension_host::parse_maka_manifest_path(&bytes)?;
+    if !manifest_matches_executable(&recorded_path, expected_executable) {
+        return Err(InstallError::Refused(
+            "refusing to remove a changed manifest registration".to_owned(),
+        ));
+    }
     std::fs::remove_file(path)?;
     Ok(true)
 }
@@ -531,10 +556,6 @@ fn sync_maka_unix_home(
         target_states.push((manifest_path, current));
     }
 
-    if all_dev_ids != stored_ids {
-        save_registered_dev_ids(runtime_dir, &all_dev_ids)?;
-    }
-
     let mut report = SyncReport::default();
     for (manifest_path, current) in target_states {
         match extension_host::merge_maka_manifest(current.as_deref(), executable, &all_dev_ids) {
@@ -545,6 +566,10 @@ fn sync_maka_unix_home(
             },
             Err(err) => errors.push(format!("{}: {err}", manifest_path.display())),
         }
+    }
+
+    if (report.updated_entries > 0 || report.unchanged_entries > 0) && all_dev_ids != stored_ids {
+        save_registered_dev_ids(runtime_dir, &all_dev_ids)?;
     }
 
     if !errors.is_empty() {
@@ -571,12 +596,23 @@ fn uninstall_maka_unix_home(
     };
 
     let targets = extension_host::chromium_native_messaging_dirs(platform, home, linux_env);
-    let mut removed_any = false;
+    let mut to_remove = Vec::new();
     for target in targets {
         let manifest_path = target.hosts_dir.join(format!("{MAKA_HOST_NAME}.json"));
-        if remove_maka_manifest_if_present(&manifest_path)? {
-            removed_any = true;
+        if let Some(bytes) = read_existing_manifest(&manifest_path)? {
+            let recorded_path = extension_host::parse_maka_manifest_path(&bytes)?;
+            if !manifest_matches_executable(&recorded_path, executable) {
+                return Err(InstallError::Refused(
+                    "refusing to remove a changed manifest registration".to_owned(),
+                ));
+            }
+            to_remove.push(manifest_path);
         }
+    }
+    let mut removed_any = false;
+    for manifest_path in to_remove {
+        std::fs::remove_file(&manifest_path)?;
+        removed_any = true;
     }
 
     let dev_ids_path = maka_dev_ids_path(runtime_dir);
@@ -660,10 +696,6 @@ fn sync_maka_current_user(
             let existing_dev_ids = extension_host::parse_maka_manifest_dev_ids(bytes)?;
             all_dev_ids = merge_dev_id_lists(&all_dev_ids, &existing_dev_ids)?;
         }
-        if all_dev_ids != stored_ids {
-            save_registered_dev_ids(&runtime_dir, &all_dev_ids)?;
-        }
-
         let mut report = SyncReport::default();
         match extension_host::merge_maka_manifest(current.as_deref(), &executable, &all_dev_ids)? {
             None => report.unchanged_entries += 1,
@@ -677,21 +709,29 @@ fn sync_maka_current_user(
             .ok_or_else(|| InstallError::Refused("manifest path is not Unicode".to_owned()))?
             .to_owned();
         let mut errors = Vec::new();
+        let mut reg_succeeded = 0usize;
         for (_, key) in installed_prefixes {
             let entry = extension_host::RegistryEntry {
                 key: key.clone(),
                 value: manifest_str.clone(),
             };
             match registry::upsert_exact(&entry) {
-                Ok(true) => report.updated_entries += 1,
-                Ok(false) => report.unchanged_entries += 1,
+                Ok(true) => {
+                    report.updated_entries += 1;
+                    reg_succeeded += 1;
+                }
+                Ok(false) => {
+                    report.unchanged_entries += 1;
+                    reg_succeeded += 1;
+                }
                 Err(err) => errors.push(format!("{key}: {err}")),
             }
         }
+        if reg_succeeded > 0 && all_dev_ids != stored_ids {
+            save_registered_dev_ids(&runtime_dir, &all_dev_ids)?;
+        }
         if !errors.is_empty() {
-            if mode == SyncMode::Strict
-                || (report.updated_entries == 0 && report.unchanged_entries == 0)
-            {
+            if mode == SyncMode::Strict || reg_succeeded == 0 {
                 return Err(InstallError::Refused(errors.join("; ")));
             }
         }
@@ -757,7 +797,7 @@ pub(crate) fn uninstall_current_user() -> Result<(), InstallError> {
                 removed_any = true;
             }
         }
-        if remove_maka_manifest_if_present(&manifest_path)? {
+        if remove_maka_manifest_if_present(&manifest_path, &executable)? {
             removed_any = true;
         }
         let dev_ids_path = maka_dev_ids_path(&runtime_dir);
@@ -2317,12 +2357,14 @@ mod tests {
         let custom_chrome = home_path.join("chrome-home");
         let custom_xdg = home_path.join("xdg-home");
         let chrome_profile = custom_chrome.join("google-chrome");
-        let chromium_profile = custom_xdg.join("chromium");
+        let chromium_profile = custom_chrome.join("chromium");
+        let edge_profile = custom_xdg.join("microsoft-edge");
         std::fs::create_dir_all(&chrome_profile).unwrap();
         std::fs::create_dir_all(&chromium_profile).unwrap();
+        std::fs::create_dir_all(&edge_profile).unwrap();
 
-        // Corrupt chromium manifest with a foreign host to trigger partial failure.
-        let chromium_hosts = chromium_profile.join("NativeMessagingHosts");
+        // Corrupt edge manifest with a foreign host to trigger partial failure.
+        let chromium_hosts = edge_profile.join("NativeMessagingHosts");
         std::fs::create_dir_all(&chromium_hosts).unwrap();
         std::fs::write(
             chromium_hosts.join(format!("{MAKA_HOST_NAME}.json")),
@@ -2371,8 +2413,80 @@ mod tests {
             best_effort,
             SyncReport {
                 updated_entries: 0,
-                unchanged_entries: 1,
+                unchanged_entries: 2,
             }
         );
+    }
+
+    #[test]
+    fn uninstall_refuses_manifest_pointing_to_other_executable_and_failed_sync_does_not_persist_dev_id()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_dir = home_path.join(".maka-browser");
+        let chrome_profile = home_path.join("Library/Application Support/Google/Chrome");
+        let chrome_hosts = chrome_profile.join("NativeMessagingHosts");
+        std::fs::create_dir_all(&chrome_hosts).unwrap();
+
+        let exe_a = home_path.join("maka-a");
+        let exe_b = home_path.join("maka-b");
+        let dev = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        // I5: When the only browser manifest conflicts, dev ID must NOT be persisted.
+        let manifest_path = chrome_hosts.join(format!("{MAKA_HOST_NAME}.json"));
+        std::fs::write(
+            &manifest_path,
+            br#"{"name":"other.host","type":"stdio","path":"/bin/true"}"#,
+        )
+        .unwrap();
+        assert!(sync_maka_unix_home(
+            Platform::Macos,
+            &home_path,
+            &extension_host::LinuxConfigEnv::default(),
+            &runtime_dir,
+            &exe_a,
+            &[dev.to_owned()],
+            SyncMode::Strict,
+        )
+        .is_err());
+        assert!(
+            load_registered_dev_ids(&runtime_dir).unwrap().is_empty(),
+            "failed sync with zero successful targets must not persist dev ID"
+        );
+
+        // B5: Install with exe_a, then try to uninstall as exe_b -> must refuse and preserve manifest.
+        std::fs::remove_file(&manifest_path).unwrap();
+        sync_maka_unix_home(
+            Platform::Macos,
+            &home_path,
+            &extension_host::LinuxConfigEnv::default(),
+            &runtime_dir,
+            &exe_a,
+            &[dev.to_owned()],
+            SyncMode::Strict,
+        )
+        .unwrap();
+        assert!(uninstall_maka_unix_home(
+            Platform::Macos,
+            &home_path,
+            &extension_host::LinuxConfigEnv::default(),
+            &runtime_dir,
+            &exe_b,
+        )
+        .is_err());
+        assert!(
+            manifest_path.exists(),
+            "uninstall from a different executable must not delete another executable's manifest"
+        );
+        // Uninstalling as exe_a succeeds.
+        uninstall_maka_unix_home(
+            Platform::Macos,
+            &home_path,
+            &extension_host::LinuxConfigEnv::default(),
+            &runtime_dir,
+            &exe_a,
+        )
+        .unwrap();
+        assert!(!manifest_path.exists());
     }
 }
