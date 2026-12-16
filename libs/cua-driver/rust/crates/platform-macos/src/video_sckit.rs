@@ -142,8 +142,7 @@ impl VideoBackendFactory for SckitVideoBackendFactory {
 }
 
 pub struct SckitVideoBackend {
-    stream: SCStream,
-    _display: crate::confirm_pill::DisplayCapture,
+    stream: Arc<SCStream>,
     // SCStream's add_recording_output is non-owning — Apple's API requires
     // the SCRecordingOutput stay alive for the stream's lifetime, so we
     // keep it parked here. Dropping it before the finish callback aborts
@@ -177,6 +176,7 @@ impl SckitVideoBackend {
             }
         }
 
+        let guard = crate::confirm_pill::DisplayCapture::begin();
         let content = SCShareableContent::get()
             .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
         let displays = content.displays();
@@ -185,8 +185,7 @@ impl SckitVideoBackend {
             .next()
             .ok_or_else(|| anyhow::anyhow!("no displays available for ScreenCaptureKit"))?;
 
-        let guard = crate::confirm_pill::DisplayCapture::begin()?;
-        let filter = crate::capture::display_filter(&content, &display, &guard, None)?;
+        let filter = crate::capture::display_filter(&content, &display, guard.windows(), None)?;
 
         // Match the Swift recorder's pixel resolution + 30fps target. The
         // display's reported width/height are in pixels (already
@@ -217,13 +216,15 @@ impl SckitVideoBackend {
             )
                 })?;
 
-        let stream = SCStream::new(&filter, &config);
+        let stream = Arc::new(SCStream::new(&filter, &config));
         stream
             .add_recording_output(&recording)
             .map_err(|e| anyhow::anyhow!("SCStream::add_recording_output failed: {e}"))?;
         stream
             .start_capture()
             .map_err(|e| anyhow::anyhow!("SCStream::start_capture failed: {e}"))?;
+
+        guard.track(&stream, display.display_id(), filter.include_menu_bar());
 
         tracing::info!(
             target: "recording",
@@ -235,7 +236,6 @@ impl SckitVideoBackend {
 
         Ok(Self {
             stream,
-            _display: guard,
             _recording: recording,
             finish,
             output_path: output_path.to_path_buf(),

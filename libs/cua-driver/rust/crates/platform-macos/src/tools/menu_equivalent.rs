@@ -13,8 +13,8 @@
 use core_foundation::base::{CFRelease, CFTypeRef};
 
 use crate::ax::bindings::{
-    copy_bool_attr, copy_children, copy_element_attr, copy_number_attr, copy_string_attr,
-    AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
+    self as ax, copy_bool_attr, copy_children, copy_element_attr, copy_number_attr,
+    copy_string_attr, AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
 
 /// `kAXMenuItemModifier*` bits of `AXMenuItemCmdModifiers`.
@@ -91,7 +91,7 @@ pub(super) struct MenuMatch {
 /// Find the item in `pid`'s menu bar whose key equivalent is `combo`. An
 /// enabled match wins over a disabled one with the same equivalent. The
 /// Apple menu is skipped: its commands belong to the system.
-pub(crate) fn find(pid: i32, combo: &Combo) -> Option<MenuMatch> {
+pub(super) fn find(pid: i32, combo: &Combo) -> Option<MenuMatch> {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
@@ -118,34 +118,47 @@ pub(crate) fn find(pid: i32, combo: &Combo) -> Option<MenuMatch> {
     }
 }
 
-/// Try pressing an enabled menu bar item whose key equivalent matches combo.
-/// Returns true only when an enabled item was found and AXPress succeeded.
-pub(crate) fn try_press_enabled(pid: i32, combo: &Combo) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PressResult {
+    Pressed,
+    NotFound,
+    Unknown(i32),
+}
+
+impl PressResult {
+    pub(crate) fn from_ax(error: ax::AXError) -> Self {
+        match error {
+            ax::kAXErrorSuccess => Self::Pressed,
+            ax::kAXErrorActionUnsupported | ax::kAXErrorNotImplemented => Self::NotFound,
+            code => Self::Unknown(code),
+        }
+    }
+}
+
+pub(crate) fn try_press_enabled(pid: i32, combo: &Combo) -> PressResult {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
-            return false;
+            return PressResult::NotFound;
         }
         let _ = AXUIElementSetMessagingTimeout(app, 0.35);
         let bar = copy_element_attr(app, "AXMenuBar");
         CFRelease(app as CFTypeRef);
         let Some(bar) = bar else {
-            return false;
+            return PressResult::NotFound;
         };
         let mut budget = MAX_ITEMS;
-        let mut pressed = false;
+        let mut result = None;
         for (index, top) in semantic_items(bar).into_iter().enumerate() {
-            let title = copy_string_attr(top, "AXTitle").unwrap_or_default();
-            if !pressed && (index > 0 || title != "Apple") {
-                pressed = search_and_press(top, combo, &mut budget, 0);
+            if result.is_none()
+                && (index > 0 || copy_string_attr(top, "AXTitle").as_deref() != Some("Apple"))
+            {
+                result = search_and_press(top, combo, &mut budget, 0);
             }
             CFRelease(top as CFTypeRef);
-            if pressed {
-                break;
-            }
         }
         CFRelease(bar as CFTypeRef);
-        pressed
+        result.map_or(PressResult::NotFound, PressResult::from_ax)
     }
 }
 
@@ -154,10 +167,10 @@ unsafe fn search_and_press(
     combo: &Combo,
     budget: &mut usize,
     depth: usize,
-) -> bool {
-    let mut pressed = false;
+) -> Option<ax::AXError> {
+    let mut result = None;
     for item in semantic_items(parent) {
-        if pressed || *budget == 0 {
+        if result.is_some() || *budget == 0 {
             CFRelease(item as CFTypeRef);
             continue;
         }
@@ -166,19 +179,20 @@ unsafe fn search_and_press(
         let cmd_char = copy_string_attr(item, "AXMenuItemCmdChar").unwrap_or_default();
         if !cmd_char.is_empty() {
             let modifiers = copy_number_attr(item, "AXMenuItemCmdModifiers").unwrap_or(0.0) as i64;
-            if combo.matches(&cmd_char, modifiers) && copy_bool_attr(item, "AXEnabled") != Some(false) {
-                pressed = crate::ax::bindings::perform_action(item, "AXPress")
-                    == crate::ax::bindings::kAXErrorSuccess;
+            if combo.matches(&cmd_char, modifiers)
+                && copy_bool_attr(item, "AXEnabled") == Some(true)
+            {
+                result = Some(ax::perform_action(item, "AXPress"));
             }
         } else if depth < 2 {
             let title = copy_string_attr(item, "AXTitle").unwrap_or_default();
             if !title.is_empty() {
-                pressed = search_and_press(item, combo, budget, depth + 1);
+                result = search_and_press(item, combo, budget, depth + 1);
             }
         }
         CFRelease(item as CFTypeRef);
     }
-    pressed
+    result
 }
 
 /// The items under a menu bar item or submenu item (through the untitled

@@ -7,6 +7,7 @@ use super::{interactive::pointer_event_type, keyboard, pointer_toolkit, PointerP
 use crate::{
     ax::{bindings as ax, exact_target, main_thread::run_ax_mutation, snapshot::RetainedElement},
     capture::stream::{FrameGeometry, FrameTarget},
+    tools::menu_equivalent::{self, Combo, PressResult},
     windows::window_server_description,
 };
 use anyhow::{anyhow, ensure, Context, Result};
@@ -31,6 +32,36 @@ pub use cua_driver_core::interactive_input::TargetedDelivery;
 pub enum Route {
     Background(i32),
     Drive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("AXPress outcome unknown (AX error {0})")]
+pub struct UnknownOutcome(pub i32);
+
+#[derive(Debug, PartialEq, Eq)]
+enum CommandRoute {
+    Pressed,
+    Drive,
+    Keyboard,
+}
+
+fn background_command(
+    target: FrameTarget,
+    focused: Option<exact_target::AxWindowId>,
+    combo: Option<&Combo>,
+    press: impl FnOnce(&Combo) -> PressResult,
+) -> Result<CommandRoute, UnknownOutcome> {
+    // AXMenuBar acts on the application's focused window, even in the background.
+    if let FrameTarget::Window(id) = target {
+        if !focused.is_some_and(|w| w.is(id)) {
+            return Ok(CommandRoute::Drive);
+        }
+    }
+    match combo.map_or(PressResult::NotFound, press) {
+        PressResult::Pressed => Ok(CommandRoute::Pressed),
+        PressResult::NotFound => Ok(CommandRoute::Keyboard),
+        PressResult::Unknown(code) => Err(UnknownOutcome(code)),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,20 +332,27 @@ impl DesktopBatch<'_> {
         if has_command {
             if let Route::Background(pid) = self.route()? {
                 if crate::apps::frontmost_pid() != Some(pid) {
-                    let mod_strings: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
-                    if duration_ms.is_none() {
-                        if let Some(combo) =
-                            crate::tools::menu_equivalent::Combo::parse(&mod_strings, key)
-                        {
-                            if crate::tools::menu_equivalent::try_press_enabled(pid, &combo) {
-                                return self.check();
+                    let combo = if duration_ms.is_none() {
+                        let mods = names.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+                        Combo::parse(&mods, key)
+                    } else {
+                        None
+                    };
+                    match background_command(
+                        self.target,
+                        ax::focused_window_id_of_pid(pid),
+                        combo.as_ref(),
+                        |combo| menu_equivalent::try_press_enabled(pid, combo),
+                    )? {
+                        CommandRoute::Pressed => return self.check(),
+                        CommandRoute::Drive => self.drive()?,
+                        CommandRoute::Keyboard => {
+                            if self.requested != TargetedDelivery::Background
+                                && self.control.lock()?.len() == 0
+                            {
+                                self.drive()?;
                             }
                         }
-                    }
-                    if self.requested != TargetedDelivery::Background
-                        && self.control.lock()?.len() == 0
-                    {
-                        self.drive()?;
                     }
                 }
             }
@@ -555,5 +593,45 @@ impl DesktopBatch<'_> {
             }
         }
         self.check()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_close_drives_the_other_window_without_pressing_the_app_menu() {
+        let close = Combo::parse(&["cmd".into()], "w").unwrap();
+        for focused in [Some(exact_target::AxWindowId::window(11)), None] {
+            assert_eq!(
+                background_command(FrameTarget::Window(22), focused, Some(&close), |_| {
+                    panic!("cmd+w would close the focused window")
+                }),
+                Ok(CommandRoute::Drive)
+            );
+        }
+    }
+
+    #[test]
+    fn timed_out_menu_press_never_routes_to_the_keyboard() {
+        let close = Combo::parse(&["cmd".into()], "w").unwrap();
+        let route = |code| {
+            background_command(
+                FrameTarget::Window(11),
+                Some(exact_target::AxWindowId::window(11)),
+                Some(&close),
+                |_| PressResult::from_ax(code),
+            )
+        };
+        assert_eq!(
+            route(ax::kAXErrorCannotComplete),
+            Err(UnknownOutcome(-25204))
+        );
+        assert_eq!(
+            route(ax::kAXErrorActionUnsupported),
+            Ok(CommandRoute::Keyboard)
+        );
+        assert_eq!(route(ax::kAXErrorSuccess), Ok(CommandRoute::Pressed));
     }
 }

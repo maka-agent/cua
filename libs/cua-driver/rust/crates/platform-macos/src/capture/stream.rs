@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::{rounded_pixel_dim, window_capture_config, RgbaFrame};
+use crate::confirm_pill::{DisplayCapture, PillWindows};
 use crate::windows::{window_bounds_by_id, WindowBounds};
 use anyhow::{anyhow, ensure, Context, Result};
 use core_graphics::display::CGDisplay;
@@ -130,16 +131,67 @@ impl FrameSubscription {
     }
 }
 
+struct DisplayStream {
+    stream: Weak<SCStream>,
+    display_id: u32,
+    include_menu_bar: bool,
+}
+
+static DISPLAY_STREAMS: Mutex<Vec<DisplayStream>> = Mutex::new(Vec::new());
+
+impl DisplayCapture {
+    pub(crate) fn track(self, stream: &Arc<SCStream>, display_id: u32, include_menu_bar: bool) {
+        let mut streams = DISPLAY_STREAMS.lock().unwrap();
+        streams.retain(|entry| entry.stream.strong_count() > 0);
+        streams.push(DisplayStream {
+            stream: Arc::downgrade(stream),
+            display_id,
+            include_menu_bar,
+        });
+    }
+}
+
+pub(crate) fn refresh_display_filters(pills: PillWindows) -> Result<()> {
+    let mut streams = DISPLAY_STREAMS.lock().unwrap();
+    streams.retain(|entry| entry.stream.strong_count() > 0);
+    if streams.is_empty() {
+        return Ok(());
+    }
+    let content = SCShareableContent::get()?;
+    for entry in streams.iter() {
+        if let Some(stream) = entry.stream.upgrade() {
+            let filter = stream_filter(&content, entry.display_id, pills, entry.include_menu_bar)?;
+            stream.update_content_filter(&filter)?;
+        }
+    }
+    Ok(())
+}
+
+fn stream_filter(
+    content: &SCShareableContent,
+    id: u32,
+    pills: PillWindows,
+    include_menu_bar: bool,
+) -> Result<SCContentFilter> {
+    let display = content
+        .displays()
+        .into_iter()
+        .find(|d| d.display_id() == id)
+        .with_context(|| format!("display {id} unavailable"))?;
+    let mut filter = super::display_filter(content, &display, pills, None)?;
+    filter.set_include_menu_bar(include_menu_bar);
+    Ok(filter)
+}
+
 impl FrameTarget {
-    fn filter(self) -> Result<(SCContentFilter, Option<crate::confirm_pill::DisplayCapture>)> {
-        let content = SCShareableContent::get()?;
+    fn filter(self) -> Result<(SCContentFilter, Option<DisplayCapture>)> {
         match self {
             Self::Window(id) => {
                 ensure!(
                     !crate::confirm_pill::is_pill(id),
                     "private confirmation window"
                 );
-                let window = content
+                let window = SCShareableContent::get()?
                     .windows()
                     .into_iter()
                     .find(|w| w.window_id() == id)
@@ -147,14 +199,8 @@ impl FrameTarget {
                 Ok((SCContentFilter::create().with_window(&window).build(), None))
             }
             Self::Display(id) => {
-                let display = content
-                    .displays()
-                    .into_iter()
-                    .find(|d| d.display_id() == id)
-                    .with_context(|| format!("display {id} unavailable"))?;
-                let guard = crate::confirm_pill::DisplayCapture::begin()?;
-                let mut filter = super::display_filter(&content, &display, &guard, None)?;
-                filter.set_include_menu_bar(true);
+                let guard = DisplayCapture::begin();
+                let filter = stream_filter(&SCShareableContent::get()?, id, guard.windows(), true)?;
                 Ok((filter, Some(guard)))
             }
         }
@@ -191,7 +237,7 @@ fn run(
     runtime: tokio::runtime::Handle,
 ) -> Result<()> {
     super::refuse_without_direct_capture_consent()?;
-    let (filter, _guard) = target.filter()?;
+    let (filter, guard) = target.filter()?;
     let mut size = dimensions(&target.bounds()?)?;
     let config = |(w, h)| {
         window_capture_config(w, h, None)
@@ -219,6 +265,10 @@ fn run(
         )
         .context("cannot attach screen output")?;
     stream.start_capture()?;
+    let stream = Arc::new(stream);
+    if let (Some(guard), FrameTarget::Display(id)) = (guard, target) {
+        guard.track(&stream, id, filter.include_menu_bar());
+    }
     let mut gate = FrameGate::default();
     let result = runtime.block_on(async {
         loop {

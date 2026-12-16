@@ -1172,12 +1172,13 @@ pub fn screenshot_window(window_id: u32) -> anyhow::Result<(String, u32, u32)> {
 /// Returns raw PNG bytes or an error.
 pub fn screenshot_display_bytes() -> anyhow::Result<Vec<u8>> {
     refuse_without_direct_capture_consent()?;
-    let capture_guard = crate::confirm_pill::DisplayCapture::begin()?;
-    if capture_guard.window_id().is_some() {
+    let guard = crate::confirm_pill::DisplayCapture::begin();
+    let pills = guard.windows();
+    if !pills.is_empty() {
         return run_native_capture_worker(
             display_capture_gate(),
             DISPLAY_CAPTURE_NATIVE_TIMEOUT,
-            || screenshot_main_display_sck(None),
+            move || screenshot_main_display_sck(None, pills),
         );
     }
     screenshot_display_shell()
@@ -1263,16 +1264,17 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
 )> {
     use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
     refuse_without_direct_capture_consent()?;
-    let guard = crate::confirm_pill::DisplayCapture::begin()?;
     capture_excluding_overlays(&OverlayExcluder, |overlay| {
+        let guard = crate::confirm_pill::DisplayCapture::begin();
+        let pills = guard.windows();
         let target = overlay.copied();
         match run_native_capture_worker(
             display_capture_gate(),
             DISPLAY_CAPTURE_NATIVE_TIMEOUT,
-            move || screenshot_main_display_sck(target),
+            move || screenshot_main_display_sck(target, pills),
         ) {
             Ok(bytes) => Ok((bytes, ResidualCheck::Clean)),
-            Err(error) if guard.window_id().is_some() => Err(error),
+            Err(error) if !pills.is_empty() => Err(error),
             Err(error) if target.is_none() => {
                 tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
                 Ok((screenshot_display_shell()?, ResidualCheck::Clean))
@@ -1300,16 +1302,16 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
 pub(crate) fn display_filter(
     content: &screencapturekit::prelude::SCShareableContent,
     display: &screencapturekit::prelude::SCDisplay,
-    guard: &crate::confirm_pill::DisplayCapture,
+    pills: crate::confirm_pill::PillWindows,
     overlay: Option<u32>,
 ) -> anyhow::Result<screencapturekit::prelude::SCContentFilter> {
     use screencapturekit::prelude::SCContentFilter;
 
     let mut excluded = Vec::new();
     let windows;
-    if overlay.is_some() || guard.window_id().is_some() {
+    if overlay.is_some() || !pills.is_empty() {
         windows = content.windows();
-        for id in [overlay, guard.window_id()].into_iter().flatten() {
+        for id in overlay.into_iter().chain(pills.excluded_window_ids()) {
             excluded.push(
                 windows
                     .iter()
@@ -1335,12 +1337,12 @@ pub(crate) fn display_filter(
 /// for the life of the process.
 fn screenshot_main_display_sck(
     target: Option<crate::cursor::overlay::OverlayCaptureTarget>,
+    pills: crate::confirm_pill::PillWindows,
 ) -> anyhow::Result<Vec<u8>> {
     use core_graphics::display::CGMainDisplayID;
     use screencapturekit::prelude::{SCShareableContent, SCStreamConfiguration};
     use screencapturekit::screenshot_manager::SCScreenshotManager;
 
-    let guard = crate::confirm_pill::DisplayCapture::begin()?;
     let content = SCShareableContent::get()
         .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
     let main_display_id = unsafe { CGMainDisplayID() };
@@ -1355,7 +1357,7 @@ fn screenshot_main_display_sck(
         .ok_or_else(|| {
             anyhow::anyhow!("ScreenCaptureKit does not list the main display {main_display_id}")
         })?;
-    let mut filter = display_filter(&content, &display, &guard, target.map(|t| t.window_id))?;
+    let mut filter = display_filter(&content, &display, pills, target.map(|t| t.window_id))?;
     // `screencapture` includes the menu bar; keep the same image.
     filter.set_include_menu_bar(true);
 
@@ -1400,16 +1402,14 @@ pub fn capture_probe_frame() -> bool {
     use screencapturekit::prelude::{SCShareableContent, SCStreamConfiguration};
     use screencapturekit::screenshot_manager::SCScreenshotManager;
 
+    let guard = crate::confirm_pill::DisplayCapture::begin();
     let Ok(content) = SCShareableContent::get() else {
         return false;
     };
     let Some(display) = content.displays().into_iter().next() else {
         return false;
     };
-    let Ok(guard) = crate::confirm_pill::DisplayCapture::begin() else {
-        return false;
-    };
-    let Ok(filter) = display_filter(&content, &display, &guard, None) else {
+    let Ok(filter) = display_filter(&content, &display, guard.windows(), None) else {
         return false;
     };
     let config = SCStreamConfiguration::new()

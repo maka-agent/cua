@@ -14,10 +14,10 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, RwLock, RwLockReadGuard,
     },
 };
-use tokio::sync::{oneshot, RwLock, RwLockReadGuard};
+use tokio::sync::oneshot;
 
 pub struct ConfirmPrompt {
     pub title: String,
@@ -51,22 +51,65 @@ thread_local! {
     static VISIBLE: RefCell<Option<Visible>> = const { RefCell::new(None) };
 }
 
-// ScreenCaptureKit can capture sharingNone windows. A display filter built
-// before the panel exists cannot exclude a future window, even in a live stream.
-static WINDOW: RwLock<Option<u32>> = RwLock::const_new(None);
-
-pub(crate) fn is_pill(id: u32) -> bool {
-    WINDOW.try_read().is_ok_and(|window| *window == Some(id))
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct PillWindows {
+    local: Option<u32>,
+    external: Option<u32>,
 }
 
-pub(crate) struct DisplayCapture(RwLockReadGuard<'static, Option<u32>>);
-
-impl DisplayCapture {
-    pub(crate) fn begin() -> anyhow::Result<Self> {
-        Ok(Self(WINDOW.try_read()?))
+impl PillWindows {
+    pub(crate) fn excluded_window_ids(self) -> impl Iterator<Item = u32> {
+        self.local
+            .into_iter()
+            .chain(self.external.filter(|id| Some(*id) != self.local))
     }
 
-    pub(crate) fn window_id(&self) -> Option<u32> {
+    pub(crate) fn is_empty(self) -> bool {
+        self.local.is_none() && self.external.is_none()
+    }
+
+    fn replace(&mut self, next: Self) -> anyhow::Result<()> {
+        if *self != next {
+            crate::capture::stream::refresh_display_filters(next)?;
+            *self = next;
+        }
+        Ok(())
+    }
+}
+
+// ScreenCaptureKit can capture sharingNone windows. Hold a read guard through
+// one-shot capture or until the new stream is registered for filter updates.
+static WINDOWS: RwLock<PillWindows> = RwLock::new(PillWindows {
+    local: None,
+    external: None,
+});
+
+/// Waits for active display filters to update. Register before showing the helper panel.
+pub fn set_external_excluded_window(id: Option<u32>) -> anyhow::Result<()> {
+    let mut windows = WINDOWS.write().unwrap();
+    let next = PillWindows {
+        external: id,
+        ..*windows
+    };
+    windows.replace(next)
+}
+
+pub(crate) fn is_pill(id: u32) -> bool {
+    WINDOWS
+        .read()
+        .unwrap()
+        .excluded_window_ids()
+        .any(|w| w == id)
+}
+
+pub(crate) struct DisplayCapture(RwLockReadGuard<'static, PillWindows>);
+
+impl DisplayCapture {
+    pub(crate) fn begin() -> Self {
+        Self(WINDOWS.read().unwrap())
+    }
+
+    pub(crate) fn windows(&self) -> PillWindows {
         *self.0
     }
 }
@@ -80,7 +123,11 @@ fn on_main(work: impl FnOnce(MainThreadMarker) + Send + 'static) {
 }
 
 impl ConfirmPill {
-    /// Call on the AppKit main thread before starting display streams.
+    pub fn window_id() -> Option<u32> {
+        WINDOWS.read().unwrap().local
+    }
+
+    /// Call on the AppKit main thread.
     pub fn prepare() -> anyhow::Result<()> {
         let mtm = MainThreadMarker::new()
             .ok_or_else(|| anyhow::anyhow!("AppKit main thread required"))?;
@@ -91,10 +138,14 @@ impl ConfirmPill {
             let panel = new_panel(mtm);
             // SAFETY: a non-deferred NSPanel has a WindowServer number before ordering.
             let id = u32::try_from(unsafe { panel.windowNumber() })?;
-            let mut window = WINDOW.try_write().map_err(|_| {
-                anyhow::anyhow!("display capture already active without pill exclusion")
-            })?;
-            *window = Some(id);
+            let mut windows = WINDOWS
+                .try_write()
+                .map_err(|_| anyhow::anyhow!("display capture in progress"))?;
+            let next = PillWindows {
+                local: Some(id),
+                ..*windows
+            };
+            windows.replace(next)?;
             cell.set(panel).unwrap();
             Ok(())
         })
@@ -445,6 +496,23 @@ fn make_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_panel_is_excluded_until_unregistered() {
+        let ids = || {
+            DisplayCapture::begin()
+                .windows()
+                .excluded_window_ids()
+                .collect::<Vec<_>>()
+        };
+        set_external_excluded_window(Some(81234)).unwrap();
+        assert_eq!(ids(), [81234]);
+        assert!(is_pill(81234));
+        assert_eq!(ConfirmPill::window_id(), None);
+        set_external_excluded_window(None).unwrap();
+        assert!(ids().is_empty());
+        assert!(!is_pill(81234));
+    }
 
     #[test]
     fn anchors_use_quartz_points_and_respect_each_visible_frame() {
