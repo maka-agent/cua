@@ -13,7 +13,7 @@ use super::{
     extension_framing::{self, Direction, FrameError},
     extension_host::{
         AdapterRegistration, ExtensionInvocation, ExtensionOrigin, HostError, Platform,
-        MAKA_HOST_NAME,
+        MAKA_HOST_NAME, OFFICIAL_MAKA_EXTENSION_ID,
     },
     local_ipc::{
         self, ExtensionEndpointIdentity, IpcError, PublishedEndpoint, ValidatedExtensionEndpoint,
@@ -104,6 +104,14 @@ pub fn bootstrap_setup(arguments: &[std::ffi::OsString]) -> Option<ExitCode> {
     super::extension_install::bootstrap_setup(arguments)
 }
 
+/// Idempotently register or refresh the current executable path for the
+/// official Chrome Web Store Maka extension across installed Chromium browsers.
+pub fn sync_official_registration() -> Result<(), String> {
+    super::extension_install::sync_official_current_user()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Entrypoint called before CLI logging/async startup. Returns `Some(ExitCode)`
 /// when Chrome invoked this binary as a Native Messaging host.
 pub fn bootstrap_installed() -> Option<ExitCode> {
@@ -115,15 +123,36 @@ pub fn bootstrap_installed() -> Option<ExitCode> {
     if !first.starts_with("chrome-extension://") {
         return None;
     }
-    let config = match load_installed_config() {
-        Ok(Some(config)) => config,
-        Ok(None) => {
-            eprintln!("Maka extension host is not registered for this executable");
-            return Some(ExitCode::FAILURE);
+    let official_origin = format!("chrome-extension://{OFFICIAL_MAKA_EXTENSION_ID}/");
+    let config = if first == official_origin {
+        match local_ipc::current_user_runtime_directory()
+            .map_err(ProcessError::Ipc)
+            .and_then(|runtime_directory| {
+                let expected_extension = ExtensionOrigin::from_id(OFFICIAL_MAKA_EXTENSION_ID)?;
+                let registration = AdapterRegistration::maka(expected_extension.clone());
+                Ok(ExtensionProcessConfig {
+                    registration,
+                    expected_extension,
+                    runtime_directory,
+                })
+            }) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("Maka extension host failed to initialize official config: {error}");
+                return Some(ExitCode::FAILURE);
+            }
         }
-        Err(error) => {
-            eprintln!("Maka extension host failed to load config: {error}");
-            return Some(ExitCode::FAILURE);
+    } else {
+        match load_installed_config() {
+            Ok(Some(config)) => config,
+            Ok(None) => {
+                eprintln!("Maka extension host is not registered for this executable");
+                return Some(ExitCode::FAILURE);
+            }
+            Err(error) => {
+                eprintln!("Maka extension host failed to load config: {error}");
+                return Some(ExitCode::FAILURE);
+            }
         }
     };
     let platform = match std::env::consts::OS {
@@ -397,7 +426,6 @@ fn run_extension_host(
         Ok(())
     })
 }
-
 
 #[cfg(test)]
 mod tests {

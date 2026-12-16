@@ -13,6 +13,7 @@ use super::{
     extension_host::{
         self, AdapterRegistration, ExistingRegistration, ExtensionOrigin, HostError,
         InstalledHostConfig, Platform, RegistrationPlan, MAKA_HOST_NAME,
+        OFFICIAL_MAKA_EXTENSION_ID,
     },
     local_ipc::{self, CreatedInstallationFile, IpcError},
 };
@@ -296,6 +297,181 @@ fn ensure_no_alternate_registration(plan: &RegistrationPlan) -> Result<(), Insta
     Ok(())
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SyncReport {
+    pub(crate) updated_entries: usize,
+    pub(crate) unchanged_entries: usize,
+}
+
+fn read_existing_manifest(path: &Path) -> Result<Option<Vec<u8>>, InstallError> {
+    use std::io::Read;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(InstallError::Refused(
+            "refusing to read non-regular manifest entry".to_owned(),
+        ));
+    }
+    if meta.len() > 64 * 1024 {
+        return Err(InstallError::Refused(
+            "manifest exceeds 64 KiB budget".to_owned(),
+        ));
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.by_ref().take(64 * 1024 + 1).read_to_end(&mut buf)?;
+    if buf.len() > 64 * 1024 {
+        return Err(InstallError::Refused(
+            "manifest exceeds 64 KiB budget".to_owned(),
+        ));
+    }
+    Ok(Some(buf))
+}
+
+fn write_manifest_atomic(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| InstallError::Refused("manifest path has no parent".to_owned()))?;
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::symlink_metadata(parent)?.file_type().is_symlink() {
+        return Err(InstallError::Refused(
+            "refusing to write manifest inside symlinked directory".to_owned(),
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(InstallError::Refused(
+                "refusing to overwrite non-regular manifest entry".to_owned(),
+            ));
+        }
+    }
+    let tmp = parent.join(format!(".{}.{}.tmp", MAKA_HOST_NAME, std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn sync_official_unix_home(
+    platform: Platform,
+    home: &Path,
+    executable: &Path,
+) -> Result<SyncReport, InstallError> {
+    let targets = extension_host::chromium_native_messaging_dirs(platform, home);
+    let mut report = SyncReport::default();
+    let mut last_err: Option<InstallError> = None;
+    for target in targets {
+        if !target.always_create && !target.profile_root.is_dir() {
+            continue;
+        }
+        let manifest_path = target.hosts_dir.join(format!("{MAKA_HOST_NAME}.json"));
+        let current = if !target.hosts_dir.exists() {
+            None
+        } else {
+            match read_existing_manifest(&manifest_path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            }
+        };
+        match extension_host::merge_official_manifest(current.as_deref(), executable) {
+            Ok(None) => report.unchanged_entries += 1,
+            Ok(Some(json)) => match write_manifest_atomic(&manifest_path, json.as_bytes()) {
+                Ok(()) => report.updated_entries += 1,
+                Err(err) => last_err = Some(err),
+            },
+            Err(err) => last_err = Some(err.into()),
+        }
+    }
+    if report.updated_entries == 0 && report.unchanged_entries == 0 {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+    Ok(report)
+}
+
+pub(crate) fn sync_official_current_user() -> Result<SyncReport, InstallError> {
+    let executable = std::fs::canonicalize(std::env::current_exe()?)?;
+    #[cfg(target_os = "macos")]
+    {
+        let home = current_home()?;
+        sync_official_unix_home(Platform::Macos, &home, &executable)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let home = current_home()?;
+        sync_official_unix_home(Platform::Linux, &home, &executable)
+    }
+    #[cfg(windows)]
+    {
+        let dir = current_windows_manifest_directory()?;
+        let manifest_path = dir.join(format!("{MAKA_HOST_NAME}.json"));
+        let current = read_existing_manifest(&manifest_path)?;
+        let mut report = SyncReport::default();
+        match extension_host::merge_official_manifest(current.as_deref(), &executable)? {
+            None => report.unchanged_entries += 1,
+            Some(json) => {
+                write_manifest_atomic(&manifest_path, json.as_bytes())?;
+                report.updated_entries += 1;
+            }
+        }
+        let manifest_str = manifest_path
+            .to_str()
+            .ok_or_else(|| InstallError::Refused("manifest path is not Unicode".to_owned()))?
+            .to_owned();
+        for (prefix, key, always) in
+            extension_host::chromium_windows_registry_targets(MAKA_HOST_NAME)
+        {
+            if !always && !registry::prefix_exists(&prefix) {
+                continue;
+            }
+            let entry = extension_host::RegistryEntry {
+                key,
+                value: manifest_str.clone(),
+            };
+            if registry::upsert_exact(&entry)? {
+                report.updated_entries += 1;
+            } else {
+                report.unchanged_entries += 1;
+            }
+        }
+        Ok(report)
+    }
+}
+
 pub(crate) fn uninstall_current_user() -> Result<(), InstallError> {
     uninstall_selected_current_user(MAKA_HOST_NAME)
 }
@@ -451,6 +627,7 @@ fn export_extension(destination: &Path) -> Result<InstallReport, InstallError> {
 }
 
 enum SetupCommand {
+    InstallOfficial,
     Install(String),
     InstallChatgpt {
         extension_id: String,
@@ -474,6 +651,16 @@ fn setup_command(arguments: &[OsString]) -> Option<Result<SetupCommand, InstallE
             _ => Err(InstallError::Refused("use browser restore".into())),
         }),
         Some("install") => Some(match arguments {
+            [_, _] => Ok(SetupCommand::InstallOfficial),
+            [_, _, provider_flag, provider] if provider_flag == "--provider" => {
+                if provider == "maka" {
+                    Ok(SetupCommand::InstallOfficial)
+                } else if provider == "chatgpt" {
+                    Err(InstallError::Refused("chatgpt provider requires --extension-id <actual-extension-id>".to_owned()))
+                } else {
+                    Err(InstallError::Refused("browser provider must be maka or chatgpt".to_owned()))
+                }
+            }
             [_, _, provider_flag, provider, id_flag, id, mode]
                 if provider_flag == "--provider" && provider == "chatgpt"
                     && id_flag == "--extension-id" && mode == "--on-demand" => {
@@ -555,6 +742,12 @@ pub(crate) fn bootstrap_setup(arguments: &[OsString]) -> Option<ExitCode> {
         Ok(SetupCommand::Restore) => super::host_handoff::restore_current()
             .map(|()| "Restored the original browser host registration.".to_owned())
             .map_err(|error| InstallError::Refused(error.to_string())),
+        Ok(SetupCommand::InstallOfficial) => sync_official_current_user().map(|report| {
+            format!(
+                "Registered official Maka browser connector ({OFFICIAL_MAKA_EXTENSION_ID}): {} updated, {} unchanged.",
+                report.updated_entries, report.unchanged_entries,
+            )
+        }),
         Ok(SetupCommand::Install(id)) => install_current_user(&id).map(|report| {
             format!(
                 "Registered own browser connector: {} created, {} unchanged; install or enable the matching own extension in Chrome.",
@@ -742,6 +935,46 @@ mod registry {
         status(error)?;
         let key = OwnedKey(key);
         value(key.0)
+    }
+    pub(super) fn prefix_exists(prefix: &str) -> bool {
+        let wide: Vec<u16> = prefix.encode_utf16().chain(Some(0)).collect();
+        let mut key = std::ptr::null_mut();
+        let error =
+            unsafe { RegOpenKeyExW(CURRENT_USER, wide.as_ptr(), 0, 1 | SELECTED_VIEW, &mut key) };
+        if error == 0 {
+            let _guard = OwnedKey(key);
+            true
+        } else {
+            false
+        }
+    }
+    pub(super) fn upsert_exact(entry: &RegistryEntry) -> Result<bool, InstallError> {
+        let name = subkey(entry)?;
+        let mut key = std::ptr::null_mut();
+        status(unsafe {
+            RegCreateKeyExW(
+                CURRENT_USER,
+                name.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                1 | 2 | SELECTED_VIEW,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
+            )
+        })?;
+        let key = OwnedKey(key);
+        if value(key.0)?.as_deref() == Some(entry.value.as_str()) {
+            return Ok(false);
+        }
+        let wide: Vec<u16> = entry.value.encode_utf16().chain(Some(0)).collect();
+        let bytes = u32::try_from(wide.len() * 2)
+            .map_err(|_| InstallError::Refused("registry value is too large".to_owned()))?;
+        status(unsafe {
+            RegSetValueExW(key.0, std::ptr::null(), 0, 1, wide.as_ptr().cast(), bytes)
+        })?;
+        Ok(true)
     }
     pub(super) fn create_exact(entry: &RegistryEntry) -> Result<(), InstallError> {
         let name = subkey(entry)?;
@@ -1275,9 +1508,18 @@ mod tests {
 
     #[test]
     fn explicit_install_requires_actual_extension_id_and_no_extra_authority() {
-        assert!(setup_command(&["browser".into(), "install".into()])
-            .unwrap()
-            .is_err());
+        assert!(matches!(
+            setup_command(&["browser".into(), "install".into()]).unwrap(),
+            Ok(SetupCommand::InstallOfficial)
+        ));
+        assert!(setup_command(&[
+            "browser".into(),
+            "install".into(),
+            "--provider".into(),
+            "chatgpt".into(),
+        ])
+        .unwrap()
+        .is_err());
         assert!(setup_command(&[
             "browser".into(),
             "install".into(),
@@ -1555,5 +1797,96 @@ mod tests {
             present: false
         }])
         .is_ok());
+    }
+
+    #[test]
+    fn sync_official_unix_home_updates_installed_browsers_only_and_preserves_dev_id() {
+        let home_tmp = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(home_tmp.path()).unwrap();
+        let edge_root = home_path.as_path()
+            .join("Library/Application Support/Microsoft Edge");
+        let arc_root = home_path.as_path()
+            .join("Library/Application Support/Arc/User Data");
+        let brave_root = home_path.as_path()
+            .join("Library/Application Support/BraveSoftware/Brave-Browser");
+        std::fs::create_dir_all(&edge_root).unwrap();
+        std::fs::create_dir_all(&arc_root).unwrap();
+
+        let exe1 = Path::new("/Users/test/Downloads/Maka.app/Contents/MacOS/maka");
+        let exe2 = Path::new("/Applications/Maka.app/Contents/MacOS/maka");
+
+        // Pre-populate Chrome with a local unpacked dev extension ID.
+        let chrome_hosts = home_path.as_path()
+            .join("Library/Application Support/Google/Chrome/NativeMessagingHosts");
+        std::fs::create_dir_all(&chrome_hosts).unwrap();
+        let chrome_manifest = chrome_hosts.join(format!("{MAKA_HOST_NAME}.json"));
+        std::fs::write(
+            &chrome_manifest,
+            serde_json::json!({
+                "name": MAKA_HOST_NAME,
+                "description": "Maka browser connector",
+                "path": exe1.to_str().unwrap(),
+                "type": "stdio",
+                "allowed_origins": ["chrome-extension://fnfmlnagfkpoeadlbbojdeidoapkdihk/"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // First sync updates Chrome + Edge + Arc and does NOT create Brave directory.
+        let r1 = sync_official_unix_home(Platform::Macos, home_path.as_path(), exe1).unwrap();
+        assert_eq!(
+            r1,
+            SyncReport {
+                updated_entries: 3,
+                unchanged_entries: 0
+            }
+        );
+        assert!(
+            !brave_root.exists(),
+            "uninstalled browser directory must not be created"
+        );
+
+        let chrome_val: Value =
+            serde_json::from_slice(&std::fs::read(&chrome_manifest).unwrap()).unwrap();
+        assert_eq!(chrome_val["path"], exe1.to_str().unwrap());
+        assert_eq!(
+            chrome_val["allowed_origins"],
+            serde_json::json!([
+                format!("chrome-extension://{OFFICIAL_MAKA_EXTENSION_ID}/"),
+                "chrome-extension://fnfmlnagfkpoeadlbbojdeidoapkdihk/"
+            ])
+        );
+
+        // Second sync with same binary is a complete no-op.
+        let r2 = sync_official_unix_home(Platform::Macos, home_path.as_path(), exe1).unwrap();
+        assert_eq!(
+            r2,
+            SyncReport {
+                updated_entries: 0,
+                unchanged_entries: 3
+            }
+        );
+
+        // Moving Maka.app to /Applications updates path across all 3 installed browsers.
+        let r3 = sync_official_unix_home(Platform::Macos, home_path.as_path(), exe2).unwrap();
+        assert_eq!(
+            r3,
+            SyncReport {
+                updated_entries: 3,
+                unchanged_entries: 0
+            }
+        );
+        for hosts in [
+            &chrome_hosts,
+            &edge_root.join("NativeMessagingHosts"),
+            &arc_root.join("NativeMessagingHosts"),
+        ] {
+            let v: Value = serde_json::from_slice(
+                &std::fs::read(hosts.join(format!("{MAKA_HOST_NAME}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v["path"], exe2.to_str().unwrap());
+        }
     }
 }

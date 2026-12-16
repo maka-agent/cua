@@ -13,6 +13,8 @@ use std::{
 };
 
 pub(crate) const MAKA_HOST_NAME: &str = "org.apache.maka.browser_connector";
+/// Official Chrome Web Store extension ID for Maka Browser Connector.
+pub const OFFICIAL_MAKA_EXTENSION_ID: &str = "hpmobaogfkdhjgnhgollmjijdopkepni";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExtensionOrigin {
@@ -354,6 +356,131 @@ pub(crate) fn registration_plan(
     })
 }
 
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChromiumBrowserTarget {
+    pub(crate) profile_root: PathBuf,
+    pub(crate) hosts_dir: PathBuf,
+    pub(crate) always_create: bool,
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn chromium_native_messaging_dirs(
+    platform: Platform,
+    home: &Path,
+) -> Vec<ChromiumBrowserTarget> {
+    let entries: &[(&str, bool)] = match platform {
+        Platform::Macos => &[
+            ("Library/Application Support/Google/Chrome", true),
+            ("Library/Application Support/Google/Chrome Beta", false),
+            ("Library/Application Support/Google/Chrome Canary", false),
+            ("Library/Application Support/Chromium", false),
+            ("Library/Application Support/Microsoft Edge", false),
+            ("Library/Application Support/BraveSoftware/Brave-Browser", false),
+            ("Library/Application Support/Arc/User Data", false),
+            ("Library/Application Support/Vivaldi", false),
+            ("Library/Application Support/Dia/User Data", false),
+        ],
+        Platform::Linux => &[
+            (".config/google-chrome", true),
+            (".config/google-chrome-beta", false),
+            (".config/chromium", false),
+            (".config/microsoft-edge", false),
+            (".config/BraveSoftware/Brave-Browser", false),
+            (".config/vivaldi", false),
+        ],
+        Platform::Windows => &[],
+    };
+    entries
+        .iter()
+        .map(|(rel, always_create)| {
+            let profile_root = home.join(rel);
+            let hosts_dir = profile_root.join("NativeMessagingHosts");
+            ChromiumBrowserTarget {
+                profile_root,
+                hosts_dir,
+                always_create: *always_create,
+            }
+        })
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn chromium_windows_registry_targets(host_name: &str) -> Vec<(String, String, bool)> {
+    const PREFIXES: &[(&str, bool)] = &[
+        (r"Software\Google\Chrome", true),
+        (r"Software\Chromium", false),
+        (r"Software\Microsoft\Edge", false),
+        (r"Software\BraveSoftware\Brave-Browser", false),
+        (r"Software\Vivaldi", false),
+    ];
+    PREFIXES
+        .iter()
+        .map(|(prefix, always)| {
+            (
+                (*prefix).to_owned(),
+                format!(r"HKCU\{prefix}\NativeMessagingHosts\{host_name}"),
+                *always,
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn merge_official_manifest(
+    existing: Option<&[u8]>,
+    executable: &Path,
+) -> Result<Option<String>, HostError> {
+    let executable = absolute_unicode(executable)?;
+    let official_origin = ExtensionOrigin::from_id(OFFICIAL_MAKA_EXTENSION_ID)?.origin;
+    let mut origins = vec![official_origin];
+
+    let existing_value = if let Some(bytes) = existing {
+        let value: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|_| HostError::RegistrationConflict)?;
+        if value.get("name").and_then(serde_json::Value::as_str) != Some(MAKA_HOST_NAME)
+            || value.get("type").and_then(serde_json::Value::as_str) != Some("stdio")
+        {
+            return Err(HostError::RegistrationConflict);
+        }
+        if let Some(arr) = value
+            .get("allowed_origins")
+            .and_then(serde_json::Value::as_array)
+        {
+            for entry in arr {
+                let Some(origin) = entry.as_str() else {
+                    return Err(HostError::RegistrationConflict);
+                };
+                if let Some(id) = origin
+                    .strip_prefix("chrome-extension://")
+                    .and_then(|rest| rest.strip_suffix('/'))
+                {
+                    if ExtensionOrigin::from_id(id).is_ok() && !origins.iter().any(|o| o == origin)
+                    {
+                        origins.push(origin.to_owned());
+                    }
+                }
+            }
+        }
+        Some(value)
+    } else {
+        None
+    };
+
+    let manifest = ExtensionManifest {
+        name: MAKA_HOST_NAME.to_owned(),
+        description: "Maka browser connector".to_owned(),
+        path: executable.to_owned(),
+        kind: "stdio",
+        allowed_origins: origins,
+    };
+    let desired_value = serde_json::to_value(&manifest)?;
+    if existing_value.as_ref() == Some(&desired_value) {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string_pretty(&manifest)? + "
+"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +660,47 @@ mod tests {
             ),
             Err(HostError::MissingWindowsManifestDirectory)
         ));
+    }
+
+    #[test]
+    fn merge_official_manifest_updates_path_preserves_dev_origin_and_is_idempotent() {
+        let exe1 = Path::new("/Users/test/Downloads/Maka.app/Contents/MacOS/maka");
+        let exe2 = Path::new("/Applications/Maka.app/Contents/MacOS/maka");
+        let created = merge_official_manifest(None, exe1).unwrap().unwrap();
+        let val: serde_json::Value = serde_json::from_str(&created).unwrap();
+        assert_eq!(val["path"], exe1.to_str().unwrap());
+        assert_eq!(
+            val["allowed_origins"],
+            serde_json::json!([format!("chrome-extension://{OFFICIAL_MAKA_EXTENSION_ID}/")])
+        );
+        assert!(merge_official_manifest(Some(created.as_bytes()), exe1)
+            .unwrap()
+            .is_none());
+
+        let dev = serde_json::json!({
+            "name": MAKA_HOST_NAME,
+            "description": "Maka browser connector",
+            "path": exe1.to_str().unwrap(),
+            "type": "stdio",
+            "allowed_origins": ["chrome-extension://fnfmlnagfkpoeadlbbojdeidoapkdihk/"]
+        })
+        .to_string();
+        let merged = merge_official_manifest(Some(dev.as_bytes()), exe2)
+            .unwrap()
+            .unwrap();
+        let merged_val: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(merged_val["path"], exe2.to_str().unwrap());
+        assert_eq!(
+            merged_val["allowed_origins"],
+            serde_json::json!([
+                format!("chrome-extension://{OFFICIAL_MAKA_EXTENSION_ID}/"),
+                "chrome-extension://fnfmlnagfkpoeadlbbojdeidoapkdihk/"
+            ])
+        );
+        let foreign = br#"{"name":"other.host","type":"stdio","path":"/bin/true"}"#;
+        assert!(merge_official_manifest(Some(foreign), exe2).is_err());
+        let win_targets = chromium_windows_registry_targets(MAKA_HOST_NAME);
+        assert!(win_targets.len() >= 5);
+        assert!(win_targets[0].2);
     }
 }
