@@ -8,7 +8,7 @@
 //! and relays RPC + events until Chrome closes the native port.
 
 use super::{
-    extension_broker::{split_native_outgoing, ChunkReassembler, RelayState},
+    extension_broker::{split_native_outgoing, ChunkReassembler, RelayAction, RelayState},
     extension_catalog,
     extension_framing::{self, Direction, FrameError},
     extension_host::{
@@ -286,7 +286,8 @@ fn run_extension_host(
                     match msg.get("type").and_then(Value::as_str) {
                         Some("res") => {
                             if let Some(broker_id) = msg.get("id").and_then(Value::as_u64) {
-                                if let Some((client_id, client_req_id)) = relay.take_response(broker_id) {
+                                let ok = msg.get("error").is_none();
+                                if let Some((client_id, client_req_id)) = relay.take_response(broker_id, ok) {
                                     if let Some(tx) = clients.get(&client_id) {
                                         let mut out = msg;
                                         out["id"] = json!(client_req_id);
@@ -358,15 +359,27 @@ fn run_extension_host(
                             let method = message.get("method").and_then(Value::as_str);
                             let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
                             if let (Some(client_req_id), Some(method)) = (req_id, method) {
-                                let broker_id = relay.register_request(client_id, client_req_id, method, &params);
-                                let outbound = json!({
-                                    "type": "req",
-                                    "id": broker_id,
-                                    "method": method,
-                                    "params": params,
-                                });
-                                if chrome_out_tx.send(outbound).await.is_err() {
-                                    break;
+                                match relay.register_request(client_id, client_req_id, method, &params) {
+                                    RelayAction::LocalOk => {
+                                        if let Some(tx) = clients.get(&client_id) {
+                                            let _ = tx.try_send(json!({
+                                                "type": "res",
+                                                "id": client_req_id,
+                                                "result": { "ok": true },
+                                            }));
+                                        }
+                                    }
+                                    RelayAction::Forward(broker_id) => {
+                                        let outbound = json!({
+                                            "type": "req",
+                                            "id": broker_id,
+                                            "method": method,
+                                            "params": params,
+                                        });
+                                        if chrome_out_tx.send(outbound).await.is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }

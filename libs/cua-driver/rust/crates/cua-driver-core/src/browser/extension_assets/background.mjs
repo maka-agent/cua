@@ -221,8 +221,10 @@ export function createConnector(api = globalThis.chrome) {
       }
 
       case 'debugger.send': {
-        const { tabId, method: cdpMethod, params: cdpParams } = params;
-        const result = await api.debugger.sendCommand({ tabId }, cdpMethod, cdpParams ?? {});
+        const { tabId, sessionId, method: cdpMethod, params: cdpParams } = params;
+        const target =
+          typeof sessionId === 'string' && sessionId.length > 0 ? { tabId, sessionId } : { tabId };
+        const result = await api.debugger.sendCommand(target, cdpMethod, cdpParams ?? {});
         return { result: result ?? {} };
       }
 
@@ -314,7 +316,11 @@ export function createConnector(api = globalThis.chrome) {
   function registerListeners() {
     api.debugger?.onEvent?.addListener((source, method, params) => {
       if (typeof source?.tabId !== 'number') return;
-      sendEvent('debugger.event', { tabId: source.tabId, method, params: params ?? {} });
+      const payload = { tabId: source.tabId, method, params: params ?? {} };
+      if (typeof source.sessionId === 'string' && source.sessionId.length > 0) {
+        payload.sessionId = source.sessionId;
+      }
+      sendEvent('debugger.event', payload);
     });
     api.debugger?.onDetach?.addListener((source, reason) => {
       if (typeof source?.tabId !== 'number') return;

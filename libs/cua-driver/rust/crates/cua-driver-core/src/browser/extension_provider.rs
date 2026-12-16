@@ -92,8 +92,18 @@ pub struct ExtensionBrowserProvider {
     next_id: AtomicU64,
     closed: AtomicBool,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
-    cdp_routes: Arc<Mutex<HashMap<u64, mpsc::Sender<ExtensionCdpInbound>>>>,
+    cdp_routes: Arc<Mutex<HashMap<u64, (u64, mpsc::Sender<ExtensionCdpInbound>)>>>,
     events: broadcast::Sender<ExtensionProviderEvent>,
+    read_abort: tokio::task::AbortHandle,
+    write_abort: tokio::task::AbortHandle,
+}
+
+impl Drop for ExtensionBrowserProvider {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.read_abort.abort();
+        self.write_abort.abort();
+    }
 }
 
 impl ExtensionBrowserProvider {
@@ -107,135 +117,165 @@ impl ExtensionBrowserProvider {
         let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let cdp_routes: Arc<Mutex<HashMap<u64, mpsc::Sender<ExtensionCdpInbound>>>> =
+        let cdp_routes: Arc<Mutex<HashMap<u64, (u64, mpsc::Sender<ExtensionCdpInbound>)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
 
-        let provider = Arc::new(Self {
-            identity,
-            out_tx,
-            next_id: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
-            pending: pending.clone(),
-            cdp_routes: cdp_routes.clone(),
-            events: events.clone(),
-        });
-
-        let write_handle = tokio::spawn(async move {
-            while let Some(msg) = out_rx.recv().await {
-                if local_ipc::write_json(&mut writer, &msg).await.is_err() {
-                    break;
+        let provider = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
+            let write_handle = tokio::spawn(async move {
+                while let Some(msg) = out_rx.recv().await {
+                    if local_ipc::write_json(&mut writer, &msg).await.is_err() {
+                        break;
+                    }
                 }
-            }
-        });
-
-        let weak = Arc::downgrade(&provider);
-        tokio::spawn(async move {
-            let reason = loop {
-                match local_ipc::read_json(&mut reader).await {
-                    Ok(Some(msg)) => match msg.get("type").and_then(Value::as_str) {
-                        Some("res") => {
-                            if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                                if let Some(tx) = pending.lock().unwrap().remove(&id) {
-                                    let outcome = if let Some(err) =
-                                        msg.get("error").and_then(Value::as_str)
-                                    {
-                                        Err(err.to_owned())
-                                    } else {
-                                        Ok(msg.get("result").cloned().unwrap_or(Value::Null))
-                                    };
-                                    let _ = tx.send(outcome);
+            });
+            let write_abort = write_handle.abort_handle();
+            let write_abort_for_read = write_abort.clone();
+            let pending_for_read = pending.clone();
+            let cdp_routes_for_read = cdp_routes.clone();
+            let events_for_read = events.clone();
+            let weak = weak.clone();
+            let read_handle = tokio::spawn(async move {
+                let pending = pending_for_read;
+                let cdp_routes = cdp_routes_for_read;
+                let events = events_for_read;
+                let write_handle = write_abort_for_read;
+                let reason = loop {
+                    match local_ipc::read_json(&mut reader).await {
+                        Ok(Some(msg)) => match msg.get("type").and_then(Value::as_str) {
+                            Some("res") => {
+                                if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+                                    if let Some(tx) = pending.lock().unwrap().remove(&id) {
+                                        let outcome = if let Some(err) =
+                                            msg.get("error").and_then(Value::as_str)
+                                        {
+                                            Err(err.to_owned())
+                                        } else {
+                                            Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                                        };
+                                        let _ = tx.send(outcome);
+                                    }
                                 }
                             }
-                        }
-                        Some("event") => {
-                            let name = msg.get("event").and_then(Value::as_str).unwrap_or_default();
-                            let payload = msg.get("payload").cloned().unwrap_or(Value::Null);
-                            match name {
-                                "debugger.event" => {
-                                    if let (Some(tab_id), Some(method)) = (
-                                        payload.get("tabId").and_then(Value::as_u64),
-                                        payload.get("method").and_then(Value::as_str),
-                                    ) {
-                                        let route =
-                                            cdp_routes.lock().unwrap().get(&tab_id).cloned();
-                                        if let Some(tx) = route {
-                                            let params = payload
-                                                .get("params")
-                                                .cloned()
-                                                .unwrap_or_else(|| json!({}));
-                                            let _ = tx.try_send(
-                                                ExtensionCdpInbound::ChromeMessage(json!({
+                            Some("event") => {
+                                let name =
+                                    msg.get("event").and_then(Value::as_str).unwrap_or_default();
+                                let payload = msg.get("payload").cloned().unwrap_or(Value::Null);
+                                match name {
+                                    "debugger.event" => {
+                                        if let (Some(tab_id), Some(method)) = (
+                                            payload.get("tabId").and_then(Value::as_u64),
+                                            payload.get("method").and_then(Value::as_str),
+                                        ) {
+                                            let route = cdp_routes
+                                                .lock()
+                                                .unwrap()
+                                                .get(&tab_id)
+                                                .map(|(_, tx)| tx.clone());
+                                            if let Some(tx) = route {
+                                                let params = payload
+                                                    .get("params")
+                                                    .cloned()
+                                                    .unwrap_or_else(|| json!({}));
+                                                let mut chrome_msg = json!({
                                                     "method": method,
                                                     "params": params,
-                                                })),
+                                                });
+                                                if let Some(sid) =
+                                                    payload.get("sessionId").and_then(Value::as_str)
+                                                {
+                                                    chrome_msg["sessionId"] = json!(sid);
+                                                }
+                                                let _ = tx.try_send(
+                                                    ExtensionCdpInbound::ChromeMessage(chrome_msg),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    "debugger.detached" => {
+                                        if let Some(tab_id) =
+                                            payload.get("tabId").and_then(Value::as_u64)
+                                        {
+                                            let reason = payload
+                                                .get("reason")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("detached")
+                                                .to_owned();
+                                            if let Some((_, tx)) =
+                                                cdp_routes.lock().unwrap().remove(&tab_id)
+                                            {
+                                                let _ = tx.try_send(
+                                                    ExtensionCdpInbound::TransportFailure(format!(
+                                                        "debugger detached: {reason}"
+                                                    )),
+                                                );
+                                            }
+                                            let _ = events.send(
+                                                ExtensionProviderEvent::DebuggerDetached {
+                                                    tab_id,
+                                                    reason,
+                                                },
                                             );
                                         }
                                     }
-                                }
-                                "debugger.detached" => {
-                                    if let Some(tab_id) =
-                                        payload.get("tabId").and_then(Value::as_u64)
-                                    {
-                                        let reason = payload
-                                            .get("reason")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("detached")
-                                            .to_owned();
-                                        if let Some(tx) = cdp_routes.lock().unwrap().remove(&tab_id)
+                                    "tabs.removed" => {
+                                        if let Some(tab_id) =
+                                            payload.get("tabId").and_then(Value::as_u64)
                                         {
+                                            if let Some((_, tx)) =
+                                                cdp_routes.lock().unwrap().remove(&tab_id)
+                                            {
+                                                let _ = tx.try_send(
+                                                    ExtensionCdpInbound::TransportFailure(
+                                                        "tab closed".into(),
+                                                    ),
+                                                );
+                                            }
                                             let _ =
-                                                tx.try_send(ExtensionCdpInbound::TransportFailure(
-                                                    format!("debugger detached: {reason}"),
-                                                ));
+                                                events.send(ExtensionProviderEvent::TabRemoved {
+                                                    tab_id,
+                                                });
                                         }
-                                        let _ =
-                                            events.send(ExtensionProviderEvent::DebuggerDetached {
-                                                tab_id,
-                                                reason,
-                                            });
                                     }
-                                }
-                                "tabs.removed" => {
-                                    if let Some(tab_id) =
-                                        payload.get("tabId").and_then(Value::as_u64)
-                                    {
-                                        if let Some(tx) = cdp_routes.lock().unwrap().remove(&tab_id)
-                                        {
-                                            let _ =
-                                                tx.try_send(ExtensionCdpInbound::TransportFailure(
-                                                    "tab closed".into(),
-                                                ));
-                                        }
+                                    "downloads.changed" => {
                                         let _ = events
-                                            .send(ExtensionProviderEvent::TabRemoved { tab_id });
+                                            .send(ExtensionProviderEvent::DownloadChanged(payload));
                                     }
+                                    _ => {}
                                 }
-                                "downloads.changed" => {
-                                    let _ = events
-                                        .send(ExtensionProviderEvent::DownloadChanged(payload));
-                                }
-                                _ => {}
                             }
-                        }
-                        _ => {}
-                    },
-                    Ok(None) => break "extension disconnected".to_owned(),
-                    Err(e) => break format!("extension IPC error: {e}"),
-                }
-            };
+                            _ => {}
+                        },
+                        Ok(None) => break "extension disconnected".to_owned(),
+                        Err(e) => break format!("extension IPC error: {e}"),
+                    }
+                };
 
-            write_handle.abort();
-            if let Some(p) = weak.upgrade() {
-                p.closed.store(true, Ordering::SeqCst);
+                write_handle.abort();
+                if let Some(p) = weak.upgrade() {
+                    p.closed.store(true, Ordering::SeqCst);
+                }
+                for (_, tx) in pending.lock().unwrap().drain() {
+                    let _ = tx.send(Err(reason.clone()));
+                }
+                for (_, (_, tx)) in cdp_routes.lock().unwrap().drain() {
+                    let _ = tx.try_send(ExtensionCdpInbound::TransportFailure(reason.clone()));
+                }
+                let _ = events.send(ExtensionProviderEvent::Disconnected { reason });
+            });
+            let read_abort = read_handle.abort_handle();
+
+            Self {
+                identity,
+                out_tx,
+                next_id: AtomicU64::new(1),
+                closed: AtomicBool::new(false),
+                pending,
+                cdp_routes,
+                events,
+                read_abort,
+                write_abort,
             }
-            for (_, tx) in pending.lock().unwrap().drain() {
-                let _ = tx.send(Err(reason.clone()));
-            }
-            for (_, tx) in cdp_routes.lock().unwrap().drain() {
-                let _ = tx.try_send(ExtensionCdpInbound::TransportFailure(reason.clone()));
-            }
-            let _ = events.send(ExtensionProviderEvent::Disconnected { reason });
         });
 
         if let Err(err) = provider
@@ -341,6 +381,23 @@ impl ExtensionBrowserProvider {
         Ok(())
     }
 
+    async fn detach_cdp_if_current(&self, tab_id: u64, route_id: u64) {
+        let still_current = {
+            let mut routes = self.cdp_routes.lock().unwrap();
+            if routes.get(&tab_id).is_some_and(|(id, _)| *id == route_id) {
+                routes.remove(&tab_id);
+                true
+            } else {
+                false
+            }
+        };
+        if still_current {
+            let _ = self
+                .call("debugger.detach", json!({ "tabId": tab_id }))
+                .await;
+        }
+    }
+
     pub async fn list_downloads(
         &self,
     ) -> Result<Vec<ExtensionDownloadInfo>, ExtensionProviderError> {
@@ -359,10 +416,11 @@ impl ExtensionBrowserProvider {
         let (inbound_tx, inbound_rx) = mpsc::channel::<ExtensionCdpInbound>(256);
         let (close_tx, mut close_rx) = oneshot::channel::<()>();
 
+        let route_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.cdp_routes
             .lock()
             .unwrap()
-            .insert(tab_id, inbound_tx.clone());
+            .insert(tab_id, (route_id, inbound_tx.clone()));
 
         let provider = Arc::clone(self);
         tokio::spawn(async move {
@@ -374,16 +432,18 @@ impl ExtensionBrowserProvider {
                         let Some(dispatch) = cmd.into_dispatch_if_live() else { continue };
                         let inner_id = dispatch.message.get("id").and_then(Value::as_u64);
                         let method = dispatch.message.get("method").and_then(Value::as_str).map(str::to_owned);
+                        let session_id = dispatch.message.get("sessionId").and_then(Value::as_str).map(str::to_owned);
                         let params = dispatch.message.get("params").cloned().unwrap_or_else(|| json!({}));
                         let (Some(inner_id), Some(method)) = (inner_id, method) else { continue };
                         let prov = Arc::clone(&provider);
                         let in_tx = inbound_tx.clone();
                         tokio::spawn(async move {
+                            let mut send_params = json!({ "tabId": tab_id, "method": method, "params": params });
+                            if let Some(sid) = session_id {
+                                send_params["sessionId"] = json!(sid);
+                            }
                             let reply = match prov
-                                .call(
-                                    "debugger.send",
-                                    json!({ "tabId": tab_id, "method": method, "params": params }),
-                                )
+                                .call("debugger.send", send_params)
                                 .await
                             {
                                 Ok(val) => json!({
@@ -400,7 +460,7 @@ impl ExtensionBrowserProvider {
                     }
                 }
             }
-            let _ = provider.detach_cdp(tab_id).await;
+            provider.detach_cdp_if_current(tab_id, route_id).await;
         });
 
         Ok(Arc::new(CdpConnection::from_extension_channels(
@@ -588,5 +648,245 @@ mod tests {
         };
         assert!(err.to_string().contains("handshake failed"), "{err}");
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    }
+
+    #[tokio::test]
+    async fn drop_closes_ipc_socket_so_peer_sees_eof() {
+        let dir = tempfile::Builder::new()
+            .prefix("mc")
+            .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
+            .unwrap();
+        let runtime_dir = dir.path().join("r");
+        let gen_id = "33333333-3333-4333-8333-333333333333".to_owned();
+        let identity = ExtensionEndpointIdentity {
+            adapter: crate::browser::extension_host::MAKA_HOST_NAME.to_owned(),
+            extension_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            instance_id: "inst-drop".into(),
+            generation: gen_id.clone(),
+            capabilities: json!({ "protocol": 2 }),
+            host_pid: std::process::id(),
+        };
+        let mut published = PublishedEndpoint::publish(&runtime_dir, identity)
+            .await
+            .unwrap();
+        let desc_path = runtime_dir.join(format!("{gen_id}.json"));
+        let endpoint = ValidatedExtensionEndpoint::load(
+            &desc_path,
+            crate::browser::extension_host::MAKA_HOST_NAME,
+        )
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _peer) = published.accept().await.unwrap();
+            published.handshake(&mut stream).await.unwrap();
+            let req = local_ipc::read_json(&mut stream).await.unwrap().unwrap();
+            assert_eq!(req["method"], "ping");
+            let id = req["id"].as_u64().unwrap();
+            local_ipc::write_json(
+                &mut stream,
+                &json!({ "type": "res", "id": id, "result": { "ok": true, "protocol": 2 } }),
+            )
+            .await
+            .unwrap();
+            // After client drops provider, peer must promptly observe EOF.
+            let next =
+                tokio::time::timeout(Duration::from_secs(2), local_ipc::read_json(&mut stream))
+                    .await
+                    .expect("peer timed out waiting for EOF after provider drop")
+                    .unwrap();
+            assert!(
+                next.is_none(),
+                "expected EOF after provider drop, got {next:?}"
+            );
+        });
+
+        let provider = ExtensionBrowserProvider::connect(endpoint).await.unwrap();
+        drop(provider);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server task timed out")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rapid_reattach_does_not_detach_new_connection_and_forwards_session_id() {
+        let dir = tempfile::Builder::new()
+            .prefix("mc")
+            .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
+            .unwrap();
+        let runtime_dir = dir.path().join("r");
+        let gen_id = "44444444-4444-4444-8444-444444444444".to_owned();
+        let identity = ExtensionEndpointIdentity {
+            adapter: crate::browser::extension_host::MAKA_HOST_NAME.to_owned(),
+            extension_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            instance_id: "inst-reattach".into(),
+            generation: gen_id.clone(),
+            capabilities: json!({ "protocol": 2 }),
+            host_pid: std::process::id(),
+        };
+        let mut published = PublishedEndpoint::publish(&runtime_dir, identity)
+            .await
+            .unwrap();
+        let desc_path = runtime_dir.join(format!("{gen_id}.json"));
+        let endpoint = ValidatedExtensionEndpoint::load(
+            &desc_path,
+            crate::browser::extension_host::MAKA_HOST_NAME,
+        )
+        .unwrap();
+
+        let detach_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let detach_count_srv = Arc::clone(&detach_count);
+        let server = tokio::spawn(async move {
+            let (mut stream, _peer) = published.accept().await.unwrap();
+            published.handshake(&mut stream).await.unwrap();
+            while let Ok(Some(req)) = local_ipc::read_json(&mut stream).await {
+                let id = req["id"].as_u64().unwrap();
+                match req["method"].as_str().unwrap() {
+                    "ping" => {
+                        local_ipc::write_json(
+                            &mut stream,
+                            &json!({ "type": "res", "id": id, "result": { "ok": true, "protocol": 2 } }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "debugger.attach" => {
+                        local_ipc::write_json(
+                            &mut stream,
+                            &json!({ "type": "res", "id": id, "result": { "ok": true } }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "debugger.detach" => {
+                        detach_count_srv.fetch_add(1, Ordering::SeqCst);
+                        local_ipc::write_json(
+                            &mut stream,
+                            &json!({ "type": "res", "id": id, "result": { "ok": true } }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "debugger.send" => {
+                        let sid = req["params"]["sessionId"].as_str().map(str::to_owned);
+                        local_ipc::write_json(
+                            &mut stream,
+                            &json!({ "type": "res", "id": id, "result": { "result": { "sessionId": sid } } }),
+                        )
+                        .await
+                        .unwrap();
+                        local_ipc::write_json(
+                            &mut stream,
+                            &json!({
+                                "type": "event",
+                                "event": "debugger.event",
+                                "payload": {
+                                    "tabId": 7,
+                                    "sessionId": "child-1",
+                                    "method": "Page.frameNavigated",
+                                    "params": { "ok": true }
+                                }
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let provider = ExtensionBrowserProvider::connect(endpoint).await.unwrap();
+        let cdp1 = provider.attach_cdp(7).await.unwrap();
+        let cdp2 = provider.attach_cdp(7).await.unwrap();
+        let mut ev2 = cdp2.subscribe();
+        drop(cdp1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            detach_count.load(Ordering::SeqCst),
+            0,
+            "stale connection must not detach active re-attach"
+        );
+
+        let res = cdp2
+            .call(Some("child-1"), "Page.getFrameTree", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(res["sessionId"], "child-1");
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev.session_id.as_deref(), Some("child-1"));
+        assert_eq!(ev.method, "Page.frameNavigated");
+
+        drop(cdp2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            detach_count.load(Ordering::SeqCst),
+            1,
+            "last connection drop must detach once"
+        );
+        drop(provider);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    }
+
+    #[tokio::test]
+    async fn repeated_connect_and_drop_reclaims_slots_past_32() {
+        let dir = tempfile::Builder::new()
+            .prefix("mc")
+            .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
+            .unwrap();
+        let runtime_dir = dir.path().join("r");
+        let gen_id = "55555555-5555-4555-8555-555555555555".to_owned();
+        let identity = ExtensionEndpointIdentity {
+            adapter: crate::browser::extension_host::MAKA_HOST_NAME.to_owned(),
+            extension_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            instance_id: "inst-reuse".into(),
+            generation: gen_id.clone(),
+            capabilities: json!({ "protocol": 2 }),
+            host_pid: std::process::id(),
+        };
+        let mut published = PublishedEndpoint::publish(&runtime_dir, identity)
+            .await
+            .unwrap();
+        let desc_path = runtime_dir.join(format!("{gen_id}.json"));
+        let endpoint = ValidatedExtensionEndpoint::load(
+            &desc_path,
+            crate::browser::extension_host::MAKA_HOST_NAME,
+        )
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..40 {
+                let (mut stream, _peer) = published.accept().await.unwrap();
+                published.handshake(&mut stream).await.unwrap();
+                let req = local_ipc::read_json(&mut stream).await.unwrap().unwrap();
+                let id = req["id"].as_u64().unwrap();
+                local_ipc::write_json(
+                    &mut stream,
+                    &json!({ "type": "res", "id": id, "result": { "ok": true, "protocol": 2 } }),
+                )
+                .await
+                .unwrap();
+                let eof =
+                    tokio::time::timeout(Duration::from_secs(2), local_ipc::read_json(&mut stream))
+                        .await
+                        .expect("expected prompt EOF on drop")
+                        .unwrap();
+                assert!(eof.is_none());
+            }
+        });
+
+        for _ in 0..40 {
+            let provider = ExtensionBrowserProvider::connect(endpoint.clone())
+                .await
+                .unwrap();
+            drop(provider);
+        }
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

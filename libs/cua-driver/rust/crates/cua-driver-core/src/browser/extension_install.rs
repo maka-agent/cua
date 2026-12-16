@@ -413,8 +413,8 @@ fn export_extension(destination: &Path) -> Result<InstallReport, InstallError> {
     for (name, body) in assets::EXTENSION_ASSETS {
         let path = destination.join(name);
         match existing(&path)? {
-            None => missing.push((path, body.as_bytes())),
-            Some(bytes) if bytes == body.as_bytes() => unchanged += 1,
+            None => missing.push((path, *body)),
+            Some(bytes) if bytes.as_slice() == *body => unchanged += 1,
             Some(_) => {
                 return Err(InstallError::Refused(
                     "refusing to overwrite changed extension source".to_owned(),
@@ -1314,13 +1314,39 @@ mod tests {
                 .iter()
                 .find_map(|(path, body)| (*path == name).then_some(*body))
         };
-        let manifest: Value = serde_json::from_str(find("manifest.json").unwrap()).unwrap();
+        let manifest: Value = serde_json::from_slice(find("manifest.json").unwrap()).unwrap();
+        assert!(
+            manifest["description"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty()),
+            "manifest must include a non-empty description for store submission"
+        );
+        assert!(
+            manifest.get("key").is_none(),
+            "manifest must not embed a fixed extension key for store submission"
+        );
+        for field in [&manifest["icons"], &manifest["action"]["default_icon"]] {
+            let map = field.as_object().expect("manifest icon map must exist");
+            for size in ["16", "32", "48", "128"] {
+                let icon_name = map
+                    .get(size)
+                    .and_then(Value::as_str)
+                    .expect("manifest must declare standard icon sizes");
+                let bytes =
+                    find(icon_name).unwrap_or_else(|| panic!("missing exported icon {icon_name}"));
+                assert!(
+                    bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                    "exported icon {icon_name} must be a PNG"
+                );
+            }
+        }
         let worker = manifest["background"]["service_worker"].as_str().unwrap();
         assert!(find(worker).is_some(), "manifest worker must be exported");
-        for (name, source) in assets::EXTENSION_ASSETS {
+        for (name, raw) in assets::EXTENSION_ASSETS {
             if !name.ends_with(".mjs") {
                 continue;
             }
+            let source = std::str::from_utf8(raw).expect("extension module must be utf-8");
             for line in source.lines() {
                 for quote in ["'", "\""] {
                     let marker = format!("from {quote}./");

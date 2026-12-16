@@ -141,3 +141,79 @@ test('tabs.create defaults to background, mutes until user activates, and applie
   await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(updates[1], { id: 42, patch: { muted: false } });
 });
+
+test('debugger.send and debugger.onEvent preserve child sessionId for OOPIF frames', async () => {
+  const sentToHost = [];
+  const sendCommandCalls = [];
+  let messageListener = null;
+  let debuggerEventListener = null;
+
+  const port = {
+    onMessage: { addListener: (fn) => { messageListener = fn; } },
+    onDisconnect: { addListener: () => {} },
+    postMessage: (msg) => sentToHost.push(msg),
+    disconnect: () => {},
+  };
+
+  const api = {
+    runtime: {
+      id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      getManifest: () => ({ version: '0.1.0' }),
+      connectNative: () => port,
+    },
+    action: {
+      onClicked: { addListener: () => {} },
+      setBadgeText: () => {},
+      setBadgeBackgroundColor: () => {},
+    },
+    debugger: {
+      attach: async () => {},
+      detach: async () => {},
+      sendCommand: async (target, method, params) => {
+        sendCommandCalls.push({ target, method, params });
+        return { ok: true };
+      },
+      onEvent: { addListener: (fn) => { debuggerEventListener = fn; } },
+      onDetach: { addListener: () => {} },
+    },
+    tabs: {
+      query: async () => [],
+      onRemoved: { addListener: () => {} },
+      onActivated: { addListener: () => {} },
+    },
+    downloads: { onChanged: { addListener: () => {} } },
+  };
+
+  const connector = createConnector(api);
+  connector.registerListeners();
+  connector.connect();
+
+  await messageListener({
+    type: 'req',
+    id: 42,
+    method: 'debugger.send',
+    params: {
+      tabId: 7,
+      sessionId: 'child-session-1',
+      method: 'Page.getFrameTree',
+      params: {},
+    },
+  });
+
+  assert.equal(sendCommandCalls.length, 1);
+  assert.deepEqual(sendCommandCalls[0].target, { tabId: 7, sessionId: 'child-session-1' });
+  assert.equal(sendCommandCalls[0].method, 'Page.getFrameTree');
+
+  debuggerEventListener(
+    { tabId: 7, sessionId: 'child-session-1' },
+    'DOM.documentUpdated',
+    { rev: 1 },
+  );
+  const forwarded = sentToHost.find(
+    (m) => m.type === 'event' && m.event === 'debugger.event',
+  );
+  assert.ok(forwarded);
+  assert.equal(forwarded.payload.tabId, 7);
+  assert.equal(forwarded.payload.sessionId, 'child-session-1');
+  assert.equal(forwarded.payload.method, 'DOM.documentUpdated');
+});

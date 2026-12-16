@@ -155,11 +155,17 @@ impl ChunkReassembler {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelayAction {
+    Forward(u64),
+    LocalOk,
+}
+
 /// Pure routing state shared by the extension-host event loop and unit tests.
 #[derive(Default)]
 pub(crate) struct RelayState {
     next_broker_id: u64,
-    pending: HashMap<u64, (u64, u64)>,
+    pending: HashMap<u64, (u64, u64, Option<u64>)>,
     attached_by_client: HashMap<u64, HashSet<u64>>,
 }
 
@@ -170,27 +176,49 @@ impl RelayState {
         client_req_id: u64,
         method: &str,
         params: &Value,
-    ) -> u64 {
-        self.next_broker_id += 1;
-        let broker_id = self.next_broker_id;
-        self.pending.insert(broker_id, (client_id, client_req_id));
+    ) -> RelayAction {
+        let mut attach_tab = None;
         if let Some(tab_id) = params.get("tabId").and_then(Value::as_u64) {
             if method == "debugger.attach" {
                 self.attached_by_client
                     .entry(client_id)
                     .or_default()
                     .insert(tab_id);
-            } else if method == "debugger.detach" || method == "tabs.close" {
+                attach_tab = Some(tab_id);
+            } else if method == "debugger.detach" {
+                if let Some(tabs) = self.attached_by_client.get_mut(&client_id) {
+                    tabs.remove(&tab_id);
+                }
+                if self
+                    .attached_by_client
+                    .values()
+                    .any(|other| other.contains(&tab_id))
+                {
+                    return RelayAction::LocalOk;
+                }
+            } else if method == "tabs.close" {
                 if let Some(tabs) = self.attached_by_client.get_mut(&client_id) {
                     tabs.remove(&tab_id);
                 }
             }
         }
-        broker_id
+        self.next_broker_id += 1;
+        let broker_id = self.next_broker_id;
+        self.pending
+            .insert(broker_id, (client_id, client_req_id, attach_tab));
+        RelayAction::Forward(broker_id)
     }
 
-    pub(crate) fn take_response(&mut self, broker_id: u64) -> Option<(u64, u64)> {
-        self.pending.remove(&broker_id)
+    pub(crate) fn take_response(&mut self, broker_id: u64, ok: bool) -> Option<(u64, u64)> {
+        let (client_id, client_req_id, attach_tab) = self.pending.remove(&broker_id)?;
+        if !ok {
+            if let Some(tab_id) = attach_tab {
+                if let Some(tabs) = self.attached_by_client.get_mut(&client_id) {
+                    tabs.remove(&tab_id);
+                }
+            }
+        }
+        Some((client_id, client_req_id))
     }
 
     pub(crate) fn observe_tab_detached(&mut self, tab_id: u64) {
@@ -202,7 +230,7 @@ impl RelayState {
     /// Removes a disconnected client and returns tab IDs that no remaining
     /// client has attached so the host can send best-effort debugger.detach.
     pub(crate) fn disconnect_client(&mut self, client_id: u64) -> Vec<u64> {
-        self.pending.retain(|_, (cid, _)| *cid != client_id);
+        self.pending.retain(|_, (cid, _, _)| *cid != client_id);
         let Some(owned) = self.attached_by_client.remove(&client_id) else {
             return Vec::new();
         };
@@ -249,5 +277,28 @@ mod tests {
         assert_eq!(detach, vec![10]);
         let detach2 = state.disconnect_client(2);
         assert_eq!(detach2, vec![20]);
+    }
+
+    #[test]
+    fn explicit_detach_is_suppressed_while_another_client_owns_tab() {
+        let mut state = RelayState::default();
+        assert!(matches!(
+            state.register_request(1, 1, "debugger.attach", &json!({ "tabId": 7 })),
+            RelayAction::Forward(_)
+        ));
+        assert!(matches!(
+            state.register_request(2, 1, "debugger.attach", &json!({ "tabId": 7 })),
+            RelayAction::Forward(_)
+        ));
+        // Client 1 detaches while client 2 still holds tab 7 -> stay attached in Chrome.
+        assert_eq!(
+            state.register_request(1, 2, "debugger.detach", &json!({ "tabId": 7 })),
+            RelayAction::LocalOk
+        );
+        // Once client 2 detaches as the last owner -> forward real debugger.detach.
+        assert!(matches!(
+            state.register_request(2, 2, "debugger.detach", &json!({ "tabId": 7 })),
+            RelayAction::Forward(_)
+        ));
     }
 }
