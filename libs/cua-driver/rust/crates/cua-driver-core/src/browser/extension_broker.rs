@@ -166,10 +166,28 @@ pub(crate) enum RelayAction {
 pub(crate) struct RelayState {
     next_broker_id: u64,
     pending: HashMap<u64, (u64, u64, Option<u64>)>,
-    attached_by_client: HashMap<u64, HashSet<u64>>,
+    attached_by_client: HashMap<u64, HashMap<u64, usize>>,
 }
 
 impl RelayState {
+    fn dec_attachment(&mut self, client_id: u64, tab_id: u64) {
+        if let Some(tabs) = self.attached_by_client.get_mut(&client_id) {
+            if let Some(count) = tabs.get_mut(&tab_id) {
+                if *count > 1 {
+                    *count -= 1;
+                } else {
+                    tabs.remove(&tab_id);
+                }
+            }
+        }
+    }
+
+    fn any_attached(&self, tab_id: u64) -> bool {
+        self.attached_by_client
+            .values()
+            .any(|tabs| tabs.contains_key(&tab_id))
+    }
+
     pub(crate) fn register_request(
         &mut self,
         client_id: u64,
@@ -180,20 +198,16 @@ impl RelayState {
         let mut attach_tab = None;
         if let Some(tab_id) = params.get("tabId").and_then(Value::as_u64) {
             if method == "debugger.attach" {
-                self.attached_by_client
+                *self
+                    .attached_by_client
                     .entry(client_id)
                     .or_default()
-                    .insert(tab_id);
+                    .entry(tab_id)
+                    .or_insert(0) += 1;
                 attach_tab = Some(tab_id);
             } else if method == "debugger.detach" {
-                if let Some(tabs) = self.attached_by_client.get_mut(&client_id) {
-                    tabs.remove(&tab_id);
-                }
-                if self
-                    .attached_by_client
-                    .values()
-                    .any(|other| other.contains(&tab_id))
-                {
+                self.dec_attachment(client_id, tab_id);
+                if self.any_attached(tab_id) {
                     return RelayAction::LocalOk;
                 }
             } else if method == "tabs.close" {
@@ -213,9 +227,7 @@ impl RelayState {
         let (client_id, client_req_id, attach_tab) = self.pending.remove(&broker_id)?;
         if !ok {
             if let Some(tab_id) = attach_tab {
-                if let Some(tabs) = self.attached_by_client.get_mut(&client_id) {
-                    tabs.remove(&tab_id);
-                }
+                self.dec_attachment(client_id, tab_id);
             }
         }
         Some((client_id, client_req_id))
@@ -235,13 +247,8 @@ impl RelayState {
             return Vec::new();
         };
         owned
-            .into_iter()
-            .filter(|tab_id| {
-                !self
-                    .attached_by_client
-                    .values()
-                    .any(|other| other.contains(tab_id))
-            })
+            .into_keys()
+            .filter(|tab_id| !self.any_attached(*tab_id))
             .collect()
     }
 }
@@ -298,6 +305,27 @@ mod tests {
         // Once client 2 detaches as the last owner -> forward real debugger.detach.
         assert!(matches!(
             state.register_request(2, 2, "debugger.detach", &json!({ "tabId": 7 })),
+            RelayAction::Forward(_)
+        ));
+    }
+
+    #[test]
+    fn same_client_overlapping_attach_suppresses_stale_detach() {
+        let mut state = RelayState::default();
+        assert!(matches!(
+            state.register_request(1, 1, "debugger.attach", &json!({ "tabId": 7 })),
+            RelayAction::Forward(_)
+        ));
+        assert!(matches!(
+            state.register_request(1, 2, "debugger.attach", &json!({ "tabId": 7 })),
+            RelayAction::Forward(_)
+        ));
+        assert_eq!(
+            state.register_request(1, 3, "debugger.detach", &json!({ "tabId": 7 })),
+            RelayAction::LocalOk
+        );
+        assert!(matches!(
+            state.register_request(1, 4, "debugger.detach", &json!({ "tabId": 7 })),
             RelayAction::Forward(_)
         ));
     }

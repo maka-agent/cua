@@ -410,17 +410,28 @@ impl ExtensionBrowserProvider {
         self: &Arc<Self>,
         tab_id: u64,
     ) -> Result<Arc<CdpConnection>, ExtensionProviderError> {
-        self.call("debugger.attach", json!({ "tabId": tab_id }))
-            .await?;
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<ExtensionCdpCommand>(128);
         let (inbound_tx, inbound_rx) = mpsc::channel::<ExtensionCdpInbound>(256);
         let (close_tx, mut close_rx) = oneshot::channel::<()>();
 
+        // Claim route ownership before issuing the attach RPC so an in-flight
+        // stale connection cleanup cannot send debugger.detach for this tab.
         let route_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.cdp_routes
             .lock()
             .unwrap()
             .insert(tab_id, (route_id, inbound_tx.clone()));
+
+        if let Err(err) = self
+            .call("debugger.attach", json!({ "tabId": tab_id }))
+            .await
+        {
+            let mut routes = self.cdp_routes.lock().unwrap();
+            if routes.get(&tab_id).is_some_and(|(id, _)| *id == route_id) {
+                routes.remove(&tab_id);
+            }
+            return Err(err);
+        }
 
         let provider = Arc::clone(self);
         tokio::spawn(async move {
@@ -888,5 +899,128 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn drop_during_inflight_reattach_does_not_detach_new_connection() {
+        let dir = tempfile::Builder::new()
+            .prefix("mc")
+            .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
+            .unwrap();
+        let runtime_dir = dir.path().join("r");
+        let gen_id = "66666666-6666-4666-8666-666666666666".to_owned();
+        let identity = ExtensionEndpointIdentity {
+            adapter: crate::browser::extension_host::MAKA_HOST_NAME.to_owned(),
+            extension_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            instance_id: "inst-inflight".into(),
+            generation: gen_id.clone(),
+            capabilities: json!({ "protocol": 2 }),
+            host_pid: std::process::id(),
+        };
+        let mut published = PublishedEndpoint::publish(&runtime_dir, identity)
+            .await
+            .unwrap();
+        let desc_path = runtime_dir.join(format!("{gen_id}.json"));
+        let endpoint = ValidatedExtensionEndpoint::load(
+            &desc_path,
+            crate::browser::extension_host::MAKA_HOST_NAME,
+        )
+        .unwrap();
+
+        let (second_attach_seen_tx, second_attach_seen_rx) = oneshot::channel::<()>();
+        let (release_second_attach_tx, release_second_attach_rx) = oneshot::channel::<()>();
+        let detach_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let detach_count_srv = Arc::clone(&detach_count);
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _peer) = published.accept().await.unwrap();
+            published.handshake(&mut stream).await.unwrap();
+            let mut attach_n = 0usize;
+            let mut seen_tx = Some(second_attach_seen_tx);
+            let mut release_rx = Some(release_second_attach_rx);
+            while let Ok(Some(req)) = local_ipc::read_json(&mut stream).await {
+                let id = req["id"].as_u64().unwrap();
+                match req["method"].as_str().unwrap() {
+                    "ping" => {
+                        local_ipc::write_json(
+                            &mut stream,
+                            &json!({ "type": "res", "id": id, "result": { "ok": true, "protocol": 2 } }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "debugger.attach" => {
+                        attach_n += 1;
+                        if attach_n == 2 {
+                            if let Some(tx) = seen_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_rx.take() {
+                                let _ = rx.await;
+                            }
+                        }
+                        local_ipc::write_json(
+                            &mut stream,
+                            &json!({ "type": "res", "id": id, "result": { "ok": true } }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "debugger.detach" => {
+                        detach_count_srv.fetch_add(1, Ordering::SeqCst);
+                        local_ipc::write_json(
+                            &mut stream,
+                            &json!({ "type": "res", "id": id, "result": { "ok": true } }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    "debugger.send" => {
+                        local_ipc::write_json(
+                            &mut stream,
+                            &json!({ "type": "res", "id": id, "result": { "result": { "ok": true } } }),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let provider = ExtensionBrowserProvider::connect(endpoint).await.unwrap();
+        let cdp1 = provider.attach_cdp(7).await.unwrap();
+
+        // Start second attach and wait until server holds its reply in flight.
+        let p2 = Arc::clone(&provider);
+        let attach2 = tokio::spawn(async move { p2.attach_cdp(7).await });
+        tokio::time::timeout(Duration::from_secs(2), second_attach_seen_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Drop cdp1 while attach2 is still in flight; stale cleanup must not detach.
+        drop(cdp1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(detach_count.load(Ordering::SeqCst), 0);
+
+        let _ = release_second_attach_tx.send(());
+        let cdp2 = tokio::time::timeout(Duration::from_secs(2), attach2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let res = cdp2
+            .call(None, "Runtime.evaluate", json!({ "expression": "1" }))
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(detach_count.load(Ordering::SeqCst), 0);
+
+        drop(cdp2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(detach_count.load(Ordering::SeqCst), 1);
+        drop(provider);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
 }
