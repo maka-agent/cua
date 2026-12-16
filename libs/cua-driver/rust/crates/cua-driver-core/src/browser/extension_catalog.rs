@@ -253,6 +253,7 @@ impl InstalledCatalog {
 
     /// Route the literal extension origin; the registration parser still validates
     /// platform arguments. This neither authenticates Chrome nor approves input.
+    #[allow(dead_code)]
     pub(crate) fn origin(&self, origin: &str) -> Result<&Entry, CatalogError> {
         let matches = self
             .entries
@@ -656,7 +657,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinked_catalog_or_world_readable_selected_entry_is_rejected() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::{symlink, PermissionsExt};
         let fixture = Fixture::new();
         let maka = fixture.config(MAKA_HOST_NAME, 'a');
         fixture.slot(MAKA_HOST_NAME, &maka);

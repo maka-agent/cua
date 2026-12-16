@@ -1,20 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Maka Browser Connector",
-  "version": "0.0.9",
+  "version": "0.1.0",
   "minimum_chrome_version": "125",
   "permissions": [
     "debugger",
     "tabs",
-    "nativeMessaging",
     "tabGroups",
-    "declarativeNetRequestWithHostAccess",
     "downloads",
-    "history",
-    "scripting",
-    "webNavigation",
-    "storage",
-    "favicon"
+    "nativeMessaging"
   ],
   "background": {
     "service_worker": "background.mjs",
@@ -22,8 +16,5 @@
   },
   "action": {
     "default_title": "Connect Maka browser transport"
-  },
-  "host_permissions": [
-    "<all_urls>"
-  ]
+  }
 }

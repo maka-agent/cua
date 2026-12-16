@@ -3,7 +3,7 @@
 //! Same-user supervisor connections. A live connection holds one browser user;
 //! EOF releases it, including when a runtime crashes.
 
-use super::{HandoffError, storage};
+use super::{storage, HandoffError};
 use crate::browser::local_ipc::{self, EndpointAddress, LocalListener, LocalStream};
 use serde::{Deserialize, Serialize};
 use std::path::Path;

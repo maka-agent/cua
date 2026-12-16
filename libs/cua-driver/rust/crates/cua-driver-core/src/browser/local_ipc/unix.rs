@@ -66,6 +66,7 @@ pub(super) fn validate_directory(path: &Path) -> Result<(), IpcError> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(super) fn create_private_upload_directory(path: &Path) -> Result<(), IpcError> {
     if !path.is_absolute() {
         return Err(rejected("upload directory is not absolute"));
@@ -74,6 +75,7 @@ pub(super) fn create_private_upload_directory(path: &Path) -> Result<(), IpcErro
     secure_new_directory(path)?;
     validate_directory(path)
 }
+#[allow(dead_code)]
 pub(super) fn open_private_upload_directory(path: &Path) -> Result<File, IpcError> {
     validate_directory(path)?;
     OpenOptions::new()
@@ -83,6 +85,7 @@ pub(super) fn open_private_upload_directory(path: &Path) -> Result<File, IpcErro
         .map_err(Into::into)
 }
 
+#[allow(dead_code)]
 pub(super) fn open_upload_file_for_identity(path: &Path) -> Result<File, IpcError> {
     no_symlink_components(path)?;
     let file = OpenOptions::new()
@@ -95,6 +98,7 @@ pub(super) fn open_upload_file_for_identity(path: &Path) -> Result<File, IpcErro
     Ok(file)
 }
 
+#[allow(dead_code)]
 pub(super) fn upload_directory_native_path(file: &File, path: &Path) -> Result<PathBuf, IpcError> {
     file_identity(file)?;
     Ok(path.to_owned())

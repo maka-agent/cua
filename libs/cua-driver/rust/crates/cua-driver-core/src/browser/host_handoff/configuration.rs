@@ -152,19 +152,11 @@ impl ConfiguredHandoff {
         Ok(Some(Self { config, browser }))
     }
 
-    /// The caller must first admit this exact native process to its supervisor.
+    /// Legacy on-demand ChatGPT handoff was retired.
     pub fn bootstrap_native(&self) -> Result<Option<std::process::ExitCode>, HandoffError> {
-        crate::browser::extension_process::bootstrap_handoff(&self.config)
-            .map_err(|error| HandoffError::Configuration(error.to_string()))
-    }
-
-    pub(crate) fn selection(
-        &self,
-    ) -> Result<
-        crate::browser::extension_process::ExtensionAdapterSelection,
-        crate::browser::extension_process::ProcessError,
-    > {
-        crate::browser::extension_process::handoff_selection(&self.config)
+        Err(HandoffError::Configuration(
+            "on-demand ChatGPT handoff is no longer supported".into(),
+        ))
     }
 
     /// A live journal owns its snapshot; after return follow the current installer.
@@ -242,8 +234,8 @@ fn restore_directory(directory: &Path) -> Result<(), HandoffError> {
 
 /// Exact native admission receipts from the supported registration namespaces.
 /// Callers must compare each receipt's process-start identity with the live PID.
-pub fn recorded_native_hosts()
--> Result<Vec<(super::BrowserFamily, NativeHostReceipt)>, HandoffError> {
+pub fn recorded_native_hosts(
+) -> Result<Vec<(super::BrowserFamily, NativeHostReceipt)>, HandoffError> {
     let directory = crate::browser::local_ipc::current_user_runtime_directory()
         .map_err(|error| HandoffError::Configuration(error.to_string()))?;
     let mut hosts = Vec::new();

@@ -19,8 +19,8 @@
 //! live frame tree before any mutation.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use indexmap::IndexMap;
 use serde::Serialize;

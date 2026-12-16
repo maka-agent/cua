@@ -5,7 +5,7 @@
 //! The caller must retire the stream after an error. A failed write does not
 //! prove that Chrome did not receive the command; this codec never replays it.
 
-use serde::{Serialize, de::IgnoredAny};
+use serde::{de::IgnoredAny, Serialize};
 use std::{
     collections::TryReserveError,
     io::{self, Read, Write},
@@ -238,11 +238,9 @@ mod tests {
 
     #[test]
     fn clean_eof_differs_from_partial_headers() {
-        assert!(
-            read_frame(&mut Cursor::new([]), Direction::ChromeToHost)
-                .unwrap()
-                .is_none()
-        );
+        assert!(read_frame(&mut Cursor::new([]), Direction::ChromeToHost)
+            .unwrap()
+            .is_none());
         for received in 1..4 {
             let result = read_frame(&mut Cursor::new(vec![0; received]), Direction::ChromeToHost);
             assert!(
@@ -365,11 +363,9 @@ mod tests {
             read_frame(&mut reader, Direction::ChromeToHost).unwrap(),
             Some(b"[2]".to_vec())
         );
-        assert!(
-            read_frame(&mut reader, Direction::ChromeToHost)
-                .unwrap()
-                .is_none()
-        );
+        assert!(read_frame(&mut reader, Direction::ChromeToHost)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

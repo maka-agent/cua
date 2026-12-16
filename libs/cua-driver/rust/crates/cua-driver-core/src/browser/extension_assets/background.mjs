@@ -1,104 +1,319 @@
-import { ExtensionBrowserConnector } from './provider-connector.mjs';
-import { Reassembler, fragment, CHROME_FRAME_LIMIT } from './chunking.mjs';
-const EXTENSION_HOST = 'org.apache.maka.browser_connector';
-let port = null;
-let generation = null;
-const assembler = new Reassembler();
-const connector = new ExtensionBrowserConnector(chrome, {
-  emit: (event) => {
-    if (port && event.generation === generation) send(event, port);
-  },
-});
-function retire(current, error) {
-  if (port !== current) return;
-  if (error)
-    console.error(
-      'Maka connector transport ended:',
-      error instanceof Error ? error.message : String(error),
-    );
-  port = null;
-  generation = null;
-  assembler.reset(null);
-  // Keep old physical custody in the controller; reconnect never adopts/replays it.
-  void connector
-    .disconnect()
-    .catch((error) => console.error('Maka connector cleanup unknown:', String(error)));
-  try {
-    current.disconnect();
-  } catch {
-    /* The port may already have closed. */
-  }
+// SPDX-License-Identifier: MIT
+
+import { ChunkReassembler, splitOutgoing } from './chunking.mjs';
+
+export const NATIVE_HOST_NAME = 'org.apache.maka.browser_connector';
+const DEBUGGER_VERSION = '1.3';
+const MAKA_GROUP_TITLE = 'Maka';
+
+function errMessage(error) {
+  if (error instanceof Error) return error.message;
+  return String(error ?? 'unknown error');
 }
-function send(message, current = port) {
-  if (!current || port !== current) return;
-  try {
-    // Complete all fragments synchronously before emitting the next logical message.
-    for (const frame of fragment(
-      message,
-      { generation, owner: message.owner ?? 'transport', logicalId: message.id ?? '1' },
-      CHROME_FRAME_LIMIT,
-    ))
-      current.postMessage(frame);
-  } catch (error) {
-    retire(current, error);
-  }
+
+function serializeTab(tab, groupTitles) {
+  const groupTitle =
+    typeof tab.groupId === 'number' && tab.groupId >= 0
+      ? groupTitles.get(tab.groupId) ?? null
+      : null;
+  return {
+    id: tab.id,
+    windowId: tab.windowId ?? null,
+    url: tab.url || tab.pendingUrl || '',
+    title: tab.title ?? null,
+    active: Boolean(tab.active),
+    pinned: Boolean(tab.pinned),
+    groupTitle,
+  };
 }
-let connecting = false;
-async function connect() {
-  if (port || connecting) return;
-  connecting = true;
-  try {
-    let ready = await connector.initialize();
-    if (ready.cleanupConfirmed !== true)
-      ready = await connector.reconcileHeaders({ forceLive: true });
-    if (ready.cleanupConfirmed !== true) throw new Error('scoped-rule cleanup is not acknowledged');
-  } catch (error) {
-    console.error('Maka startup scoped-rule cleanup unknown:', String(error));
-    connecting = false;
-    return;
-  }
-  let current;
-  try {
-    current = chrome.runtime.connectNative(EXTENSION_HOST);
-  } catch (error) {
-    console.error('Maka extension host unavailable:', String(error));
-    connecting = false;
-    return;
-  }
-  port = current;
-  connecting = false;
-  current.onMessage.addListener((message) => {
-    if (port !== current) return;
+
+function serializeDownload(item) {
+  return {
+    id: item.id,
+    url: item.url ?? null,
+    finalUrl: item.finalUrl ?? null,
+    filename: item.filename ?? null,
+    mime: item.mime ?? null,
+    state: item.state ?? null,
+    error: item.error ?? null,
+    totalBytes: typeof item.totalBytes === 'number' ? item.totalBytes : null,
+    bytesReceived: typeof item.bytesReceived === 'number' ? item.bytesReceived : null,
+    startTime: item.startTime ?? null,
+    endTime: item.endTime ?? null,
+  };
+}
+
+export function createConnector(api = globalThis.chrome) {
+  let port = null;
+  const attachedTabs = new Set();
+  const reassembler = new ChunkReassembler();
+
+  function setBadge(connected) {
     try {
-      if (
-        message?.kind === 'bound' &&
-        message.protocol === 1 &&
-        typeof message.generation === 'string'
-      ) {
-        connector.bind(message.generation);
-        generation = message.generation;
-        assembler.reset(generation);
-        return;
+      if (!api?.action) return;
+      api.action.setBadgeText({ text: connected ? 'ON' : '' });
+      if (connected && api.action.setBadgeBackgroundColor) {
+        api.action.setBadgeBackgroundColor({ color: '#16a34a' });
       }
-      const request = assembler.accept(message);
-      if (!request) return;
-      if (request.method === 'closeOwner') assembler.closeOwner(request.owner);
-      connector.request(request).then(
-        (response) => {
-          if (port === current && response.generation === generation) send(response, current);
-        },
-        (error) => retire(current, error),
-      );
-    } catch (error) {
-      retire(current, error);
+    } catch {
+      // Badge is cosmetic only.
     }
-  });
-  current.onDisconnect.addListener(() => {
-    void chrome.runtime.lastError;
-    retire(current);
-  });
-  send(connector.hello(), current);
+  }
+
+  function post(message) {
+    if (!port) return;
+    try {
+      for (const frame of splitOutgoing(message)) {
+        port.postMessage(frame);
+      }
+    } catch {
+      // Port closed between check and post; onDisconnect handles cleanup.
+    }
+  }
+
+  function sendEvent(event, payload) {
+    post({ type: 'event', event, payload });
+  }
+
+  async function queryGroupTitles() {
+    const map = new Map();
+    if (!api.tabGroups?.query) return map;
+    try {
+      const groups = await api.tabGroups.query({});
+      for (const g of groups) {
+        if (typeof g.id === 'number' && g.title) {
+          map.set(g.id, g.title);
+        }
+      }
+    } catch {
+      // Tab groups are optional presentation metadata.
+    }
+    return map;
+  }
+
+  async function tryGroupTab(tab) {
+    if (!api.tabs?.group || !api.tabGroups) return null;
+    try {
+      const existing = await api.tabGroups.query({
+        windowId: tab.windowId,
+        title: MAKA_GROUP_TITLE,
+      });
+      if (existing.length > 0) {
+        await api.tabs.group({ groupId: existing[0].id, tabIds: [tab.id] });
+        return MAKA_GROUP_TITLE;
+      }
+      const groupId = await api.tabs.group({ tabIds: [tab.id] });
+      await api.tabGroups.update(groupId, { title: MAKA_GROUP_TITLE, color: 'blue' });
+      return MAKA_GROUP_TITLE;
+    } catch {
+      return null;
+    }
+  }
+
+  async function handleRequest(method, params = {}) {
+    switch (method) {
+      case 'ping':
+        return { ok: true };
+
+      case 'tabs.list': {
+        const [tabs, groups] = await Promise.all([api.tabs.query({}), queryGroupTitles()]);
+        return {
+          tabs: tabs
+            .filter((t) => typeof t.id === 'number')
+            .map((t) => serializeTab(t, groups)),
+        };
+      }
+
+      case 'tabs.create': {
+        const createOpts = {
+          url: typeof params.url === 'string' && params.url.length > 0 ? params.url : 'about:blank',
+          active: params.active ?? true,
+        };
+        const tab = await api.tabs.create(createOpts);
+        const groupTitle = await tryGroupTab(tab);
+        const info = serializeTab(tab, new Map());
+        if (groupTitle) info.groupTitle = groupTitle;
+        return { tab: info };
+      }
+
+      case 'tabs.activate': {
+        const tabId = params.tabId;
+        const tab = await api.tabs.update(tabId, { active: true });
+        if (tab?.windowId != null && api.windows?.update) {
+          try {
+            await api.windows.update(tab.windowId, { focused: true });
+          } catch {
+            // Best-effort window focus.
+          }
+        }
+        return { ok: true };
+      }
+
+      case 'tabs.close': {
+        const tabId = params.tabId;
+        if (attachedTabs.has(tabId)) {
+          attachedTabs.delete(tabId);
+          try {
+            await api.debugger.detach({ tabId });
+          } catch {
+            // Tab may already be closing/detached.
+          }
+        }
+        await api.tabs.remove(tabId);
+        return { ok: true };
+      }
+
+      case 'debugger.attach': {
+        const tabId = params.tabId;
+        if (attachedTabs.has(tabId)) return { ok: true };
+        try {
+          await api.debugger.attach({ tabId }, DEBUGGER_VERSION);
+        } catch (error) {
+          const msg = errMessage(error);
+          if (!msg.includes('Another debugger is already attached')) {
+            throw error;
+          }
+        }
+        attachedTabs.add(tabId);
+        return { ok: true };
+      }
+
+      case 'debugger.detach': {
+        const tabId = params.tabId;
+        attachedTabs.delete(tabId);
+        try {
+          await api.debugger.detach({ tabId });
+        } catch {
+          // Idempotent detach.
+        }
+        return { ok: true };
+      }
+
+      case 'debugger.send': {
+        const { tabId, method: cdpMethod, params: cdpParams } = params;
+        const result = await api.debugger.sendCommand({ tabId }, cdpMethod, cdpParams ?? {});
+        return { result: result ?? {} };
+      }
+
+      case 'downloads.list': {
+        if (!api.downloads?.search) return { downloads: [] };
+        const items = await api.downloads.search(params.query ?? {});
+        return { downloads: items.map(serializeDownload) };
+      }
+
+      default:
+        throw new Error('Unsupported extension method: ' + String(method));
+    }
+  }
+
+  async function onMessage(rawFrame) {
+    let message;
+    try {
+      message = reassembler.accept(rawFrame);
+    } catch (error) {
+      reassembler.reset();
+      sendEvent('protocol.error', { message: errMessage(error) });
+      return;
+    }
+    if (!message || message.type !== 'req') return;
+    const { id, method, params } = message;
+    try {
+      const result = await handleRequest(method, params);
+      post({ type: 'res', id, result });
+    } catch (error) {
+      post({ type: 'res', id, error: errMessage(error) });
+    }
+  }
+
+  async function detachAll() {
+    const ids = Array.from(attachedTabs);
+    attachedTabs.clear();
+    for (const tabId of ids) {
+      try {
+        await api.debugger.detach({ tabId });
+      } catch {
+        // Ignore already-closed tabs.
+      }
+    }
+  }
+
+  function disconnect() {
+    const active = port;
+    port = null;
+    reassembler.reset();
+    setBadge(false);
+    if (active) {
+      try {
+        active.disconnect();
+      } catch {
+        // Ignore.
+      }
+    }
+    void detachAll();
+  }
+
+  function connect() {
+    if (port) return port;
+    const next = api.runtime.connectNative(NATIVE_HOST_NAME);
+    port = next;
+    reassembler.reset();
+    next.onMessage.addListener((frame) => (port === next ? onMessage(frame) : undefined));
+    next.onDisconnect.addListener(() => {
+      if (port !== next) return;
+      port = null;
+      reassembler.reset();
+      setBadge(false);
+      void detachAll();
+    });
+    setBadge(true);
+    const manifest = api.runtime.getManifest?.() ?? {};
+    post({
+      type: 'hello',
+      protocol: 2,
+      extensionId: api.runtime.id ?? '',
+      version: manifest.version ?? '0.1.0',
+    });
+    return next;
+  }
+
+  function registerListeners() {
+    api.debugger?.onEvent?.addListener((source, method, params) => {
+      if (typeof source?.tabId !== 'number') return;
+      sendEvent('debugger.event', { tabId: source.tabId, method, params: params ?? {} });
+    });
+    api.debugger?.onDetach?.addListener((source, reason) => {
+      if (typeof source?.tabId !== 'number') return;
+      attachedTabs.delete(source.tabId);
+      sendEvent('debugger.detached', { tabId: source.tabId, reason: reason ?? 'detached' });
+    });
+    api.tabs?.onRemoved?.addListener((tabId) => {
+      attachedTabs.delete(tabId);
+      sendEvent('tabs.removed', { tabId });
+    });
+    api.downloads?.onCreated?.addListener((item) => {
+      sendEvent('downloads.changed', { kind: 'created', download: serializeDownload(item) });
+    });
+    api.downloads?.onChanged?.addListener((delta) => {
+      sendEvent('downloads.changed', { kind: 'changed', delta });
+    });
+    api.action?.onClicked?.addListener(() => {
+      if (port) {
+        post({ type: 'event', event: 'action.clicked', payload: {} });
+      } else {
+        connect();
+      }
+    });
+  }
+
+  return { connect, disconnect, registerListeners, handleRequest };
 }
-chrome.action.onClicked.addListener(connect);
-chrome.runtime.onStartup.addListener(connect);
-connect();
+
+if (globalThis.chrome?.runtime?.connectNative) {
+  const connector = createConnector(globalThis.chrome);
+  connector.registerListeners();
+  try {
+    connector.connect();
+  } catch {
+    // User can click the extension icon to reconnect once native host is installed.
+  }
+}

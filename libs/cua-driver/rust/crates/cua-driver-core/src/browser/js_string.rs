@@ -109,6 +109,7 @@ impl<'de> Deserialize<'de> for JsonStringLiteral {
 /// Project the same source-supported fields as Chatgpt's existing `checked_tab`.
 /// The caller still validates its original pending method, tab ID and scope.
 /// Unknown fields do not acquire a new meaning through encoded field names.
+#[allow(dead_code)]
 pub(crate) fn normalize_chatgpt_tab(raw: &RawValue) -> Result<Value, serde_json::Error> {
     let fields: BTreeMap<String, Box<RawValue>> = serde_json::from_str(raw.get())?;
     let mut tab = Map::new();
@@ -137,6 +138,7 @@ pub(crate) fn normalize_chatgpt_tab(raw: &RawValue) -> Result<Value, serde_json:
     Ok(Value::Object(tab))
 }
 
+#[allow(dead_code)]
 pub(crate) fn normalize_chatgpt_tabs(raw: &RawValue) -> Result<Value, serde_json::Error> {
     let rows: Vec<Box<RawValue>> = serde_json::from_str(raw.get())?;
     rows.iter()

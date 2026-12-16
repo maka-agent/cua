@@ -34,6 +34,7 @@ impl ExtensionOrigin {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn validate_hello_id(&self, actual: &str) -> Result<(), HostError> {
         if actual != self.id {
             return Err(HostError::HelloIdentityMismatch);
@@ -50,6 +51,7 @@ pub(crate) struct AdapterRegistration {
 }
 
 impl AdapterRegistration {
+    #[allow(dead_code)]
     pub(crate) fn host_name(&self) -> &str {
         &self.host_name
     }
@@ -146,6 +148,7 @@ pub(crate) enum HostError {
     #[error("extension-host invocation has unexpected arguments")]
     InvalidInvocation,
     #[error("extension hello id differs from the selected registered-origin claim")]
+    #[allow(dead_code)]
     HelloIdentityMismatch,
     #[error("registration path must be an absolute Unicode path")]
     InvalidPath,
@@ -387,12 +390,10 @@ mod tests {
             .unwrap();
         assert_eq!(invocation.host_name, MAKA_HOST_NAME);
         assert!(invocation.parent_window.is_none());
-        assert!(
-            adapter
-                .extension
-                .validate_hello_id("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-                .is_err()
-        );
+        assert!(adapter
+            .extension
+            .validate_hello_id("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .is_err());
     }
 
     #[test]
@@ -423,11 +424,9 @@ mod tests {
                 "unexpected invocation {extra}"
             );
         }
-        assert!(
-            maka()
-                .invocation(&[origin, "--parent-window=0".into()], Platform::Linux)
-                .is_err()
-        );
+        assert!(maka()
+            .invocation(&[origin, "--parent-window=0".into()], Platform::Linux)
+            .is_err());
     }
 
     #[test]

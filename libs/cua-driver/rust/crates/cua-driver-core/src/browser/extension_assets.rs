@@ -3,83 +3,15 @@
 
 pub(super) const EXTENSION_ASSETS: &[(&str, &str)] = &[
     (
-        "user-tab-context.mjs",
-        include_str!("extension_assets/user-tab-context.mjs"),
-    ),
-    (
-        "fixed-ui.mjs",
-        include_str!("extension_assets/fixed-ui.mjs"),
-    ),
-    (
-        "session-preparation.mjs",
-        include_str!("extension_assets/session-preparation.mjs"),
-    ),
-    (
-        "maka-ui-cursor.js",
-        include_str!("extension_assets/maka-ui/cursor.js"),
-    ),
-    (
-        "maka-ui-LICENSE",
-        include_str!("extension_assets/maka-ui/LICENSE"),
-    ),
-    (
-        "maka-ui-NOTICE",
-        include_str!("extension_assets/maka-ui/NOTICE"),
-    ),
-    (
-        "maka-ui-UPSTREAM.json",
-        include_str!("extension_assets/maka-ui/UPSTREAM.json"),
-    ),
-    (
-        "background.mjs",
-        include_str!("extension_assets/background.mjs"),
+        "manifest.json",
+        include_str!("extension_assets/manifest.json"),
     ),
     (
         "chunking.mjs",
         include_str!("extension_assets/chunking.mjs"),
     ),
     (
-        "claim-preparation.mjs",
-        include_str!("extension_assets/claim-preparation.mjs"),
-    ),
-    (
-        "connector.mjs",
-        include_str!("extension_assets/connector.mjs"),
-    ),
-    (
-        "created-tab-presentation.mjs",
-        include_str!("extension_assets/created-tab-presentation.mjs"),
-    ),
-    (
-        "manifest.json",
-        include_str!("extension_assets/manifest.json"),
-    ),
-    (
-        "extension-downloads.mjs",
-        include_str!("extension_assets/extension-downloads.mjs"),
-    ),
-    (
-        "page-preparation.mjs",
-        include_str!("extension_assets/page-preparation.mjs"),
-    ),
-    (
-        "prepared-connector.mjs",
-        include_str!("extension_assets/prepared-connector.mjs"),
-    ),
-    (
-        "user-history.mjs",
-        include_str!("extension_assets/user-history.mjs"),
-    ),
-    (
-        "provider-connector.mjs",
-        include_str!("extension_assets/provider-connector.mjs"),
-    ),
-    (
-        "scoped-headers.mjs",
-        include_str!("extension_assets/scoped-headers.mjs"),
-    ),
-    (
-        "tab-preparation.mjs",
-        include_str!("extension_assets/tab-preparation.mjs"),
+        "background.mjs",
+        include_str!("extension_assets/background.mjs"),
     ),
 ];

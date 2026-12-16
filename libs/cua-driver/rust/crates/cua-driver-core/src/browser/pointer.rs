@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::protocol::ToolResult;
 use crate::tool::{ProtectedResourceOwnership, Tool, ToolDef};
@@ -958,31 +958,25 @@ mod tests {
 
     #[test]
     fn drag_requires_exactly_one_destination_shape() {
-        assert!(
-            parse_request(&json!({ "action": "drag", "ref": "p1:0" }))
-                .unwrap_err()
-                .contains("requires destination")
-        );
-        assert!(
-            parse_request(&json!({
-                "action": "drag",
-                "ref": "p1:0",
-                "destination_ref": "p1:1",
-                "to_x": 3,
-                "to_y": 4,
-            }))
+        assert!(parse_request(&json!({ "action": "drag", "ref": "p1:0" }))
             .unwrap_err()
-            .contains("not both")
-        );
+            .contains("requires destination"));
+        assert!(parse_request(&json!({
+            "action": "drag",
+            "ref": "p1:0",
+            "destination_ref": "p1:1",
+            "to_x": 3,
+            "to_y": 4,
+        }))
+        .unwrap_err()
+        .contains("not both"));
     }
 
     #[test]
     fn scroll_requires_a_nonzero_finite_delta() {
-        assert!(
-            parse_request(&json!({ "action": "scroll", "ref": "p1:0" }))
-                .unwrap_err()
-                .contains("non-zero")
-        );
+        assert!(parse_request(&json!({ "action": "scroll", "ref": "p1:0" }))
+            .unwrap_err()
+            .contains("non-zero"));
         let parsed = parse_request(&json!({
             "action": "scroll",
             "ref": "p1:0",

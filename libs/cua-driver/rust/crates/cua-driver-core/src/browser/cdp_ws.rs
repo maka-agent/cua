@@ -16,7 +16,6 @@
 //! extension channel seam receives only an already authenticated, claim-scoped
 //! bridge; its local failures never become remote CDP rejections.
 
-use super::extension_wire::ExtensionWireContext;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
@@ -543,6 +542,7 @@ fn route_value_message(
 
 /// Read only the Chrome reply ID without expanding its JavaScript data.
 /// This value is correlation data, never an effect or cleanup proof.
+#[allow(dead_code)]
 pub(crate) fn chrome_json_reply_id(message_json: &str) -> Option<u64> {
     let fields: BTreeMap<String, &RawValue> = serde_json::from_str(message_json).ok()?;
     fields
@@ -695,6 +695,7 @@ async fn read_loop(mut read: SplitStream<WsStream>, demux: Arc<Demux>) {
 /// lifetime failures use TransportFailure, never a fabricated ChromeMessage.
 /// The bridge validates generation, owner, claim and byte budget before this
 /// internal boundary; this enum is not an external or model-facing wire API.
+#[allow(dead_code)]
 pub(crate) enum ExtensionCdpInbound {
     ChromeMessage(Value),
     /// Original Chrome JSON carried as ordinary text through the existing IPC.
@@ -730,7 +731,6 @@ pub(crate) enum ExtensionCdpInbound {
 /// that outcome is unknown and must never be retried automatically.
 pub(crate) struct ExtensionCdpCommand {
     message: Value,
-    wire_context: Option<ExtensionWireContext>,
     reply_disposition: ReplyDisposition,
     connection: Weak<Demux>,
 }
@@ -739,7 +739,7 @@ pub(crate) struct ExtensionCdpCommand {
 /// Context is carried beside CDP JSON and is never a Chrome CDP parameter.
 pub(crate) struct ExtensionCdpDispatch {
     pub(crate) message: Value,
-    pub(crate) wire_context: Option<ExtensionWireContext>,
+    #[allow(dead_code)]
     pub(crate) reply_disposition: ReplyDisposition,
 }
 
@@ -751,7 +751,6 @@ impl ExtensionCdpCommand {
         } else {
             Some(ExtensionCdpDispatch {
                 message: self.message,
-                wire_context: self.wire_context,
                 reply_disposition: self.reply_disposition,
             })
         }
@@ -806,7 +805,6 @@ impl CdpWriter {
         &mut self,
         message: Value,
         demux: &Arc<Demux>,
-        wire_context: Option<&ExtensionWireContext>,
         reply_disposition: ReplyDisposition,
     ) -> anyhow::Result<()> {
         match self {
@@ -817,7 +815,6 @@ impl CdpWriter {
             Self::Extension(writer) => writer
                 .send(ExtensionCdpCommand {
                     message,
-                    wire_context: wire_context.cloned(),
                     reply_disposition,
                     connection: Arc::downgrade(demux),
                 })
@@ -1087,7 +1084,6 @@ impl CdpConnection {
             session_id,
             method,
             params,
-            None,
             CallReply::value(ReplyDisposition::Required, CALL_TIMEOUT),
         )
         .await?
@@ -1117,7 +1113,6 @@ impl CdpConnection {
             session_id,
             method,
             params,
-            None,
             CallReply::value(disposition, timeout),
         )
         .await?
@@ -1139,7 +1134,6 @@ impl CdpConnection {
                 Some(session_id),
                 method,
                 params,
-                None,
                 CallReply {
                     dialog_target: Some(target_id),
                     ..CallReply::value(ReplyDisposition::Required, CALL_TIMEOUT)
@@ -1165,7 +1159,6 @@ impl CdpConnection {
             session_id,
             method,
             params,
-            None,
             CallReply::value(ReplyDisposition::Observation, CALL_TIMEOUT),
         )
         .await?
@@ -1175,49 +1168,6 @@ impl CdpConnection {
     /// Pass exact trusted session/turn metadata to a extension wire adapter.
     /// WebSocket calls keep their original CDP payload and ignore this metadata.
     /// Captured old context is never replaced with an ambient latest turn.
-    pub async fn call_with_extension_context(
-        &self,
-        wire_context: &ExtensionWireContext,
-        session_id: Option<&str>,
-        method: &str,
-        params: Value,
-    ) -> anyhow::Result<Value> {
-        self.call_with_reply_disposition(
-            session_id,
-            method,
-            params,
-            Some(wire_context),
-            CallReply::value(ReplyDisposition::Required, CALL_TIMEOUT),
-        )
-        .await?
-        .into_value()
-    }
-
-    /// Observation counterpart with unchanged late-reply abandonment semantics.
-    pub async fn call_observation_with_extension_context(
-        &self,
-        wire_context: &ExtensionWireContext,
-        session_id: Option<&str>,
-        method: &str,
-        params: Value,
-    ) -> anyhow::Result<Value> {
-        self.call_with_reply_disposition(
-            session_id,
-            method,
-            params,
-            Some(wire_context),
-            CallReply::value(ReplyDisposition::Observation, CALL_TIMEOUT),
-        )
-        .await?
-        .into_value()
-    }
-
-    /// Read a closed metadata result with the original required-reply lifetime.
-    /// Returns the original result JSON text without scalar-string decoding.
-    ///
-    /// # Errors
-    /// Preserves the policy, transport, timeout and matched-reply failures of
-    /// `call`, including its cancellation/retirement behavior.
     pub async fn call_metadata(
         &self,
         session_id: Option<&str>,
@@ -1228,7 +1178,6 @@ impl CdpConnection {
             session_id,
             read.as_str(),
             params,
-            None,
             CallReply {
                 disposition: ReplyDisposition::Required,
                 representation: ReplyRepresentation::MetadataJson,
@@ -1256,34 +1205,6 @@ impl CdpConnection {
             session_id,
             read.as_str(),
             params,
-            None,
-            CallReply {
-                disposition: ReplyDisposition::Observation,
-                representation: ReplyRepresentation::MetadataJson,
-                timeout: CALL_TIMEOUT,
-                dialog_target: None,
-            },
-        )
-        .await?
-        .into_metadata_json()
-    }
-
-    /// Metadata observation with the same immutable trusted extension context.
-    ///
-    /// # Errors
-    /// Has the same failure and custody contract as `call_metadata_observation`.
-    pub async fn call_metadata_observation_with_extension_context(
-        &self,
-        wire_context: &ExtensionWireContext,
-        session_id: Option<&str>,
-        read: CdpMetadataRead,
-        params: Value,
-    ) -> anyhow::Result<String> {
-        self.call_with_reply_disposition(
-            session_id,
-            read.as_str(),
-            params,
-            Some(wire_context),
             CallReply {
                 disposition: ReplyDisposition::Observation,
                 representation: ReplyRepresentation::MetadataJson,
@@ -1300,7 +1221,6 @@ impl CdpConnection {
         session_id: Option<&str>,
         method: &str,
         params: Value,
-        wire_context: Option<&ExtensionWireContext>,
         reply: CallReply<'_>,
     ) -> anyhow::Result<ReplyPayload> {
         let CallReply {
@@ -1361,7 +1281,7 @@ impl CdpConnection {
                     anyhow::bail!("CDP socket closed before sending {method}");
                 }
                 writer
-                    .send(msg, &self.demux, wire_context, reply_disposition)
+                    .send(msg, &self.demux, reply_disposition)
                     .await
                     .map_err(|e| anyhow::anyhow!("CDP send failed during {method}: {e}"))?;
                 pending.phase = PendingCallPhase::AwaitingReply(reply_disposition);
@@ -3532,193 +3452,5 @@ mod extension_transport_tests {
             peer.closed.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-    }
-    #[tokio::test]
-    async fn extension_context_is_immutable_and_distinct_for_each_command() {
-        let (connection, mut peer) = extension_connection(4);
-        let connection = Arc::new(connection);
-        let first_context = ExtensionWireContext::new("canonical-owner", "turn-A").unwrap();
-        let second_context = ExtensionWireContext::new("canonical-owner", "turn-B").unwrap();
-        let first = {
-            let connection = connection.clone();
-            let context = first_context.clone();
-            tokio::spawn(async move {
-                connection
-                    .call_with_extension_context(
-                        &context,
-                        None,
-                        "Runtime.first",
-                        json!({"value":1}),
-                    )
-                    .await
-            })
-        };
-        let first_sent = bounded(peer.commands.recv())
-            .await
-            .unwrap()
-            .into_dispatch_if_live()
-            .unwrap();
-        assert_eq!(first_sent.wire_context, Some(first_context));
-        assert!(first_sent.message.get("wireContext").is_none());
-        let second = {
-            let connection = connection.clone();
-            let context = second_context.clone();
-            tokio::spawn(async move {
-                connection
-                    .call_with_extension_context(
-                        &context,
-                        None,
-                        "Runtime.second",
-                        json!({"value":2}),
-                    )
-                    .await
-            })
-        };
-        let second_sent = bounded(peer.commands.recv())
-            .await
-            .unwrap()
-            .into_dispatch_if_live()
-            .unwrap();
-        assert_eq!(second_sent.wire_context, Some(second_context));
-        assert!(second_sent.message.get("wireContext").is_none());
-        reply(
-            &peer,
-            json!({"id":second_sent.message["id"],"result":{"which":2}}),
-        )
-        .await;
-        reply(
-            &peer,
-            json!({"id":first_sent.message["id"],"result":{"which":1}}),
-        )
-        .await;
-        assert_eq!(bounded(first).await.unwrap().unwrap()["which"], 1);
-        assert_eq!(bounded(second).await.unwrap().unwrap()["which"], 2);
-    }
-
-    #[tokio::test]
-    async fn default_native_call_keeps_context_absent() {
-        let (connection, mut peer) = extension_connection(2);
-        let connection = Arc::new(connection);
-        let call = {
-            let connection = connection.clone();
-            tokio::spawn(async move { connection.call(None, "Page.enable", json!({})).await })
-        };
-        let sent = bounded(peer.commands.recv())
-            .await
-            .unwrap()
-            .into_dispatch_if_live()
-            .unwrap();
-        assert!(sent.wire_context.is_none());
-        reply(&peer, json!({"id":sent.message["id"],"result":{}})).await;
-        bounded(call).await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn websocket_native_context_never_leaks_into_cdp_json() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let message = websocket.next().await.unwrap().unwrap();
-            let Message::Text(text) = message else {
-                panic!("CDP JSON text expected");
-            };
-            let value: Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(value.as_object().unwrap().len(), 3);
-            assert_eq!(value["method"], "Page.enable");
-            assert!(value.get("wireContext").is_none());
-            websocket
-                .send(Message::Text(
-                    json!({"id":value["id"],"result":{"enabled":true}}).to_string(),
-                ))
-                .await
-                .unwrap();
-        });
-        let connection = CdpConnection::connect(&format!("ws://{address}"))
-            .await
-            .unwrap();
-        let context = ExtensionWireContext::new("owner", "captured-turn").unwrap();
-        assert_eq!(
-            connection
-                .call_with_extension_context(&context, None, "Page.enable", json!({}))
-                .await
-                .unwrap()["enabled"],
-            true
-        );
-        bounded(server).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn metadata_extension_reply_keeps_original_context_and_string_ipc_payload() {
-        let (connection, mut peer) = extension_connection(4);
-        let context = ExtensionWireContext::new("canonical-owner", "captured-turn").unwrap();
-        let original = connection.call_metadata_observation_with_extension_context(
-            &context,
-            Some("actual-child"),
-            CdpMetadataRead::GetProperties,
-            json!({"objectId":"same-array"}),
-        );
-        let remote = async {
-            let dispatch = bounded(peer.commands.recv())
-                .await
-                .unwrap()
-                .into_dispatch_if_live()
-                .expect("actual original command remains live");
-            assert_eq!(dispatch.wire_context.as_ref(), Some(&context));
-            assert!(matches!(
-                dispatch.reply_disposition,
-                ReplyDisposition::Observation
-            ));
-            assert_eq!(dispatch.message["method"], "Runtime.getProperties");
-            assert_eq!(dispatch.message["sessionId"], "actual-child");
-            assert_eq!(dispatch.message["params"]["objectId"], "same-array");
-            let id = dispatch.message["id"].as_u64().unwrap();
-            let raw = format!(
-                r#"{{"id":{id},"result":{{"result":[{{"name":"0","value":{{"objectId":"same-node","description":"\ud800"}}}}]}}}}"#
-            );
-            assert!(serde_json::from_str::<Value>(&raw).is_err());
-            let wire = serde_json::to_vec(&json!({"chromeJson":raw})).unwrap();
-            let delivered: Value = serde_json::from_slice(&wire).unwrap();
-            let raw = delivered["chromeJson"].as_str().unwrap().to_owned();
-            bounded(peer.inbound.send(ExtensionCdpInbound::ChromeJson {
-                message_json: raw,
-                disposition: CdpFailureDisposition::ReplyFailure,
-            }))
-            .await
-            .unwrap();
-        };
-        let (json, ()) = bounded(async { tokio::join!(original, remote) }).await;
-        assert_eq!(
-            json.unwrap(),
-            r#"{"result":[{"name":"0","value":{"objectId":"same-node","description":"\ud800"}}]}"#
-        );
-        assert!(connection.demux.pending.lock().unwrap().is_empty());
-        assert!(!connection.is_closed());
-    }
-
-    #[tokio::test]
-    async fn required_metadata_reply_keeps_the_original_cancel_close_rule() {
-        let (connection, mut peer) = extension_connection(2);
-        let mut original =
-            Box::pin(connection.call_metadata(None, CdpMetadataRead::GetTargets, json!({})));
-        let command = tokio::select! { biased;
-            _=&mut original=>panic!("required metadata call needs its actual peer reply"),
-            command=peer.commands.recv()=>command.expect("original metadata request reached its existing queue"),
-        };
-        let dispatch = command
-            .into_dispatch_if_live()
-            .expect("original command is live before cancellation");
-        assert_eq!(dispatch.message["method"], "Target.getTargets");
-        assert!(matches!(
-            dispatch.reply_disposition,
-            ReplyDisposition::Required
-        ));
-        drop(original);
-        assert!(connection.is_closed());
-        assert!(connection.demux.pending.lock().unwrap().is_empty());
-        bounded(peer.closed)
-            .await
-            .expect("required cancellation retains the real close signal");
     }
 }

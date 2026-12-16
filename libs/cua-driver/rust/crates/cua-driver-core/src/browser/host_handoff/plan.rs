@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::{
-    Change, ConfiguredHandoff, HandoffError, RegistrationSlot, RegistrationTransaction, storage,
+    storage, Change, ConfiguredHandoff, HandoffError, RegistrationSlot, RegistrationTransaction,
 };
 #[cfg(unix)]
 use crate::browser::extension_host::RegistrationPlan;

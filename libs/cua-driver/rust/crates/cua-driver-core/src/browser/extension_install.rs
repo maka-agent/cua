@@ -12,7 +12,7 @@ use super::{
     extension_catalog,
     extension_host::{
         self, AdapterRegistration, ExistingRegistration, ExtensionOrigin, HostError,
-        InstalledHostConfig, MAKA_HOST_NAME, Platform, RegistrationPlan,
+        InstalledHostConfig, Platform, RegistrationPlan, MAKA_HOST_NAME,
     },
     local_ipc::{self, CreatedInstallationFile, IpcError},
 };
@@ -1102,11 +1102,9 @@ mod tests {
             local_ipc::load_private_installation_config(&maka.sidecar_path).unwrap(),
             legacy_bytes
         );
-        assert!(
-            !extension_host::installed_sidecar_path(&fixture.executable)
-                .unwrap()
-                .exists()
-        );
+        assert!(!extension_host::installed_sidecar_path(&fixture.executable)
+            .unwrap()
+            .exists());
         let report = install_entries(maka.clone()).unwrap();
         assert_eq!((report.created_entries, report.unchanged_entries), (0, 2));
         fixture.uninstall(&maka).unwrap();
@@ -1123,11 +1121,9 @@ mod tests {
         fixture.uninstall(&maka).unwrap();
         assert!(!maka.sidecar_path.exists());
         assert!(!maka.manifest_path.exists());
-        assert!(
-            !extension_host::installed_sidecar_path(&fixture.executable)
-                .unwrap()
-                .exists()
-        );
+        assert!(!extension_host::installed_sidecar_path(&fixture.executable)
+            .unwrap()
+            .exists());
         assert!(
             extension_host::installed_catalog_directory(&fixture.executable)
                 .unwrap()
@@ -1230,11 +1226,9 @@ mod tests {
                     expected,
                     "independently committed migration must survive later failure"
                 );
-                assert!(
-                    !extension_host::installed_sidecar_path(&fixture.executable)
-                        .unwrap()
-                        .exists()
-                );
+                assert!(!extension_host::installed_sidecar_path(&fixture.executable)
+                    .unwrap()
+                    .exists());
             } else {
                 assert!(
                     !maka.sidecar_path.exists(),
@@ -1281,33 +1275,27 @@ mod tests {
 
     #[test]
     fn explicit_install_requires_actual_extension_id_and_no_extra_authority() {
-        assert!(
-            setup_command(&["browser".into(), "install".into()])
-                .unwrap()
-                .is_err()
-        );
-        assert!(
-            setup_command(&[
-                "browser".into(),
-                "install".into(),
-                "--extension-id".into(),
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()
-            ])
+        assert!(setup_command(&["browser".into(), "install".into()])
             .unwrap()
-            .is_ok()
-        );
-        assert!(
-            setup_command(&[
-                "browser".into(),
-                "install".into(),
-                "--extension-id".into(),
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-                "--host".into(),
-                "foreign.host".into()
-            ])
-            .unwrap()
-            .is_err()
-        );
+            .is_err());
+        assert!(setup_command(&[
+            "browser".into(),
+            "install".into(),
+            "--extension-id".into(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()
+        ])
+        .unwrap()
+        .is_ok());
+        assert!(setup_command(&[
+            "browser".into(),
+            "install".into(),
+            "--extension-id".into(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            "--host".into(),
+            "foreign.host".into()
+        ])
+        .unwrap()
+        .is_err());
     }
     #[test]
     fn other_cli_commands_never_enter_setup() {
@@ -1317,74 +1305,6 @@ mod tests {
             setup_command(&["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".into()])
                 .is_none()
         );
-    }
-
-    #[test]
-    fn fixed_ui_assets_export_and_reimport_flat_without_replacing_changed_bytes() {
-        let root = tempfile::tempdir().unwrap();
-        let destination = std::fs::canonicalize(root.path())
-            .unwrap()
-            .join("extension");
-        let first = export_extension(&destination).unwrap();
-        assert_eq!(first.created_entries, assets::EXTENSION_ASSETS.len());
-        assert_eq!(first.unchanged_entries, 0);
-        let expected = [
-            (
-                "maka-ui-cursor.js",
-                include_str!("extension_assets/maka-ui/cursor.js"),
-            ),
-            (
-                "maka-ui-LICENSE",
-                include_str!("extension_assets/maka-ui/LICENSE"),
-            ),
-            (
-                "maka-ui-NOTICE",
-                include_str!("extension_assets/maka-ui/NOTICE"),
-            ),
-            (
-                "maka-ui-UPSTREAM.json",
-                include_str!("extension_assets/maka-ui/UPSTREAM.json"),
-            ),
-        ];
-        for (name, source) in expected {
-            assert_eq!(
-                std::fs::read(destination.join(name)).unwrap(),
-                source.as_bytes()
-            );
-        }
-        assert_eq!(
-            std::fs::read(destination.join("maka-ui-cursor.js")).unwrap(),
-            super::super::FIXED_BROWSER_UI_SCRIPT.as_bytes(),
-        );
-        assert!(
-            std::fs::read_dir(&destination)
-                .unwrap()
-                .all(|entry| { entry.unwrap().file_type().unwrap().is_file() })
-        );
-        let second = export_extension(&destination).unwrap();
-        assert_eq!(second.created_entries, 0);
-        assert_eq!(second.unchanged_entries, assets::EXTENSION_ASSETS.len());
-
-        let cursor = destination.join("maka-ui-cursor.js");
-        std::fs::write(&cursor, b"changed by the installed source owner").unwrap();
-        let before: Vec<_> = assets::EXTENSION_ASSETS
-            .iter()
-            .map(|(name, _)| {
-                (
-                    (*name).to_owned(),
-                    std::fs::read(destination.join(name)).unwrap(),
-                )
-            })
-            .collect();
-        let error = export_extension(&destination).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("refusing to overwrite changed extension source")
-        );
-        for (name, bytes) in before {
-            assert_eq!(std::fs::read(destination.join(name)).unwrap(), bytes);
-        }
     }
 
     #[test]
@@ -1429,18 +1349,16 @@ mod tests {
             .unwrap(),
             SetupCommand::Export(_)
         ));
-        assert!(
-            setup_command(&[
-                "browser".into(),
-                "extension".into(),
-                "--output".into(),
-                "/private-fixture".into(),
-                "--extension-id".into(),
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()
-            ])
-            .unwrap()
-            .is_err()
-        );
+        assert!(setup_command(&[
+            "browser".into(),
+            "extension".into(),
+            "--output".into(),
+            "/private-fixture".into(),
+            "--extension-id".into(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()
+        ])
+        .unwrap()
+        .is_err());
     }
 
     #[test]
@@ -1518,16 +1436,14 @@ mod tests {
                 "invalid ID {invalid:?}"
             );
         }
-        assert!(
-            setup_command(&[
-                "browser".into(),
-                "install".into(),
-                "--provider".into(),
-                "chatgpt".into(),
-            ])
-            .unwrap()
-            .is_err()
-        );
+        assert!(setup_command(&[
+            "browser".into(),
+            "install".into(),
+            "--provider".into(),
+            "chatgpt".into(),
+        ])
+        .unwrap()
+        .is_err());
         assert!(matches!(
             setup_command(&[
                 "browser".into(),
@@ -1608,12 +1524,10 @@ mod tests {
                 Err(InstallError::Refused(_))
             ));
         }
-        assert!(
-            refuse_alternate_presence(&[AlternateRegistration {
-                location: "absent alternate slot".to_owned(),
-                present: false
-            }])
-            .is_ok()
-        );
+        assert!(refuse_alternate_presence(&[AlternateRegistration {
+            location: "absent alternate slot".to_owned(),
+            present: false
+        }])
+        .is_ok());
     }
 }

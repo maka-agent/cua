@@ -406,6 +406,7 @@ pub(super) fn validate_directory(path: &Path) -> Result<(), IpcError> {
     validate_acl(path, DirectoryPolicy::CurrentUserOnly)
 }
 
+#[allow(dead_code)]
 pub(super) fn create_private_upload_directory(path: &Path) -> Result<(), IpcError> {
     if !path.is_absolute() {
         return Err(rejected("upload directory is not absolute"));
@@ -420,6 +421,7 @@ pub(super) fn create_private_upload_directory(path: &Path) -> Result<(), IpcErro
     }
     validate_directory(path)
 }
+#[allow(dead_code)]
 pub(super) fn open_private_upload_directory(path: &Path) -> Result<File, IpcError> {
     validate_directory(path)?;
     let name = wide(path)?;
@@ -449,6 +451,7 @@ pub(super) fn open_private_upload_directory(path: &Path) -> Result<File, IpcErro
     Ok(file)
 }
 
+#[allow(dead_code)]
 pub(super) fn open_upload_file_for_identity(path: &Path) -> Result<File, IpcError> {
     no_reparse_components(path)?;
     let name = wide(path)?;
@@ -477,6 +480,7 @@ pub(super) fn open_upload_file_for_identity(path: &Path) -> Result<File, IpcErro
     Ok(file)
 }
 
+#[allow(dead_code)]
 pub(super) fn upload_directory_native_path(file: &File, _path: &Path) -> Result<PathBuf, IpcError> {
     // VOLUME_NAME_GUID asks the OS for the created object's actual volume path,
     // avoiding a browser/host drive-letter mapping assumption.

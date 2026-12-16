@@ -40,30 +40,19 @@
 
 mod adapter_support;
 pub mod binding;
-mod broker_delivery;
 pub mod cdp_ws;
 pub use cdp_ws::CdpFailureDisposition;
-mod browser_ui;
 pub mod download;
 pub mod engine;
-mod extension_adapter_factory;
-mod extension_adapter_process;
 mod extension_broker;
 mod extension_catalog;
 mod extension_framing;
 mod extension_host;
 mod extension_install;
-mod extension_logical_lease;
 pub mod extension_process;
 mod extension_provider;
-pub mod host_handoff;
-mod user_tab_context;
-pub use user_tab_context::{BrowserUserTabRead, BrowserWorkspaceExportFormat};
-mod extension_upload;
-mod extension_upload_placement;
-mod extension_upload_worker;
-mod extension_wire;
 mod grant;
+pub mod host_handoff;
 mod input;
 mod js_string;
 pub use js_string::JsonStringLiteral;
@@ -74,12 +63,6 @@ pub mod managed_policy;
 pub(crate) mod mock_cdp;
 mod motion_policy;
 mod mutation;
-pub use browser_ui::FIXED_BROWSER_UI_SCRIPT;
-mod chatgpt_adapter;
-mod chatgpt_inventory;
-mod chatgpt_rpc_v2;
-mod chatgpt_tab_id;
-pub use chatgpt_tab_id::parse_browser_tab_id;
 pub mod platform;
 pub mod pointer;
 mod prepare;
@@ -134,62 +117,12 @@ pub(crate) fn required_session_schema() -> serde_json::Value {
     })
 }
 
+pub use extension_process::{discover_extension_endpoints, ExtensionAdapterMode};
 pub use extension_provider::{
-    discover_installed_extension_endpoints, discover_registered, discover_registered_endpoints,
-    discover_registered_for, CleanupEvidence, CleanupProof, ExtensionAttachmentPreparation,
-    ExtensionBrowserOperation, ExtensionBrowserProvider, ExtensionCdpCompletionOutcome,
-    ExtensionClaimPreparationProof, ExtensionCommittedTabUrl, ExtensionCreatedTab,
-    ExtensionCreationReceipt, ExtensionCursorPresentationAck, ExtensionDownloadMetadata,
-    ExtensionDownloadStatus, ExtensionEffectOwner, ExtensionEndpointDiscovery,
-    ExtensionEndpointRejection, ExtensionFixedSessionCleanupProof,
-    ExtensionFixedSessionPreparedTab, ExtensionFixedSessionReceipt, ExtensionFixedUiAck,
-    ExtensionFixedUiAction, ExtensionFixedUiColor, ExtensionFixedUiCursor,
-    ExtensionFixedUiIdentity, ExtensionFixedUiOperation, ExtensionFixedUiProof,
-    ExtensionFixedUiRenderState, ExtensionFixedUiRenderStatus, ExtensionFixedUiRequest,
-    ExtensionGroupColor, ExtensionGroupPresentation, ExtensionGroupProof,
-    ExtensionGroupReleaseEvidence, ExtensionGroupReleaseProof, ExtensionHeader,
-    ExtensionHeaderPolicyScope, ExtensionHeaderProof, ExtensionHeaderScope, ExtensionHostOperation,
-    ExtensionKnownCustody, ExtensionManagedGroupReceipt, ExtensionMetadataError,
-    ExtensionMutationDiagnostic, ExtensionOperation, ExtensionOperationCompletion,
-    ExtensionOperationOutcome, ExtensionPendingOperation, ExtensionPhysicalClaim,
-    ExtensionPopupRequest, ExtensionPreparationDocument, ExtensionPreparationDocumentBinding,
-    ExtensionPreparationPolicy, ExtensionPreparedTab, ExtensionProviderCapabilities,
-    ExtensionProviderError, ExtensionProviderEvent, ExtensionRecoveredOperation,
-    ExtensionSessionCleanupObservation, ExtensionSessionHeaderProof, ExtensionSessionPopupRequest,
-    ExtensionSessionPreparation, ExtensionSessionPreparedTab, ExtensionSessionRequestRegistration,
-    ExtensionTabInfo, ExtensionUserTabsOrder,
-};
-pub use extension_provider::{
-    ExtensionRetainedUpload, ExtensionUploadAbandonAck, ExtensionUploadChunkAck,
-    ExtensionUploadDescriptorError, ExtensionUploadFile, ExtensionUploadModifiedTime,
-    ExtensionUploadStage, EXTENSION_UPLOAD_CHUNK_BYTES,
+    ExtensionBrowserProvider, ExtensionDownloadInfo, ExtensionProviderError,
+    ExtensionProviderEvent, ExtensionTabInfo,
 };
 pub use local_ipc::{ExtensionEndpointIdentity, IpcError, ValidatedExtensionEndpoint};
-
-pub use extension_provider::ExtensionTabAbsenceObservation;
-
-pub use extension_provider::{
-    ExtensionKeepStatus, ExtensionKeepTab, ExtensionTabMarkAck, ExtensionTurnFinishAck,
-};
-
-pub use extension_wire::{ExtensionWireContext, ExtensionWireContextError};
-
-pub use extension_process::{
-    ExtensionAdapterMode, ExtensionAdapterSelection, ExtensionAdapterSelectionError,
-};
-
-pub use extension_provider::{
-    ExtensionClaimCdpDrainProof, ExtensionClaimCdpSnapshot, ExtensionPendingCdpRequest,
-};
-
-pub use extension_logical_lease::{
-    ExtensionLogicalLease, ExtensionLogicalLeaseCommit, ExtensionLogicalLeaseOrigin,
-    ExtensionLogicalLeasePhase, ExtensionReleasedLogicalLease,
-};
-
-pub use extension_provider::{
-    ExtensionRetentionPresentationAck, ExtensionRetentionPresentationStatus,
-};
 
 #[cfg(test)]
 mod tests {

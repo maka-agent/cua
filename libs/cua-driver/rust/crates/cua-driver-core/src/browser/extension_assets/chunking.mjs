@@ -1,182 +1,104 @@
-// Transport fragmentation only. No logical request is exposed until complete JSON validation.
-import { ConnectorError } from './connector.mjs';
+// SPDX-License-Identifier: MIT
+
 const encoder = new TextEncoder();
-const decoder = new TextDecoder('utf-8', { fatal: true });
-export const HOST_FRAME_LIMIT = 1024 * 1024;
-export const CHROME_FRAME_LIMIT = 64 * 1024 * 1024;
-const fail = (message) => {
-  throw new ConnectorError('invalid_chunk', message);
-};
-function base64(bytes) {
-  let text = '';
-  for (let i = 0; i < bytes.length; i += 8192)
-    text += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  return btoa(text);
+const decoder = new TextDecoder();
+
+export const MAX_HOST_FRAME_BYTES = 1024 * 1024;
+export const MAX_REASSEMBLED_BYTES = 32 * 1024 * 1024;
+const DEFAULT_CHUNK_BYTES = 512 * 1024;
+
+function toBase64(bytes) {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
 }
-function unbase64(text) {
-  if (
-    typeof text !== 'string' ||
-    text.length % 4 ||
-    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)
-  )
-    fail('invalid base64 payload');
+
+function fromBase64(text) {
   const binary = atob(text);
-  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 }
-export function fragment(
-  message,
-  { generation, owner, logicalId },
-  maxFrameBytes = HOST_FRAME_LIMIT,
-) {
-  const bytes = encoder.encode(JSON.stringify(message));
-  if (bytes.length > CHROME_FRAME_LIMIT) fail('logical message exceeds the 64MiB transport budget');
-  if (bytes.length <= maxFrameBytes) return [message];
-  const partBytes = Math.min(192 * 1024, Math.floor(((maxFrameBytes - 1024) * 3) / 4));
-  if (partBytes <= 0) fail('frame budget is too small');
-  const parts = Math.ceil(bytes.length / partBytes);
-  const result = [];
+
+let nextChunkId = 1;
+
+export function splitOutgoing(message, maxBytes = DEFAULT_CHUNK_BYTES) {
+  const raw = encoder.encode(JSON.stringify(message));
+  if (raw.length <= maxBytes) return [message];
+  const chunkId = String(nextChunkId++);
+  const partBytes = Math.max(1024, Math.floor((maxBytes * 3) / 4));
+  const parts = Math.ceil(raw.length / partBytes);
+  const frames = [];
   for (let part = 0; part < parts; part++) {
-    const frame = {
-      kind: 'chunk',
-      protocol: 1,
-      generation,
-      owner,
-      logicalId,
+    frames.push({
+      type: 'chunk',
+      chunkId,
       part,
       parts,
-      bytes: bytes.length,
-      data: base64(bytes.subarray(part * partBytes, (part + 1) * partBytes)),
-    };
-    if (encoder.encode(JSON.stringify(frame)).length > maxFrameBytes)
-      fail('chunk exceeds the extension frame limit');
-    result.push(frame);
+      data: toBase64(raw.subarray(part * partBytes, (part + 1) * partBytes)),
+    });
   }
-  return result;
+  return frames;
 }
-export class Reassembler {
-  constructor({
-    maxFrameBytes = HOST_FRAME_LIMIT,
-    maxBytes = CHROME_FRAME_LIMIT,
-    maxAssemblies = 8,
-  } = {}) {
-    this.maxFrameBytes = maxFrameBytes;
+
+export class ChunkReassembler {
+  constructor(maxBytes = MAX_REASSEMBLED_BYTES) {
     this.maxBytes = maxBytes;
-    this.maxAssemblies = maxAssemblies;
-    this.reset(null);
+    this.pending = new Map();
   }
-  reset(generation) {
-    this.generation = generation;
-    this.open = new Map();
-    this.highWater = 0n;
-    this.reserved = 0;
+
+  reset() {
+    this.pending.clear();
   }
-  closeOwner(owner) {
-    for (const [key, state] of this.open)
-      if (state.owner === owner) {
-        this.reserved -= state.expectedBytes;
-        this.open.delete(key);
-      }
-  }
+
   accept(frame) {
-    if (encoder.encode(JSON.stringify(frame)).length > this.maxFrameBytes)
-      fail('incoming extension frame exceeds limit');
-    if (frame?.kind === 'cancelChunk') {
-      if (
-        frame.protocol !== 1 ||
-        frame.generation !== this.generation ||
-        typeof frame.owner !== 'string' ||
-        !frame.owner ||
-        typeof frame.logicalId !== 'string' ||
-        !/^[1-9][0-9]{0,19}$/.test(frame.logicalId) ||
-        BigInt(frame.logicalId) > 18446744073709551615n
-      )
-        fail('invalid chunk cancellation identity');
-      const key = JSON.stringify([frame.generation, frame.owner, frame.logicalId]);
-      const state = this.open.get(key);
-      if (BigInt(frame.logicalId) > this.highWater) this.highWater = BigInt(frame.logicalId);
-      if (state) {
-        this.open.delete(key);
-        this.reserved -= state.expectedBytes;
-      }
-      return null;
-    }
-    if (frame?.kind !== 'chunk') return frame;
+    if (!frame || frame.type !== 'chunk') return frame;
+    const { chunkId, part, parts, data } = frame;
     if (
-      frame.protocol !== 1 ||
-      frame.generation !== this.generation ||
-      typeof frame.owner !== 'string' ||
-      !frame.owner ||
-      typeof frame.logicalId !== 'string' ||
-      !/^[1-9][0-9]{0,19}$/.test(frame.logicalId) ||
-      BigInt(frame.logicalId) > 18446744073709551615n ||
-      !Number.isSafeInteger(frame.part) ||
-      !Number.isSafeInteger(frame.parts) ||
-      frame.parts < 1 ||
-      frame.parts > 4096 ||
-      frame.part < 0 ||
-      frame.part >= frame.parts ||
-      !Number.isSafeInteger(frame.bytes) ||
-      frame.bytes < 1 ||
-      frame.bytes > this.maxBytes
-    )
-      fail('invalid chunk identity or bounds');
-    const key = JSON.stringify([frame.generation, frame.owner, frame.logicalId]);
-    let state = this.open.get(key);
-    if (!state) {
-      if (frame.part !== 0 || BigInt(frame.logicalId) <= this.highWater)
-        fail('chunk starts late or replays a logical ID');
-      if (this.open.size >= this.maxAssemblies || this.reserved + frame.bytes > this.maxBytes)
-        fail('chunk assembly budget exhausted');
-      state = {
-        owner: frame.owner,
-        expectedBytes: frame.bytes,
-        parts: frame.parts,
-        next: 0,
-        received: 0,
-        buffers: [],
-      };
-      this.open.set(key, state);
-      this.highWater = BigInt(frame.logicalId);
-      this.reserved += frame.bytes;
+      typeof chunkId !== 'string' ||
+      !Number.isInteger(part) ||
+      !Number.isInteger(parts) ||
+      parts < 1 ||
+      part < 0 ||
+      part >= parts ||
+      typeof data !== 'string'
+    ) {
+      throw new Error('Malformed chunk frame');
     }
-    let keepPending = false;
+    let state = this.pending.get(chunkId);
+    if (!state) {
+      if (part !== 0) throw new Error('Out-of-order chunk start');
+      state = { parts, next: 0, total: 0, buffers: [] };
+      this.pending.set(chunkId, state);
+    }
     try {
-      if (
-        frame.part !== state.next ||
-        frame.parts !== state.parts ||
-        frame.bytes !== state.expectedBytes
-      )
-        fail('chunk sequence changed or duplicated');
-      const bytes = unbase64(frame.data);
-      if (!bytes.length || state.received + bytes.length > state.expectedBytes)
-        fail('chunk byte count exceeds declaration');
+      if (part !== state.next || parts !== state.parts) {
+        throw new Error('Chunk sequence mismatch');
+      }
+      const bytes = fromBase64(data);
+      state.total += bytes.length;
+      if (state.total > this.maxBytes) {
+        throw new Error('Reassembled message exceeds size budget');
+      }
       state.buffers.push(bytes);
-      state.received += bytes.length;
-      state.next++;
-      if (state.next !== state.parts) {
-        keepPending = true;
-        return null;
-      }
-      if (state.received !== state.expectedBytes) fail('logical message is truncated');
-      const joined = new Uint8Array(state.received);
+      state.next += 1;
+      if (state.next < state.parts) return null;
+      this.pending.delete(chunkId);
+      const joined = new Uint8Array(state.total);
       let offset = 0;
-      for (const bytes of state.buffers) {
-        joined.set(bytes, offset);
-        offset += bytes.length;
+      for (const buf of state.buffers) {
+        joined.set(buf, offset);
+        offset += buf.length;
       }
-      const message = JSON.parse(decoder.decode(joined));
-      if (
-        message?.generation !== frame.generation ||
-        message?.owner !== frame.owner ||
-        message?.id !== frame.logicalId
-      )
-        fail('reassembled identity disagrees with envelope');
-      return message;
-    } finally {
-      if (!keepPending) {
-        this.open.delete(key);
-        this.reserved -= state.expectedBytes;
-      }
+      return JSON.parse(decoder.decode(joined));
+    } catch (error) {
+      this.pending.delete(chunkId);
+      throw error;
     }
   }
 }
