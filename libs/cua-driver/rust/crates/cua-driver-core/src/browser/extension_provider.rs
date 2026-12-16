@@ -238,6 +238,16 @@ impl ExtensionBrowserProvider {
             let _ = events.send(ExtensionProviderEvent::Disconnected { reason });
         });
 
+        if let Err(err) = provider
+            .call_with_timeout("ping", json!({}), Duration::from_secs(2))
+            .await
+        {
+            provider.closed.store(true, Ordering::SeqCst);
+            return Err(ExtensionProviderError::Protocol(format!(
+                "extension handshake failed ({err}); reload the Maka browser extension"
+            )));
+        }
+
         Ok(provider)
     }
 
@@ -254,6 +264,15 @@ impl ExtensionBrowserProvider {
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, ExtensionProviderError> {
+        self.call_with_timeout(method, params, RPC_TIMEOUT).await
+    }
+
+    async fn call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, ExtensionProviderError> {
         if self.is_closed() {
             return Err(ExtensionProviderError::Closed);
         }
@@ -271,7 +290,7 @@ impl ExtensionBrowserProvider {
             self.closed.store(true, Ordering::SeqCst);
             return Err(ExtensionProviderError::Closed);
         }
-        match tokio::time::timeout(RPC_TIMEOUT, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(err))) => Err(ExtensionProviderError::Chrome(err)),
             Ok(Err(_)) => Err(ExtensionProviderError::Closed),
@@ -429,6 +448,14 @@ mod tests {
                 let id = req["id"].as_u64().unwrap();
                 let method = req["method"].as_str().unwrap();
                 match method {
+                    "ping" => {
+                        local_ipc::write_json(
+                            &mut stream,
+                            &json!({ "type": "res", "id": id, "result": { "ok": true } }),
+                        )
+                        .await
+                        .unwrap();
+                    }
                     "tabs.list" => {
                         local_ipc::write_json(
                             &mut stream,
@@ -520,6 +547,46 @@ mod tests {
             .unwrap();
         assert_eq!(ev.method, "Page.loadEventFired");
         drop(cdp);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_stale_or_incompatible_peer() {
+        let dir = tempfile::Builder::new()
+            .prefix("mc")
+            .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
+            .unwrap();
+        let runtime_dir = dir.path().join("r");
+        let gen_id = "22222222-2222-4222-8222-222222222222".to_owned();
+        let identity = ExtensionEndpointIdentity {
+            adapter: crate::browser::extension_host::MAKA_HOST_NAME.to_owned(),
+            extension_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            instance_id: "inst-stale".into(),
+            generation: gen_id.clone(),
+            capabilities: json!({ "protocol": 2 }),
+            host_pid: std::process::id(),
+        };
+        let mut published = PublishedEndpoint::publish(&runtime_dir, identity)
+            .await
+            .unwrap();
+        let desc_path = runtime_dir.join(format!("{gen_id}.json"));
+        let endpoint = ValidatedExtensionEndpoint::load(
+            &desc_path,
+            crate::browser::extension_host::MAKA_HOST_NAME,
+        )
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _peer) = published.accept().await.unwrap();
+            published.handshake(&mut stream).await.unwrap();
+            let _ = local_ipc::read_json(&mut stream).await;
+            drop(stream);
+        });
+
+        let Err(err) = ExtensionBrowserProvider::connect(endpoint).await else {
+            panic!("expected handshake failure on stale peer");
+        };
+        assert!(err.to_string().contains("handshake failed"), "{err}");
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
 }
