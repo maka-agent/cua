@@ -180,6 +180,24 @@ fn settle_show(request: Option<u64>, ordered: bool) {
     );
 }
 
+/// Clear `ORDERED_IN` when a repin is rejected so subsequent frames cannot
+/// falsely treat the overlay as still validly pinned until a fresh show/pin
+/// succeeds. When `request` is `Some`, delegates to `settle_show(request, false)`.
+fn reject_pin(request: Option<u64>) {
+    if request.is_some() {
+        settle_show(request, false);
+        return;
+    }
+    let mut cur = OVERLAY_ORDER.load(Ordering::Acquire);
+    while (cur & 3) == ORDERED_IN {
+        let next = (cur & !3) | ORDERED_OUT;
+        match OVERLAY_ORDER.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 /// Set when another window was raised over the overlay's pin target, so the
 /// render loop re-orders the overlay above it even though the target did not
 /// change and no cursor is animating.
@@ -1657,7 +1675,7 @@ fn render_loop(
                     Some(target_wid) => {
                         let windows = stack_without_overlays();
                         if !target_in_stack(target_wid, &windows) {
-                            settle_show(request, false);
+                            reject_pin(request);
                             pin_rejected = true;
                         } else {
                             let raise_front = target_is_frontmost_visible_window(
@@ -1778,6 +1796,7 @@ fn enqueue_pending_frame(queue: &Mutex<PendingFrameQueue>, mut next: PendingFram
     next.arrivals.retain(|arrival| !arrival.tx.is_closed());
     let mut guard = queue.lock().unwrap();
     let mut carried_z_order: Option<FrameZOrder> = None;
+    let mut carried_pin_rejected = false;
     let mut compacted = VecDeque::with_capacity(guard.frames.len() + 1);
     let can_replace_layers = !next.layers.is_empty();
     for mut frame in guard.frames.drain(..) {
@@ -1786,6 +1805,9 @@ fn enqueue_pending_frame(queue: &Mutex<PendingFrameQueue>, mut next: PendingFram
             release_layer_images(frame.layers);
             if frame.z_order.is_some() {
                 carried_z_order = frame.z_order;
+                carried_pin_rejected = false;
+            } else if frame.pin_rejected {
+                carried_pin_rejected = true;
             }
         } else {
             if let Some(z_order) = carried_z_order.take() {
@@ -1793,11 +1815,18 @@ fn enqueue_pending_frame(queue: &Mutex<PendingFrameQueue>, mut next: PendingFram
                     frame.z_order = Some(z_order);
                 }
             }
+            if carried_pin_rejected && frame.z_order.is_none() {
+                frame.pin_rejected = true;
+            }
+            carried_pin_rejected = false;
             compacted.push_back(frame);
         }
     }
     if next.z_order.is_none() {
         next.z_order = carried_z_order;
+        if carried_pin_rejected {
+            next.pin_rejected = true;
+        }
     }
     compacted.push_back(next);
     guard.frames = compacted;
@@ -1834,7 +1863,7 @@ unsafe fn apply_frame_z_order(z_order: Option<FrameZOrder>) -> bool {
                 .and_then(crate::windows::describe_window)
                 .is_some_and(|window| window.layer == 0 && window.is_on_screen);
             if !target_live {
-                settle_show(request, false);
+                reject_pin(request);
                 return false;
             }
             for win_ptr in windows {
@@ -2917,6 +2946,65 @@ mod tests {
         assert_eq!(resolve_arrival_outcome(false, false, true), ArrivalOutcome::NotPresented);
         assert_eq!(resolve_arrival_outcome(true, true, true), ArrivalOutcome::NotPresented);
         assert_eq!(resolve_arrival_outcome(true, false, false), ArrivalOutcome::NotPresented);
+    }
+
+    #[test]
+    fn rejected_repin_clears_ordered_in_so_next_arrival_is_not_presented() {
+        // Simulate an already-ordered-in overlay whose repin (request = None) fails.
+        OVERLAY_ORDER.store((9 << 2) | ORDERED_IN, Ordering::Release);
+        assert_eq!(order_state(), ORDERED_IN);
+        reject_pin(None);
+        assert_eq!(order_state(), ORDERED_OUT);
+
+        // Next arrival frame with z_order = None observes order_state() != ORDERED_IN -> NotPresented.
+        let z_order_ok = order_state() == ORDERED_IN;
+        assert_eq!(
+            resolve_arrival_outcome(z_order_ok, false, true),
+            ArrivalOutcome::NotPresented
+        );
+
+        // Also verify coalescing a pin-rejected plain frame into a subsequent arrival frame
+        // with z_order = None preserves pin_rejected = true.
+        let queue = Mutex::new(PendingFrameQueue::default());
+        let dummy_layer = || LayerContents {
+            layer_ptr: 1,
+            image: 0,
+            frame: [0.0; 4],
+            scale: 1.0,
+        };
+        assert!(enqueue_pending_frame(
+            &queue,
+            PendingFrame {
+                layers: vec![dummy_layer()],
+                arrivals: vec![],
+                painted_keys: HashMap::new(),
+                z_order: None,
+                pin_rejected: true,
+                generation: 1,
+            }
+        ));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert!(!enqueue_pending_frame(
+            &queue,
+            PendingFrame {
+                layers: vec![dummy_layer()],
+                arrivals: vec![CursorArrival {
+                    key: "s1".into(),
+                    move_seq: 1,
+                    tx,
+                }],
+                painted_keys: HashMap::from([("s1".into(), 1)]),
+                z_order: None,
+                pin_rejected: false,
+                generation: 1,
+            }
+        ));
+        let arrival_frame = pop_pending_frame(&queue).unwrap();
+        assert!(arrival_frame.pin_rejected);
+        assert_eq!(
+            resolve_arrival_outcome(true, arrival_frame.pin_rejected, true),
+            ArrivalOutcome::NotPresented
+        );
     }
 
     #[test]
