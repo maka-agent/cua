@@ -20,6 +20,10 @@ pub struct BrowserSetupDescriptor {
     pub product: BrowserProduct,
     pub product_name: &'static str,
     pub setup_url: &'static str,
+    /// The URI the rendered setup page reports as its document. Brave serves
+    /// `brave://` pages under the `chrome://` scheme, so it differs from
+    /// `setup_url` there.
+    pub document_url: &'static str,
     pub page_titles: &'static [&'static str],
     pub page_heading: &'static str,
     pub checkbox_label: &'static str,
@@ -36,13 +40,19 @@ const EDGE_TITLES: &[&str] = &[
     "Inspect with Microsoft Edge DevTools",
     "Inspect with Edge DevTools",
 ];
+const BRAVE_TITLES: &[&str] = &[
+    "Inspect with Chrome Developer Tools",
+    "Inspect with Brave Developer Tools",
+];
 const CHROME_TAB_CLOSE_LABELS: &[&str] = &["Close"];
 const EDGE_TAB_CLOSE_LABELS: &[&str] = &["Close tab"];
+const BRAVE_TAB_CLOSE_LABELS: &[&str] = &["Close", "Close tab"];
 
 const CHROME: BrowserSetupDescriptor = BrowserSetupDescriptor {
     product: BrowserProduct::GoogleChrome,
     product_name: "Google Chrome",
     setup_url: "chrome://inspect/#remote-debugging",
+    document_url: "chrome://inspect/#remote-debugging",
     page_titles: CHROME_TITLES,
     page_heading: "Remote debugging",
     checkbox_label: "Allow remote debugging for this browser instance",
@@ -53,6 +63,7 @@ const CHROMIUM: BrowserSetupDescriptor = BrowserSetupDescriptor {
     product: BrowserProduct::Chromium,
     product_name: "Chromium",
     setup_url: "chrome://inspect/#remote-debugging",
+    document_url: "chrome://inspect/#remote-debugging",
     page_titles: CHROMIUM_TITLES,
     page_heading: "Remote debugging",
     checkbox_label: "Allow remote debugging for this browser instance",
@@ -63,10 +74,22 @@ const EDGE: BrowserSetupDescriptor = BrowserSetupDescriptor {
     product: BrowserProduct::MicrosoftEdge,
     product_name: "Microsoft Edge",
     setup_url: "edge://inspect/#remote-debugging",
+    document_url: "edge://inspect/#remote-debugging",
     page_titles: EDGE_TITLES,
     page_heading: "Remote debugging",
     checkbox_label: "Allow remote debugging for this browser instance",
     tab_close_labels: EDGE_TAB_CLOSE_LABELS,
+};
+
+const BRAVE: BrowserSetupDescriptor = BrowserSetupDescriptor {
+    product: BrowserProduct::Brave,
+    product_name: "Brave",
+    setup_url: "brave://inspect/#remote-debugging",
+    document_url: "chrome://inspect/#remote-debugging",
+    page_titles: BRAVE_TITLES,
+    page_heading: "Remote debugging",
+    checkbox_label: "Allow remote debugging for this browser instance",
+    tab_close_labels: BRAVE_TAB_CLOSE_LABELS,
 };
 
 pub fn existing_profile_setup_descriptor(
@@ -76,6 +99,7 @@ pub fn existing_profile_setup_descriptor(
         BrowserProduct::GoogleChrome => Some(&CHROME),
         BrowserProduct::Chromium => Some(&CHROMIUM),
         BrowserProduct::MicrosoftEdge => Some(&EDGE),
+        BrowserProduct::Brave => Some(&BRAVE),
         _ => None,
     }
 }
@@ -86,26 +110,19 @@ mod tests {
 
     #[test]
     fn setup_is_limited_to_products_with_exact_descriptors() {
-        assert_eq!(
-            existing_profile_setup_descriptor(BrowserProduct::GoogleChrome)
-                .unwrap()
-                .setup_url,
-            "chrome://inspect/#remote-debugging"
-        );
-        assert_eq!(
-            existing_profile_setup_descriptor(BrowserProduct::MicrosoftEdge)
-                .unwrap()
-                .setup_url,
-            "edge://inspect/#remote-debugging"
-        );
-        assert_eq!(
-            existing_profile_setup_descriptor(BrowserProduct::Chromium)
-                .unwrap()
-                .product,
-            BrowserProduct::Chromium
-        );
         for product in [
+            BrowserProduct::GoogleChrome,
+            BrowserProduct::Chromium,
+            BrowserProduct::MicrosoftEdge,
             BrowserProduct::Brave,
+        ] {
+            assert_eq!(
+                existing_profile_setup_descriptor(product).unwrap().product,
+                product
+            );
+        }
+        for product in [
+            BrowserProduct::Helium,
             BrowserProduct::Firefox,
             BrowserProduct::Safari,
             BrowserProduct::Electron,

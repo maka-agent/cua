@@ -23,6 +23,11 @@ use foreign_types::ForeignType;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MousePostMode {
+    /// Post the same event through SkyLight and again through the public API.
+    /// An AppKit target receives both copies, so one logical event arrives
+    /// twice. Kept only until the remaining callers move to
+    /// [`MousePostMode::SkyLightPreferred`].
+    Both,
     /// Post each event exactly once: through SkyLight `SLEventPostToPid`, or
     /// through the public `CGEvent::post_to_pid` only when the SPI is absent.
     SkyLightPreferred,
@@ -38,10 +43,13 @@ enum PostRoute {
     SkyLight,
     PublicPid,
     Hid,
+    /// Legacy duplicate delivery: SkyLight, then the public API.
+    SkyLightAndPublic,
 }
 
 fn post_route(mode: MousePostMode, skylight_available: bool) -> PostRoute {
     match mode {
+        MousePostMode::Both => PostRoute::SkyLightAndPublic,
         MousePostMode::SkyLightPreferred if skylight_available => PostRoute::SkyLight,
         MousePostMode::SkyLightPreferred | MousePostMode::PublicOnly => PostRoute::PublicPid,
         MousePostMode::HidOnly => PostRoute::Hid,
@@ -69,6 +77,10 @@ fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
         }
         PostRoute::PublicPid => event.post_to_pid(pid as libc::pid_t),
         PostRoute::Hid => event.post(core_graphics::event::CGEventTapLocation::HID),
+        PostRoute::SkyLightAndPublic => {
+            crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false);
+            event.post_to_pid(pid as libc::pid_t);
+        }
     }
 }
 
@@ -124,7 +136,7 @@ pub fn click_at_xy(
         None,
         count,
         modifiers,
-        MousePostMode::SkyLightPreferred,
+        MousePostMode::Both,
     )
 }
 
@@ -224,21 +236,23 @@ fn click_at_xy_desktop_inner(
     unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
     std::thread::sleep(std::time::Duration::from_millis(40));
     let result = super::keyboard::with_global_modifier_keys(modifiers, |flags| {
-        if !modifiers.is_empty() {
-            // Prime AppKit's cursor-tracking state after the physical modifiers
-            // are down so the modified mouseDown preserves the existing
-            // selection. Leave ordinary clicks on their established event path.
-            let moved = CGEvent::new_mouse_event(
-                source.clone(),
-                CGEventType::MouseMoved,
-                point,
-                CGMouseButton::Left,
-            )
-            .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(move) failed"))?;
-            moved.set_flags(flags);
-            dispatch_mouse_event(PostRoute::Hid, 0, &moved);
-            std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
-        }
+        // The warp posts no mouse event, so a view that arms a control on
+        // pointer movement (Blender's buttons, other hover-gated custom views)
+        // never sees the pointer arrive and ignores the press. Post one
+        // MouseMoved at the target first, as a physical mouse would, so AppKit
+        // re-evaluates tracking areas there. With modifiers it follows the
+        // physical modifier keys, so the modified mouseDown preserves the
+        // existing selection.
+        let moved = CGEvent::new_mouse_event(
+            source.clone(),
+            CGEventType::MouseMoved,
+            point,
+            CGMouseButton::Left,
+        )
+        .map_err(|_| anyhow::anyhow!("CGEvent::new_mouse_event(move) failed"))?;
+        moved.set_flags(flags);
+        dispatch_mouse_event(PostRoute::Hid, 0, &moved);
+        std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
 
         for pair_index in 0..count.max(1) {
             let down = CGEvent::new_mouse_event(source.clone(), down_ty, point, btn)
@@ -320,36 +334,6 @@ pub fn scroll_wheel_desktop(
     delta_x_per_tick: i32,
     ticks: usize,
 ) -> anyhow::Result<()> {
-    scroll_wheel_desktop_units(
-        prompt,
-        x,
-        y,
-        delta_y_per_tick,
-        delta_x_per_tick,
-        ticks,
-        false,
-    )
-}
-
-pub fn scroll_pixels_desktop(
-    prompt: PromptInput,
-    x: f64,
-    y: f64,
-    delta_y: i32,
-    delta_x: i32,
-) -> anyhow::Result<()> {
-    scroll_wheel_desktop_units(prompt, x, y, delta_y, delta_x, 1, true)
-}
-
-fn scroll_wheel_desktop_units(
-    prompt: PromptInput,
-    x: f64,
-    y: f64,
-    delta_y_per_tick: i32,
-    delta_x_per_tick: i32,
-    ticks: usize,
-    precise: bool,
-) -> anyhow::Result<()> {
     use core_graphics::event::ScrollEventUnit;
 
     crate::security_prompt::refuse_point(prompt, x, y)?;
@@ -361,16 +345,8 @@ fn scroll_wheel_desktop_units(
         // PIXEL units, a null source, and scales each logical wheel notch to ten
         // pixels. Keep that exact controller convention instead of attaching
         // synthetic source state unrelated to the physical pointer we warped.
-        let wheel_y = if precise {
-            delta_y_per_tick
-        } else {
-            (delta_y_per_tick / 12).clamp(-100, 100)
-        };
-        let wheel_x = if precise {
-            delta_x_per_tick
-        } else {
-            (delta_x_per_tick / 12).clamp(-100, 100)
-        };
+        let wheel_y = (delta_y_per_tick / 12).clamp(-100, 100);
+        let wheel_x = (delta_x_per_tick / 12).clamp(-100, 100);
         let event_ref = unsafe {
             CGEventCreateScrollWheelEvent2(
                 std::ptr::null_mut(),
@@ -424,8 +400,8 @@ extern "C" {
 
 /// Like `click_at_xy` but also targets a specific window. Foreground delivery
 /// uses the supplied window-local point with one public pid post. Background
-/// delivery uses the same window-local point through the SkyLight route, with
-/// a public fallback only when the private symbol is unavailable.
+/// delivery stamps the window-local point through SkyLight, with a public
+/// fallback if the symbol is unavailable.
 // The flattened arguments mirror the native event fields used by existing callers.
 #[allow(clippy::too_many_arguments)]
 pub fn click_at_xy_with_window_local(
@@ -441,7 +417,7 @@ pub fn click_at_xy_with_window_local(
 ) -> anyhow::Result<()> {
     match delivery {
         WindowClickDelivery::Background => {
-            click_at_xy_background(pid, x, y, wx, wy, wid, count, modifiers)
+            click_at_xy_chromium(pid, x, y, wx, wy, wid, count, modifiers)
         }
         WindowClickDelivery::Foreground => click_at_xy_inner(
             pid,
@@ -451,6 +427,39 @@ pub fn click_at_xy_with_window_local(
             count,
             modifiers,
             MousePostMode::PublicOnly,
+        ),
+    }
+}
+
+/// A single left click routed like [`click_at_xy_with_window_local`] that asks
+/// `still_target` once more after the cursor primers settle, right before the
+/// target mouse-down. Returns `Ok(false)`, with no button event at the target
+/// point, when it answers no, so a hover change during priming cannot turn the
+/// click onto whatever replaced the target.
+#[allow(clippy::too_many_arguments)]
+pub fn click_at_xy_with_window_local_if(
+    pid: i32,
+    x: f64,
+    y: f64,
+    wx: f64,
+    wy: f64,
+    wid: u32,
+    delivery: WindowClickDelivery,
+    still_target: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
+    match delivery {
+        WindowClickDelivery::Background => {
+            click_at_xy_chromium_if(pid, x, y, wx, wy, wid, 1, &[], still_target)
+        }
+        WindowClickDelivery::Foreground => click_at_xy_inner_if(
+            pid,
+            (x, y),
+            Some((wx, wy)),
+            Some(wid),
+            1,
+            &[],
+            MousePostMode::PublicOnly,
+            still_target,
         ),
     }
 }
@@ -465,6 +474,30 @@ fn click_at_xy_inner(
     modifiers: &[&str],
     post_mode: MousePostMode,
 ) -> anyhow::Result<()> {
+    click_at_xy_inner_if(
+        pid,
+        screen,
+        window_local,
+        wid,
+        count,
+        modifiers,
+        post_mode,
+        &|| true,
+    )
+    .map(drop)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn click_at_xy_inner_if(
+    pid: i32,
+    screen: (f64, f64),
+    window_local: Option<(f64, f64)>,
+    wid: Option<u32>,
+    count: usize,
+    modifiers: &[&str],
+    post_mode: MousePostMode,
+    still_target: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
     let (x, y) = screen;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -494,9 +527,13 @@ fn click_at_xy_inner(
             window_local,
             wid,
             click_group_id,
+            3,
             post_mode,
         );
         std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+        if !still_target() {
+            return Ok(false);
+        }
 
         for pair_index in 0..count {
             let click_state = (pair_index + 1) as i64;
@@ -551,7 +588,7 @@ fn click_at_xy_inner(
                 std::thread::sleep(cua_driver_core::input_pacing::multi_click_gap());
             }
         }
-        Ok(())
+        Ok(true)
     })
 }
 
@@ -574,26 +611,48 @@ pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
     let activated =
         crate::input::skylight::activate_without_raise_with(pid as libc::pid_t, wid, false);
     // Match Swift's settle interval so AppKit updates its active/key-window
-    // routing before the mouseMoved + target stream arrives.
+    // routing before the mouseMoved + primer + target stream arrives.
     std::thread::sleep(std::time::Duration::from_millis(50));
     activated
 }
 
-/// A pointer-tracking move followed by the requested target down/up pairs.
-/// Off-window mouse clicks can reach a previously hit-tested view, so focus
-/// preparation stays separate from the real click gesture.
+/// Event kinds in the pure route plan for the Chromium-compatible background
+/// left-click recipe.
+///
+/// The sequence stays PID/window-routed throughout. The caller must first run
+/// [`prepare_background_pixel_click`] for background delivery, then re-pin any
+/// cursor overlay before entering this event stream.
+///  1. Stamped `mouseMoved` at target coords (f0=2, cursor-state primer).
+///  2. Off-screen primer down/up at (-1, -1) (f0=1/2) — satisfies Chromium's
+///     user-activation gate without hitting any DOM element.
+///  3. Target down/up pair(s) at real coordinates (f0=3/3), clickState 1→N.
+///
+/// All events carry:
+///  - f0  = gesture phase marker (move=2, primerDown=1, primerUp=2, target=3)
+///  - f1  = mouseEventClickState (1 for single, 1→2 for double)
+///  - f3  = 0  (left button)
+///  - f7  = 3  (NSEventSubtypeTouch)
+///  - f40 = target pid   (Chromium synthetic-event filter)
+///  - f51 / f91 / f92 = CGWindowID (window routing)
+///  - f58 = constant click-group ID across all events (gesture coalescing)
+///  - `CGEventSetWindowLocation` per-event: the window-local point, as
+///    WindowServer stamps a real click; the off-screen primer keeps (-1, -1)
+///
+/// Uses the SkyLight route required by Chromium-compatible targets, with the
+/// public API only as a fallback when the private symbol is unavailable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BackgroundClickEventKind {
+enum ChromiumClickEventKind {
     Move,
     Down,
     Up,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct BackgroundClickRouteStep {
-    kind: BackgroundClickEventKind,
+struct ChromiumClickRouteStep {
+    kind: ChromiumClickEventKind,
     event_location: (f64, f64),
-    window_location: (f64, f64),
+    skylight_window_location: (f64, f64),
+    public_window_location: (f64, f64),
     click_state: i64,
     phase: i64,
     button_number: i64,
@@ -601,57 +660,171 @@ struct BackgroundClickRouteStep {
     delay_after_ms: u64,
 }
 
-fn background_click_route_plan(
+/// Whether the background drag stamps the window-local point as its
+/// `CGEventSetWindowLocation` (macOS 27+) rather than the screen point. On
+/// macOS 27 a screen-point stamp arrives as `locationInWindow == (screen_x,
+/// height - screen_y)`, so the drag lands shifted by the window's origin.
+fn window_location_is_window_local() -> bool {
+    static WINDOW_LOCAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINDOW_LOCAL.get_or_init(|| {
+        crate::tools::macos_product_version()
+            .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
+            .is_some_and(|major| major >= 27)
+    })
+}
+
+/// Settle after the route's stamped `mouseMoved`, so the target updates its
+/// cursor state before the primer (Swift `MouseInput.swift`, v0.1: "one
+/// frame+ after mouseMoved"). Not bisected.
+const CHROMIUM_MOVE_SETTLE_MS: u64 = 15;
+/// Gap between the off-screen primer and the target pair, so Chromium sees
+/// two gestures rather than one run-on (Swift `MouseInput.swift`, v0.1:
+/// "≥1 frame"). The bound is one frame; this keeps Swift's margin, since it
+/// was never bisected on Chrome, Electron and GPUI.
+const CHROMIUM_PRIMER_GAP_MS: u64 = 100;
+
+impl ChromiumClickRouteStep {
+    /// The first button event at the target point; everything before it is the
+    /// cursor primer and the off-screen activation primer.
+    fn is_first_target_down(&self) -> bool {
+        self.kind == ChromiumClickEventKind::Down && self.phase == 3 && self.click_state == 1
+    }
+}
+
+fn chromium_click_route_plan(
     screen_x: f64,
     screen_y: f64,
     win_local_x: f64,
     win_local_y: f64,
     count: usize,
-) -> Vec<BackgroundClickRouteStep> {
+) -> Vec<ChromiumClickRouteStep> {
     let screen_target = (screen_x, screen_y);
-    let window_target = (win_local_x, win_local_y);
-    let mut steps = vec![BackgroundClickRouteStep {
-        kind: BackgroundClickEventKind::Move,
-        event_location: screen_target,
-        window_location: window_target,
-        click_state: 0,
-        phase: 2,
-        button_number: 0,
-        subtype: 3,
-        delay_after_ms: 15,
-    }];
-
-    for pair_index in 1..=count {
-        let click_state = pair_index as i64;
-        steps.push(BackgroundClickRouteStep {
-            kind: BackgroundClickEventKind::Down,
+    let local_target = (win_local_x, win_local_y);
+    let off_screen = (-1.0, -1.0);
+    let mut steps = vec![
+        ChromiumClickRouteStep {
+            kind: ChromiumClickEventKind::Move,
             event_location: screen_target,
-            window_location: window_target,
+            skylight_window_location: local_target,
+            public_window_location: local_target,
+            click_state: 0,
+            phase: 2,
+            button_number: 0,
+            subtype: 3,
+            delay_after_ms: CHROMIUM_MOVE_SETTLE_MS,
+        },
+        ChromiumClickRouteStep {
+            kind: ChromiumClickEventKind::Down,
+            event_location: off_screen,
+            skylight_window_location: off_screen,
+            public_window_location: off_screen,
+            click_state: 1,
+            phase: 1,
+            button_number: 0,
+            subtype: 3,
+            delay_after_ms: 1,
+        },
+        ChromiumClickRouteStep {
+            kind: ChromiumClickEventKind::Up,
+            event_location: off_screen,
+            skylight_window_location: off_screen,
+            public_window_location: off_screen,
+            click_state: 1,
+            phase: 2,
+            button_number: 0,
+            subtype: 3,
+            delay_after_ms: CHROMIUM_PRIMER_GAP_MS,
+        },
+    ];
+
+    let click_pairs = count.clamp(1, 2);
+    for pair_index in 1..=click_pairs {
+        let click_state = pair_index as i64;
+        steps.push(ChromiumClickRouteStep {
+            kind: ChromiumClickEventKind::Down,
+            event_location: screen_target,
+            skylight_window_location: local_target,
+            public_window_location: local_target,
             click_state,
             phase: 3,
             button_number: 0,
             subtype: 3,
             delay_after_ms: 1,
         });
-        steps.push(BackgroundClickRouteStep {
-            kind: BackgroundClickEventKind::Up,
+        steps.push(ChromiumClickRouteStep {
+            kind: ChromiumClickEventKind::Up,
             event_location: screen_target,
-            window_location: window_target,
+            skylight_window_location: local_target,
+            public_window_location: local_target,
             click_state,
             phase: 3,
             button_number: 0,
             subtype: 3,
-            delay_after_ms: if pair_index < count { 80 } else { 0 },
+            delay_after_ms: if pair_index < click_pairs { 80 } else { 0 },
         });
     }
     steps
 }
 
-/// Post one window-targeted background click sequence. `CGEvent::new_mouse_event` starts with the screen-space location.
-/// `CGEventSetWindowLocation` receives the window-local point for both SkyLight
-/// and the public PID fallback; the event's global location stays separate.
+/// Native mouse route plan for background left-clicks on toolkits that read
+/// delivered `NSEvent` coordinates (such as Java AWT/Swing) and do not need
+/// Chromium's off-screen `(-1, -1)` activation primer or 1 ms tap hold.
+fn native_mouse_click_route_plan(
+    screen_target: (f64, f64),
+    win_local_target: (f64, f64),
+    count: usize,
+    pacing_ms: (u64, u64, u64),
+) -> Vec<ChromiumClickRouteStep> {
+    let (primer_settle_ms, hold_ms, multi_gap_ms) = pacing_ms;
+    let click_pairs = count.max(1);
+    let mut steps = Vec::with_capacity(1 + click_pairs * 2);
+    steps.push(ChromiumClickRouteStep {
+        kind: ChromiumClickEventKind::Move,
+        event_location: screen_target,
+        skylight_window_location: win_local_target,
+        public_window_location: win_local_target,
+        click_state: 0,
+        phase: 2,
+        button_number: 0,
+        subtype: 0,
+        delay_after_ms: primer_settle_ms,
+    });
+    for pair_index in 1..=click_pairs {
+        let click_state = pair_index as i64;
+        steps.push(ChromiumClickRouteStep {
+            kind: ChromiumClickEventKind::Down,
+            event_location: screen_target,
+            skylight_window_location: win_local_target,
+            public_window_location: win_local_target,
+            click_state,
+            phase: 3,
+            button_number: 0,
+            subtype: 0,
+            delay_after_ms: hold_ms,
+        });
+        steps.push(ChromiumClickRouteStep {
+            kind: ChromiumClickEventKind::Up,
+            event_location: screen_target,
+            skylight_window_location: win_local_target,
+            public_window_location: win_local_target,
+            click_state,
+            phase: 3,
+            button_number: 0,
+            subtype: 0,
+            delay_after_ms: if pair_index < click_pairs {
+                multi_gap_ms
+            } else {
+                0
+            },
+        });
+    }
+    steps
+}
+
+/// Post the route plan for a native background mouse left-click (no off-screen
+/// primer, `subtype=0`, pacing-configured down->up hold).
 #[allow(clippy::too_many_arguments)]
-pub fn click_at_xy_background(
+pub fn click_at_xy_native_mouse(
     pid: i32,
     screen_x: f64,
     screen_y: f64,
@@ -661,16 +834,78 @@ pub fn click_at_xy_background(
     count: usize,
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
+    let primer_ms = cua_driver_core::input_pacing::mouse_primer_settle().as_millis() as u64;
+    let hold_ms = cua_driver_core::input_pacing::click_gap().as_millis() as u64;
+    let multi_ms = cua_driver_core::input_pacing::multi_click_gap().as_millis() as u64;
+    let route_plan = native_mouse_click_route_plan(
+        (screen_x, screen_y),
+        (win_local_x, win_local_y),
+        count,
+        (primer_ms, hold_ms, multi_ms),
+    );
+    post_background_click_route_plan_if(pid, wid, route_plan, modifiers, &|| true).map(drop)
+}
+
+/// Post the route plan for the Chromium-compatible background left-click
+/// recipe. `CGEvent::new_mouse_event` starts with the screen-space location,
+/// and `CGEventSetWindowLocation` gets the window-local point on both the
+/// SkyLight and the public PID route, the values a real click carries.
+#[allow(clippy::too_many_arguments)]
+pub fn click_at_xy_chromium(
+    pid: i32,
+    screen_x: f64,
+    screen_y: f64,
+    win_local_x: f64,
+    win_local_y: f64,
+    wid: u32,
+    count: usize,
+    modifiers: &[&str],
+) -> anyhow::Result<()> {
+    click_at_xy_chromium_if(
+        pid,
+        screen_x,
+        screen_y,
+        win_local_x,
+        win_local_y,
+        wid,
+        count,
+        modifiers,
+        &|| true,
+    )
+    .map(drop)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn click_at_xy_chromium_if(
+    pid: i32,
+    screen_x: f64,
+    screen_y: f64,
+    win_local_x: f64,
+    win_local_y: f64,
+    wid: u32,
+    count: usize,
+    modifiers: &[&str],
+    still_target: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
+    let route_plan = chromium_click_route_plan(screen_x, screen_y, win_local_x, win_local_y, count);
+    post_background_click_route_plan_if(pid, wid, route_plan, modifiers, still_target)
+}
+
+fn post_background_click_route_plan_if(
+    pid: i32,
+    wid: u32,
+    route_plan: Vec<ChromiumClickRouteStep>,
+    modifiers: &[&str],
+    still_target: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
-    let route_plan =
-        background_click_route_plan(screen_x, screen_y, win_local_x, win_local_y, count);
     let flags = parse_modifier_flags(modifiers);
     let window_id = wid as i64;
 
-    // All events share the same click-group ID so WindowServer / Chromium
+    // All events share the same click-group ID so WindowServer / target views
     // treat the sequence as one gesture (Swift: field 58).
     let click_group_id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -679,7 +914,7 @@ pub fn click_at_xy_background(
 
     // Stamp required fields onto a CGEvent.  All captured values are Copy so
     // this closure is Fn (callable multiple times).
-    let stamp = |event: &CGEvent, step: &BackgroundClickRouteStep| {
+    let stamp = |event: &CGEvent, step: &ChromiumClickRouteStep| {
         let ptr = event.as_ptr() as *mut std::ffi::c_void;
         let set = |f: u32, v: i64| {
             crate::input::skylight::set_integer_field(ptr, f, v);
@@ -687,7 +922,7 @@ pub fn click_at_xy_background(
         set(0, step.phase); // kCGMouseEventNumber (gesture phase)
         set(1, step.click_state); // kCGMouseEventClickState
         set(3, step.button_number); // kCGMouseEventButtonNumber (left)
-        set(7, step.subtype); // kCGMouseEventSubtype (NSEventSubtypeTouch)
+        set(7, step.subtype); // kCGMouseEventSubtype
         set(40, pid as i64); // Chromium synthetic-event filter
         if window_id != 0 {
             set(51, window_id); // windowNumber (NSEvent bridge equivalent)
@@ -697,13 +932,13 @@ pub fn click_at_xy_background(
         set(58, click_group_id); // click-group ID (gesture coalescing)
         crate::input::skylight::set_window_location(
             ptr,
-            step.window_location.0,
-            step.window_location.1,
+            step.skylight_window_location.0,
+            step.skylight_window_location.1,
         );
         set_explicit_flags(event, flags);
     };
 
-    let post = |event: &CGEvent, _step: &BackgroundClickRouteStep| {
+    let post = |event: &CGEvent, _step: &ChromiumClickRouteStep| {
         dispatch_mouse_event(
             post_route(MousePostMode::SkyLightPreferred, skylight_available()),
             pid,
@@ -712,10 +947,19 @@ pub fn click_at_xy_background(
     };
 
     for step in route_plan {
+        if step.is_first_target_down() && !still_target() {
+            return Ok(false);
+        }
         let (event_type, error_label) = match step.kind {
-            BackgroundClickEventKind::Move => (CGEventType::MouseMoved, "mouseMoved"),
-            BackgroundClickEventKind::Down => (CGEventType::LeftMouseDown, "target down"),
-            BackgroundClickEventKind::Up => (CGEventType::LeftMouseUp, "target up"),
+            ChromiumClickEventKind::Move => (CGEventType::MouseMoved, "mouseMoved"),
+            ChromiumClickEventKind::Down if step.phase == 1 => {
+                (CGEventType::LeftMouseDown, "primer down")
+            }
+            ChromiumClickEventKind::Up if step.phase == 2 => {
+                (CGEventType::LeftMouseUp, "primer up")
+            }
+            ChromiumClickEventKind::Down => (CGEventType::LeftMouseDown, "target down"),
+            ChromiumClickEventKind::Up => (CGEventType::LeftMouseUp, "target up"),
         };
         let event = CGEvent::new_mouse_event(
             source.clone(),
@@ -731,7 +975,7 @@ pub fn click_at_xy_background(
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// Window drag with an observer called for every native pointer position.
@@ -792,8 +1036,8 @@ where
         pid,
         (from_x, from_y),
         (to_x, to_y),
-        wid,
         (from_x - local_x, from_y - local_y),
+        wid,
         duration_ms,
         steps,
         modifiers,
@@ -835,13 +1079,17 @@ const DRAG_SESSION_HOLD: std::time::Duration = std::time::Duration::from_millis(
 const DRAG_SESSION_TICK_MS: u64 = 16;
 /// How often a background drag looks for a drag-and-drop session while it
 /// waits between path steps.
-const DRAG_SESSION_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+const DRAG_SESSION_POLL: std::time::Duration = std::time::Duration::from_millis(4);
 
 /// Event kinds in the background drag plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackgroundDragEventKind {
     /// Stamped `mouseMoved` at the start point (cursor-tracking primer).
     Move,
+    /// Off-screen left down/up at (-1, -1): the same Chromium user-activation
+    /// primer the background click recipe sends before its target pair.
+    PrimerDown,
+    PrimerUp,
     Down,
     Dragged,
     Up,
@@ -850,10 +1098,9 @@ enum BackgroundDragEventKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BackgroundDragStep {
     kind: BackgroundDragEventKind,
-    /// Global event location.
-    /// Window-local routing coordinates are derived at dispatch.
+    /// Screen point: the event location.
     point: (f64, f64),
-    /// Field 0 gesture phase: move 2, gesture 3.
+    /// Field 0 gesture phase: move 2, primer down 1, primer up 2, gesture 3.
     phase: i64,
     click_state: i64,
     delay_after_ms: u64,
@@ -861,8 +1108,10 @@ struct BackgroundDragStep {
 
 /// The complete background drag gesture, as data.
 ///
-/// One move primes cursor tracking, then one down, interpolated drags and one up
-/// make the gesture. Every event is posted exactly once.
+/// One stamped move primes the target's cursor-tracking state, an off-screen
+/// primer click satisfies Chromium's user-activation gate, and then one
+/// down, `steps` interpolated drags and one up make the gesture. Every event
+/// is posted exactly once.
 fn background_drag_plan(
     from: (f64, f64),
     to: (f64, f64),
@@ -872,6 +1121,7 @@ fn background_drag_plan(
     use BackgroundDragEventKind::*;
     let steps = steps.max(1);
     let step_delay_ms = duration_ms / steps as u64;
+    let off_screen = (-1.0, -1.0);
     let step = |kind, point, phase, click_state, delay_after_ms| BackgroundDragStep {
         kind,
         point,
@@ -879,8 +1129,10 @@ fn background_drag_plan(
         click_state,
         delay_after_ms,
     };
-    let mut plan = Vec::with_capacity(steps + 3);
+    let mut plan = Vec::with_capacity(steps + 5);
     plan.push(step(Move, from, 2, 0, 15));
+    plan.push(step(PrimerDown, off_screen, 1, 1, 1));
+    plan.push(step(PrimerUp, off_screen, 2, 1, 100));
     // A short hold before the first drag lets drag sources (NSTableView,
     // Chromium pointer capture) arm their tracking.
     plan.push(step(Down, from, 3, 1, 30));
@@ -900,13 +1152,28 @@ fn background_drag_plan(
     plan
 }
 
+impl BackgroundDragStep {
+    /// The `CGEventSetWindowLocation` stamp. `stamp_origin` is the window's
+    /// screen origin on macOS 27+, which reads the stamp as window-local, and
+    /// `(0, 0)` before, which reads it as the screen point. The off-screen
+    /// primer keeps `(-1, -1)` either way, as the click recipe does.
+    fn window_location(&self, stamp_origin: (f64, f64)) -> (f64, f64) {
+        if self.point == (-1.0, -1.0) {
+            return self.point;
+        }
+        (self.point.0 - stamp_origin.0, self.point.1 - stamp_origin.1)
+    }
+}
+
 /// Background press-drag-release addressed to one window of `pid`.
 ///
 /// This is the background click route stretched over a gesture: every event
 /// is posted to the process (SkyLight `SLEventPostToPid`, or the public
 /// per-pid API only when the SPI is absent), carries the exact window in the
 /// routing fields (f51/f91/f92), the target pid (f40) and one gesture ID
-/// (f58), and is stamped with its own window-local location. The hardware pointer is never
+/// (f58), and is stamped with its own location: window-local on macOS 27+,
+/// using `window_origin` (the window's screen origin), the screen point
+/// before. The hardware pointer is never
 /// warped and nothing is posted to the global HID tap, so the user's pointer,
 /// frontmost app and window order stay as they were. The caller makes the
 /// window AppKit-key without raising it first
@@ -924,8 +1191,8 @@ pub fn drag_at_xy_background<F, G>(
     pid: i32,
     from: (f64, f64),
     to: (f64, f64),
-    wid: u32,
     window_origin: (f64, f64),
+    wid: u32,
     duration_ms: u64,
     steps: usize,
     modifiers: &[&str],
@@ -973,15 +1240,23 @@ where
     let route = post_route(MousePostMode::SkyLightPreferred, skylight_available());
     let window_id = wid as i64;
 
+    let stamp_origin = if window_location_is_window_local() {
+        window_origin
+    } else {
+        (0.0, 0.0)
+    };
     let mut session: Option<bool> = None;
     for step in background_drag_plan(from, to, steps, duration_ms) {
         if session.is_some() && step.kind == Dragged {
             continue;
         }
-        // The tracking move uses touch subtype; the gesture is a plain mouse
-        // drag, matching foreground delivery.
+        // (type, button, button number, subtype). Primers keep the click
+        // recipe's left button and touch subtype; the gesture itself is a
+        // plain mouse drag (subtype 0), like the foreground drag.
         let (event_type, event_button, event_button_number, subtype) = match step.kind {
             Move => (CGEventType::MouseMoved, CGMouseButton::Left, 0, 3),
+            PrimerDown => (CGEventType::LeftMouseDown, CGMouseButton::Left, 0, 3),
+            PrimerUp => (CGEventType::LeftMouseUp, CGMouseButton::Left, 0, 3),
             Down => (down_type, cg_button, button_number, 0),
             Dragged => (dragged_type, cg_button, button_number, 0),
             Up => (up_type, cg_button, button_number, 0),
@@ -1009,7 +1284,8 @@ where
             set(91, window_id);
             set(92, window_id);
             set(58, gesture_id);
-            let (stamp_x, stamp_y) = (point.0 - window_origin.0, point.1 - window_origin.1);
+            let stamped = BackgroundDragStep { point, ..step };
+            let (stamp_x, stamp_y) = stamped.window_location(stamp_origin);
             crate::input::skylight::set_window_location(ptr, stamp_x, stamp_y);
             set_explicit_flags(&event, flags);
             dispatch_mouse_event(route, pid, &event);
@@ -1025,25 +1301,16 @@ where
             }
             continue;
         }
-        // Check for a system drag-and-drop session at most once per step (or
-        // every DRAG_SESSION_POLL on slower steps) so we don't hammer
-        // WindowServer with CGWindowListCopyWindowInfo on every 4ms slice.
-        let open = if step.delay_after_ms == 0 {
-            session_open()
-        } else {
-            let step_end =
-                std::time::Instant::now() + std::time::Duration::from_millis(step.delay_after_ms);
-            loop {
-                let left = step_end.saturating_duration_since(std::time::Instant::now());
-                if !left.is_zero() {
-                    std::thread::sleep(left.min(DRAG_SESSION_POLL));
-                }
-                let found = session_open();
-                if found || std::time::Instant::now() >= step_end {
-                    break found;
-                }
-            }
-        };
+        // A session can start and end within one step's delay, dropping
+        // wherever the path stands then, so look for it in short slices.
+        let step_end =
+            std::time::Instant::now() + std::time::Duration::from_millis(step.delay_after_ms);
+        let mut open = session_open();
+        while !open && std::time::Instant::now() < step_end {
+            let left = step_end.saturating_duration_since(std::time::Instant::now());
+            std::thread::sleep(left.min(DRAG_SESSION_POLL));
+            open = session_open();
+        }
         if open {
             // Hold the drop point until the session ends there.
             observe(to.0, to.1);
@@ -1416,7 +1683,7 @@ pub enum DragButton {
 /// only when the SPI is absent. Window-local stamping mirrors
 /// `right_click_at_xy_with_window_local`.
 pub fn middle_click_at_xy(pid: i32, x: f64, y: f64, modifiers: &[&str]) -> anyhow::Result<()> {
-    right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Center)
+    right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Center, 3)
 }
 
 pub fn middle_click_at_xy_with_window_local(
@@ -1436,12 +1703,13 @@ pub fn middle_click_at_xy_with_window_local(
         Some(wid),
         modifiers,
         CGMouseButton::Center,
+        3,
     )
 }
 
 /// Right-click at `(x, y)` with optional modifier keys (no window routing).
 pub fn right_click_at_xy(pid: i32, x: f64, y: f64, modifiers: &[&str]) -> anyhow::Result<()> {
-    right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Right)
+    right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Right, 3)
 }
 
 /// Like `right_click_at_xy` but stamps `CGEventSetWindowLocation` with the
@@ -1458,6 +1726,7 @@ pub fn right_click_at_xy(pid: i32, x: f64, y: f64, modifiers: &[&str]) -> anyhow
 /// once, through SkyLight (the public API only when the SPI is absent). Posting
 /// the same event through both transports delivered it to an AppKit view twice,
 /// so one right click arrived as down, down, up, up (#4679).
+#[allow(clippy::too_many_arguments)]
 pub fn right_click_at_xy_with_window_local(
     pid: i32,
     x: f64,
@@ -1466,6 +1735,7 @@ pub fn right_click_at_xy_with_window_local(
     wy: f64,
     wid: u32,
     modifiers: &[&str],
+    java_awt: bool,
 ) -> anyhow::Result<()> {
     right_click_at_xy_inner(
         pid,
@@ -1475,9 +1745,11 @@ pub fn right_click_at_xy_with_window_local(
         Some(wid),
         modifiers,
         CGMouseButton::Right,
+        if java_awt { 0 } else { 3 },
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn right_click_at_xy_inner(
     pid: i32,
     x: f64,
@@ -1486,6 +1758,7 @@ fn right_click_at_xy_inner(
     wid: Option<u32>,
     modifiers: &[&str],
     button: CGMouseButton,
+    subtype: i64,
 ) -> anyhow::Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1513,6 +1786,7 @@ fn right_click_at_xy_inner(
         window_local,
         wid,
         click_group_id,
+        subtype,
         MousePostMode::SkyLightPreferred,
     );
     std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
@@ -1528,7 +1802,7 @@ fn right_click_at_xy_inner(
         click_group_id,
         1,
         button_number,
-        3,
+        subtype,
         MousePostMode::SkyLightPreferred,
     );
     std::thread::sleep(cua_driver_core::input_pacing::click_gap());
@@ -1544,7 +1818,7 @@ fn right_click_at_xy_inner(
         click_group_id,
         1,
         button_number,
-        3,
+        subtype,
         MousePostMode::SkyLightPreferred,
     );
 
@@ -1553,8 +1827,12 @@ fn right_click_at_xy_inner(
 
 /// Post a mouse event to `pid`.
 ///
-/// The selected transport posts each event once. Background delivery prefers
-/// SkyLight and uses the public PID API only when the SPI is unavailable.
+/// Matches Swift's `MouseInput.postBoth(_:toPid:)`:
+/// - Fires `SLEventPostToPid` (SkyLight path — reaches backgrounded Chromium/Catalyst).
+/// - Also fires `CGEvent::post_to_pid` (public path — lands on AppKit targets where
+///   SkyLight mouse delivery drops).
+///
+/// Both are always posted in sequence regardless of whether the other succeeded.
 ///
 /// Field stamps applied (always):
 /// - f40 = `pid`  (Chromium's synthetic-event filter)
@@ -1593,7 +1871,7 @@ pub(super) fn post_mouse_event(
         click_state,
         button_number,
         subtype,
-        MousePostMode::SkyLightPreferred,
+        MousePostMode::Both,
     );
 }
 
@@ -1648,6 +1926,7 @@ fn post_mouse_event_with_mode(
 /// default Rust pixel path had dropped. Click-state 0 / no button (move events
 /// carry no button); window-routing fields still stamped so the move reaches the
 /// right backgrounded window.
+#[allow(clippy::too_many_arguments)]
 fn post_mouse_moved_primer(
     pid: i32,
     source: &CGEventSource,
@@ -1655,6 +1934,7 @@ fn post_mouse_moved_primer(
     window_local: Option<(f64, f64)>,
     wid: Option<u32>,
     click_group_id: Option<i64>,
+    subtype: i64,
     mode: MousePostMode,
 ) {
     if let Ok(mv) = CGEvent::new_mouse_event(
@@ -1663,7 +1943,17 @@ fn post_mouse_moved_primer(
         point,
         CGMouseButton::Left,
     ) {
-        post_mouse_event_with_mode(pid, &mv, window_local, wid, click_group_id, 0, 0, 3, mode);
+        post_mouse_event_with_mode(
+            pid,
+            &mv,
+            window_local,
+            wid,
+            click_group_id,
+            0,
+            0,
+            subtype,
+            mode,
+        );
     }
 }
 
@@ -1709,62 +1999,8 @@ pub fn scroll_wheel_at_xy(
     delta_x_per_tick: i32,
     ticks: usize,
 ) -> anyhow::Result<()> {
-    scroll_wheel_at_xy_units(
-        pid,
-        screen_x,
-        screen_y,
-        window_local,
-        wid,
-        delta_y_per_tick,
-        delta_x_per_tick,
-        ticks,
-        false,
-    )
-}
-
-/// Deliver one Quartz PIXEL-unit delta at the live, exact window point.
-#[allow(clippy::too_many_arguments)]
-pub fn scroll_pixels_at_xy(
-    pid: i32,
-    screen_x: f64,
-    screen_y: f64,
-    window_local: Option<(f64, f64)>,
-    wid: Option<u32>,
-    delta_y: i32,
-    delta_x: i32,
-) -> anyhow::Result<()> {
-    scroll_wheel_at_xy_units(
-        pid,
-        screen_x,
-        screen_y,
-        window_local,
-        wid,
-        delta_y,
-        delta_x,
-        1,
-        true,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scroll_wheel_at_xy_units(
-    pid: i32,
-    screen_x: f64,
-    screen_y: f64,
-    window_local: Option<(f64, f64)>,
-    wid: Option<u32>,
-    delta_y_per_tick: i32,
-    delta_x_per_tick: i32,
-    ticks: usize,
-    precise: bool,
-) -> anyhow::Result<()> {
     use core_graphics::event::ScrollEventUnit;
 
-    let mode = if precise {
-        MousePostMode::PublicOnly
-    } else {
-        MousePostMode::SkyLightPreferred
-    };
     // Prime AppKit/WebKit's tracking state at the target before the wheel
     // gesture. Background windows can retain a stale hit-test location; a
     // nested overflow scroller then receives the wheel nowhere even though
@@ -1783,7 +2019,8 @@ fn scroll_wheel_at_xy_units(
                 .unwrap_or_default()
                 .subsec_nanos() as i64,
         ),
-        mode,
+        3,
+        MousePostMode::Both,
     );
     std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
 
@@ -1794,35 +2031,17 @@ fn scroll_wheel_at_xy_units(
         // wheel_count = 2 → both axes carried (vertical = wheel1/axis-1,
         // horizontal = wheel2/axis-2). Convert the driver's pixel-tuned step
         // into a bounded line delta for the event API.
-        let wheel_y = if precise {
-            delta_y_per_tick
-        } else {
-            (delta_y_per_tick / 120).clamp(-10, 10)
-        };
-        let wheel_x = if precise {
-            delta_x_per_tick
-        } else {
-            (delta_x_per_tick / 120).clamp(-10, 10)
-        };
-        let event = CGEvent::new_scroll_event(
-            source,
-            if precise {
-                ScrollEventUnit::PIXEL
-            } else {
-                ScrollEventUnit::LINE
-            },
-            2,
-            wheel_y,
-            wheel_x,
-            0,
-        )
-        .map_err(|_| anyhow::anyhow!("CGEvent::new_scroll_event failed"))?;
+        let wheel_y = (delta_y_per_tick / 120).clamp(-10, 10);
+        let wheel_x = (delta_x_per_tick / 120).clamp(-10, 10);
+        let event =
+            CGEvent::new_scroll_event(source, ScrollEventUnit::LINE, 2, wheel_y, wheel_x, 0)
+                .map_err(|_| anyhow::anyhow!("CGEvent::new_scroll_event failed"))?;
 
         let event_ptr = event.as_ptr() as *mut std::ffi::c_void;
 
         // Anchor the event at the target screen point so the renderer's wheel
         // hit-test routes the scroll to the element under the cursor.
-        super::set_event_location(&event, CGPoint::new(screen_x, screen_y));
+        unsafe { CGEventSetLocation(event_ptr, screen_x, screen_y) };
 
         // Background-delivery stamps (mirror post_mouse_event).
         if let Some((wx, wy)) = window_local {
@@ -1840,7 +2059,10 @@ fn scroll_wheel_at_xy_units(
         // f40 = target pid (Chromium synthetic-event filter).
         crate::input::skylight::set_integer_field(event_ptr, 40, pid as i64);
 
-        dispatch_mouse_event(post_route(mode, skylight_available()), pid, &event);
+        // Belt+suspenders post: SkyLight reaches backgrounded Chromium/Catalyst;
+        // the public path lands on AppKit/WKWebView. Mouse-class → no auth envelope.
+        crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false);
+        event.post_to_pid(pid as libc::pid_t);
 
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
@@ -1857,6 +2079,13 @@ extern "C" {
         button: core_graphics::event::CGMouseButton,
     ) -> core_graphics::sys::CGEventRef;
 
+    /// `void CGEventSetLocation(CGEventRef event, CGPoint location)`.
+    ///
+    /// `CGPoint { double x, double y }` is classified as two FP eightbytes on
+    /// arm64 / x86-64, so passing the two doubles as separate args is
+    /// ABI-identical to passing the struct by value — the same trick the
+    /// SkyLight bridge uses for `CGEventSetWindowLocation`.
+    fn CGEventSetLocation(event: *mut std::ffi::c_void, x: f64, y: f64);
 }
 
 fn parse_modifier_flags(modifiers: &[&str]) -> CGEventFlags {
@@ -1883,15 +2112,7 @@ fn parse_modifier_flags(modifiers: &[&str]) -> CGEventFlags {
 mod post_sink {
     use super::PostRoute;
     use core_graphics::event::{CGEvent, EventField};
-    use foreign_types::ForeignType;
     use std::cell::RefCell;
-
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGEventGetWindowLocation(
-            event: core_graphics::sys::CGEventRef,
-        ) -> core_graphics::geometry::CGPoint;
-    }
 
     pub(super) const MODIFIER_MASK: u64 = 0x0002_0000 // shift
         | 0x0004_0000 // control
@@ -1925,7 +2146,7 @@ mod post_sink {
         /// Modifier flags carried by each posted event, parallel to `posted`.
         modifiers: Vec<u64>,
         window_routing: Vec<[i64; 4]>,
-        positions: Vec<([f64; 2], [f64; 2])>,
+        locations: Vec<(f64, f64)>,
     }
 
     thread_local! {
@@ -1945,7 +2166,7 @@ mod post_sink {
                     warps: 0,
                     modifiers: Vec::new(),
                     window_routing: Vec::new(),
-                    positions: Vec::new(),
+                    locations: Vec::new(),
                 });
             });
             Self
@@ -1974,12 +2195,13 @@ mod post_sink {
             })
         }
 
-        pub(super) fn positions(&self) -> Vec<([f64; 2], [f64; 2])> {
-            STATE.with(|state| state.borrow().as_ref().unwrap().positions.clone())
-        }
-
         pub(super) fn window_routing(&self) -> Vec<[i64; 4]> {
             STATE.with(|state| state.borrow().as_ref().unwrap().window_routing.clone())
+        }
+
+        /// Each posted event's screen location.
+        pub(super) fn locations(&self) -> Vec<(f64, f64)> {
+            STATE.with(|state| state.borrow().as_ref().unwrap().locations.clone())
         }
     }
 
@@ -2023,12 +2245,6 @@ mod post_sink {
             let Some(state) = state.as_mut() else {
                 return false;
             };
-            let screen = event.location();
-            // SAFETY: the event remains retained throughout this read-only getter.
-            let local = unsafe { CGEventGetWindowLocation(event.as_ptr()) };
-            state
-                .positions
-                .push(([screen.x, screen.y], [local.x, local.y]));
             state.posted.push(Posted {
                 event: format!("{:?}", event.get_type()),
                 route,
@@ -2040,6 +2256,8 @@ mod post_sink {
             state
                 .window_routing
                 .push([51, 91, 92, 58].map(|field| event.get_integer_value_field(field)));
+            let location = event.location();
+            state.locations.push((location.x, location.y));
             true
         })
     }
@@ -2101,8 +2319,27 @@ mod tests {
         );
     }
 
+    /// The recheck in `click_at_xy_chromium_if` runs once, after both primers
+    /// and before any button event at the target point.
     #[test]
-    fn background_click_keeps_capture_screen_and_window_coordinates_separate() {
+    fn background_route_rechecks_the_target_once_before_its_first_down() {
+        for count in [1, 2] {
+            let plan = chromium_click_route_plan(564.0, 504.0, 394.0, 310.0, count);
+            let first: Vec<usize> = plan
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| step.is_first_target_down())
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(first, vec![3], "count {count}");
+            assert!(plan[..3].iter().all(|step| {
+                step.kind == ChromiumClickEventKind::Move || step.event_location == (-1.0, -1.0)
+            }));
+        }
+    }
+
+    #[test]
+    fn background_route_stamps_the_window_local_point_a_real_click_carries() {
         let frame = crate::tools::px_frame::WindowPxFrame {
             bounds: crate::windows::WindowBounds {
                 x: 170.0,
@@ -2112,12 +2349,82 @@ mod tests {
             },
             scale: 2.0,
         };
-        let (screen_x, screen_y, local_x, local_y) = frame.to_screen(788.0, 620.0);
-        for available in [true, false] {
-            let capture = Capture::start(available);
-            click_at_xy_background(1, screen_x, screen_y, local_x, local_y, 7, 1, &[]).unwrap();
-            assert_eq!(capture.positions(), [([564.0, 504.0], [394.0, 310.0]); 3]);
-        }
+        let capture_local = (394.0, 310.0);
+        let admitted_native = (capture_local.0 * frame.scale, capture_local.1 * frame.scale);
+        let (screen_x, screen_y, local_x, local_y) =
+            frame.to_screen(admitted_native.0, admitted_native.1);
+        assert_eq!((screen_x, screen_y), (564.0, 504.0));
+        assert_eq!((local_x, local_y), capture_local);
+
+        let plan = chromium_click_route_plan(screen_x, screen_y, local_x, local_y, 1);
+        assert_eq!(
+            plan,
+            vec![
+                ChromiumClickRouteStep {
+                    kind: ChromiumClickEventKind::Move,
+                    event_location: (564.0, 504.0),
+                    skylight_window_location: (394.0, 310.0),
+                    public_window_location: (394.0, 310.0),
+                    click_state: 0,
+                    phase: 2,
+                    button_number: 0,
+                    subtype: 3,
+                    delay_after_ms: 15,
+                },
+                ChromiumClickRouteStep {
+                    kind: ChromiumClickEventKind::Down,
+                    event_location: (-1.0, -1.0),
+                    skylight_window_location: (-1.0, -1.0),
+                    public_window_location: (-1.0, -1.0),
+                    click_state: 1,
+                    phase: 1,
+                    button_number: 0,
+                    subtype: 3,
+                    delay_after_ms: 1,
+                },
+                ChromiumClickRouteStep {
+                    kind: ChromiumClickEventKind::Up,
+                    event_location: (-1.0, -1.0),
+                    skylight_window_location: (-1.0, -1.0),
+                    public_window_location: (-1.0, -1.0),
+                    click_state: 1,
+                    phase: 2,
+                    button_number: 0,
+                    subtype: 3,
+                    delay_after_ms: 100,
+                },
+                ChromiumClickRouteStep {
+                    kind: ChromiumClickEventKind::Down,
+                    event_location: (564.0, 504.0),
+                    skylight_window_location: (394.0, 310.0),
+                    public_window_location: (394.0, 310.0),
+                    click_state: 1,
+                    phase: 3,
+                    button_number: 0,
+                    subtype: 3,
+                    delay_after_ms: 1,
+                },
+                ChromiumClickRouteStep {
+                    kind: ChromiumClickEventKind::Up,
+                    event_location: (564.0, 504.0),
+                    skylight_window_location: (394.0, 310.0),
+                    public_window_location: (394.0, 310.0),
+                    click_state: 1,
+                    phase: 3,
+                    button_number: 0,
+                    subtype: 3,
+                    delay_after_ms: 0,
+                },
+            ]
+        );
+
+        let delivered = plan
+            .iter()
+            .find(|step| step.kind == ChromiumClickEventKind::Down && step.phase == 3)
+            .expect("target mouse-down step");
+        assert_eq!(delivered.event_location, (564.0, 504.0));
+        assert_eq!(delivered.skylight_window_location, capture_local);
+        assert_eq!(delivered.public_window_location, capture_local);
     }
 
     #[test]
@@ -2229,9 +2536,67 @@ mod tests {
     /// duplicate-delivery fix. This pins that sequence so the other pointer
     /// primitives can be held to the same shape.
     #[test]
-    fn untargeted_click_and_wheel_events_use_only_one_transport() {
+    fn background_left_click_posts_one_move_and_one_down_up_pair_through_skylight() {
         let capture = Capture::start(true);
-        click_at_xy(1, 100.0, 100.0, 1, &[]).unwrap();
+        click_at_xy_chromium(1, 100.0, 100.0, 10.0, 10.0, 7, 1, &[]).unwrap();
+        assert_eq!(
+            capture.posted(),
+            [
+                Posted::new("MouseMoved", PostRoute::SkyLight, 0),
+                // Off-screen primer pair that satisfies Chromium's activation gate.
+                Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
+                Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
+                Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
+                Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn background_left_click_falls_back_to_the_public_api_once_without_the_spi() {
+        let capture = Capture::start(false);
+        click_at_xy_chromium(1, 100.0, 100.0, 10.0, 10.0, 7, 1, &[]).unwrap();
+        let posted = capture.posted();
+        assert_eq!(posted.len(), 5);
+        assert!(posted.iter().all(|p| p.route == PostRoute::PublicPid));
+    }
+
+    #[test]
+    fn native_mouse_route_skips_offscreen_primer_and_uses_normal_mouse_hold() {
+        let plan = native_mouse_click_route_plan((564.0, 504.0), (394.0, 310.0), 2, (12, 28, 80));
+        assert_eq!(
+            plan.len(),
+            5,
+            "move + two down/up pairs without (-1,-1) primer"
+        );
+        assert!(plan
+            .iter()
+            .all(|step| step.event_location == (564.0, 504.0)));
+        assert!(plan
+            .iter()
+            .all(|step| step.skylight_window_location == (394.0, 310.0)));
+        assert!(plan
+            .iter()
+            .all(|step| step.public_window_location == (394.0, 310.0)));
+        assert!(plan.iter().all(|step| step.subtype == 0));
+        assert_eq!(plan[0].kind, ChromiumClickEventKind::Move);
+        assert_eq!(plan[0].delay_after_ms, 12);
+        assert_eq!(plan[1].kind, ChromiumClickEventKind::Down);
+        assert_eq!(plan[1].click_state, 1);
+        assert_eq!(plan[1].delay_after_ms, 28);
+        assert_eq!(plan[2].kind, ChromiumClickEventKind::Up);
+        assert_eq!(plan[2].delay_after_ms, 80);
+        assert_eq!(plan[3].kind, ChromiumClickEventKind::Down);
+        assert_eq!(plan[3].click_state, 2);
+        assert_eq!(plan[3].delay_after_ms, 28);
+        assert_eq!(plan[4].kind, ChromiumClickEventKind::Up);
+        assert_eq!(plan[4].delay_after_ms, 0);
+    }
+
+    #[test]
+    fn native_mouse_background_click_posts_once_with_window_routing() {
+        let capture = Capture::start(true);
+        click_at_xy_native_mouse(1, 100.0, 100.0, 10.0, 10.0, 7, 1, &["shift"]).unwrap();
         assert_eq!(
             capture.posted(),
             [
@@ -2240,62 +2605,26 @@ mod tests {
                 Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
             ]
         );
-        drop(capture);
-        let capture = Capture::start(true);
-        scroll_wheel_at_xy(1, 100.0, 100.0, Some((10.0, 10.0)), Some(7), -120, 0, 2).unwrap();
-        assert_eq!(
-            capture.posted(),
-            [
-                Posted::new("MouseMoved", PostRoute::SkyLight, 0),
-                Posted::new("ScrollWheel", PostRoute::SkyLight, 0),
-                Posted::new("ScrollWheel", PostRoute::SkyLight, 0),
-            ]
-        );
-        drop(capture);
-        let capture = Capture::start(true);
-        scroll_pixels_at_xy(1, 100.0, 100.0, Some((10.0, 10.0)), Some(7), -37, 0).unwrap();
-        assert_eq!(
-            capture.posted(),
-            [
-                Posted::new("MouseMoved", PostRoute::PublicPid, 0),
-                Posted::new("ScrollWheel", PostRoute::PublicPid, 0),
-            ]
-        );
-    }
+        assert_eq!(capture.locations(), [(100.0, 100.0); 3]);
+        assert!(capture.window_routing().iter().all(|r| r[..3] == [7, 7, 7]));
+        assert!(capture
+            .modifiers()
+            .iter()
+            .all(|flags| *flags == CGEventFlags::CGEventFlagShift.bits()));
 
-    #[test]
-    fn background_left_click_posts_exactly_the_requested_pairs() {
-        for count in [1, 2, 3] {
-            let capture = Capture::start(true);
-            click_at_xy_background(1, 100.0, 100.0, 10.0, 10.0, 7, count, &[]).unwrap();
-            let posted = capture.posted();
-            assert_eq!(posted.len(), 1 + count * 2);
-            assert_eq!(posted[0], Posted::new("MouseMoved", PostRoute::SkyLight, 0));
-            for pair in posted[1..].chunks_exact(2) {
-                assert_eq!(
-                    pair,
-                    [
-                        Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
-                        Posted::new("LeftMouseUp", PostRoute::SkyLight, 0)
-                    ]
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn background_left_click_falls_back_to_the_public_api_once_without_the_spi() {
-        let capture = Capture::start(false);
-        click_at_xy_background(1, 100.0, 100.0, 10.0, 10.0, 7, 1, &[]).unwrap();
-        let posted = capture.posted();
-        assert_eq!(posted.len(), 3);
-        assert!(posted.iter().all(|p| p.route == PostRoute::PublicPid));
+        drop(capture);
+        let fallback = Capture::start(false);
+        click_at_xy_native_mouse(1, 100.0, 100.0, 10.0, 10.0, 7, 1, &[]).unwrap();
+        assert!(fallback
+            .posted()
+            .iter()
+            .all(|p| p.route == PostRoute::PublicPid));
     }
 
     #[test]
     fn background_right_click_posts_one_move_and_one_down_up_pair_through_skylight() {
         let capture = Capture::start(true);
-        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &[]).unwrap();
+        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &[], false).unwrap();
         assert_eq!(
             capture.posted(),
             [
@@ -2309,7 +2638,7 @@ mod tests {
     #[test]
     fn background_right_click_falls_back_to_the_public_api_once_without_the_spi() {
         let capture = Capture::start(false);
-        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &[]).unwrap();
+        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &[], false).unwrap();
         assert_eq!(
             capture.posted(),
             [
@@ -2353,8 +2682,17 @@ mod tests {
     #[test]
     fn right_click_modifiers_ride_on_the_single_down_and_up() {
         let capture = Capture::start(true);
-        right_click_at_xy_with_window_local(1, 100.0, 100.0, 10.0, 10.0, 7, &["cmd", "shift"])
-            .unwrap();
+        right_click_at_xy_with_window_local(
+            1,
+            100.0,
+            100.0,
+            10.0,
+            10.0,
+            7,
+            &["cmd", "shift"],
+            false,
+        )
+        .unwrap();
         let posted = capture.posted();
         let modifiers = capture.modifiers();
         let names: Vec<_> = posted.iter().map(|p| p.event.as_str()).collect();
@@ -2363,6 +2701,72 @@ mod tests {
             CGEventFlags::CGEventFlagCommand.bits() | CGEventFlags::CGEventFlagShift.bits();
         assert_eq!(&modifiers[1..], [expected, expected]);
     }
+    #[test]
+    fn background_drag_plan_is_one_gesture_from_start_to_drop() {
+        use BackgroundDragEventKind::*;
+        let plan = background_drag_plan((100.0, 200.0), (300.0, 100.0), 4, 400);
+        let kinds: Vec<_> = plan.iter().map(|step| step.kind).collect();
+        assert_eq!(
+            kinds,
+            [Move, PrimerDown, PrimerUp, Down, Dragged, Dragged, Dragged, Dragged, Up]
+        );
+        assert_eq!(plan[0].point, (100.0, 200.0));
+        assert_eq!(
+            plan[1].point,
+            (-1.0, -1.0),
+            "the primer click stays off-screen"
+        );
+        assert_eq!(plan[3].point, (100.0, 200.0));
+        assert_eq!(plan[4].point, (150.0, 175.0));
+        assert_eq!(
+            plan[7].point,
+            (300.0, 100.0),
+            "the last drag lands on the drop point"
+        );
+        assert_eq!(plan[8].point, (300.0, 100.0));
+        for step in &plan[3..] {
+            assert_eq!(step.phase, 3, "down, drags and up share one gesture phase");
+            assert_eq!(step.click_state, 1);
+        }
+        assert_eq!(plan[4].delay_after_ms, 100);
+        assert!(
+            plan[7].delay_after_ms >= 50,
+            "the drop point settles before release"
+        );
+    }
+
+    #[test]
+    fn macos_27_background_drag_stamps_window_local_points() {
+        // A window at (170, 194): on macOS 27 a screen-point stamp at
+        // (270, 294) would land at (270, 294) inside the window, not (100, 100).
+        let origin = (170.0, 194.0);
+        let plan = background_drag_plan((270.0, 294.0), (370.0, 394.0), 2, 0);
+        let stamps: Vec<_> = plan
+            .iter()
+            .map(|step| (step.kind, step.window_location(origin)))
+            .collect();
+        use BackgroundDragEventKind::*;
+        assert_eq!(
+            stamps,
+            [
+                (Move, (100.0, 100.0)),
+                (PrimerDown, (-1.0, -1.0)),
+                (PrimerUp, (-1.0, -1.0)),
+                (Down, (100.0, 100.0)),
+                (Dragged, (150.0, 150.0)),
+                (Dragged, (200.0, 200.0)),
+                (Up, (200.0, 200.0)),
+            ]
+        );
+        for step in &plan {
+            assert_eq!(
+                step.window_location((0.0, 0.0)),
+                step.point,
+                "before macOS 27 the stamp stays the screen point"
+            );
+        }
+    }
+
     #[test]
     fn background_drag_plan_keeps_one_drag_for_zero_steps() {
         let plan = background_drag_plan((0.0, 0.0), (10.0, 0.0), 0, 0);
@@ -2382,8 +2786,8 @@ mod tests {
             42,
             (100.0, 100.0),
             (200.0, 100.0),
+            (0.0, 0.0),
             7,
-            (90.0, 90.0),
             0,
             2,
             &["shift"],
@@ -2393,14 +2797,13 @@ mod tests {
         )
         .unwrap();
         let posted = capture.posted();
-        let positions = capture.positions();
-        assert_eq!(positions[1], ([100.0, 100.0], [10.0, 10.0]));
-        assert_eq!(positions.last().unwrap(), &([200.0, 100.0], [110.0, 10.0]));
         let events: Vec<_> = posted.iter().map(|posted| posted.event.as_str()).collect();
         assert_eq!(
             events,
             [
                 "MouseMoved",
+                "LeftMouseDown",
+                "LeftMouseUp",
                 "LeftMouseDown",
                 "LeftMouseDragged",
                 "LeftMouseDragged",
@@ -2437,8 +2840,8 @@ mod tests {
             42,
             (0.0, 0.0),
             (10.0, 10.0),
+            (0.0, 0.0),
             7,
-            (90.0, 90.0),
             0,
             1,
             &[],
@@ -2451,7 +2854,7 @@ mod tests {
         assert!(posted
             .iter()
             .all(|posted| posted.route == PostRoute::PublicPid));
-        let gesture: Vec<_> = posted[1..]
+        let gesture: Vec<_> = posted[3..]
             .iter()
             .map(|posted| (posted.event.as_str(), posted.button))
             .collect();
@@ -2476,8 +2879,8 @@ mod tests {
             42,
             (0.0, 0.0),
             (100.0, 0.0),
+            (0.0, 0.0),
             7,
-            (90.0, 90.0),
             0,
             4,
             &[],
@@ -2492,12 +2895,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, BackgroundDragOutcome::DragSession { ended: true });
-        let gesture: Vec<_> = capture.posted()[1..]
+        let gesture: Vec<_> = capture.posted()[3..]
             .iter()
             .map(|posted| posted.event.clone())
-            .zip(capture.positions()[1..].iter().map(|&(point, _)| point))
+            .zip(capture.locations()[3..].iter().copied())
             .collect();
-        let at = |event: &str, x: f64| (event.to_owned(), [x, 0.0]);
+        let at = |event: &str, x: f64| (event.to_owned(), (x, 0.0));
         assert_eq!(
             gesture,
             [
@@ -2520,8 +2923,8 @@ mod tests {
             42,
             (0.0, 0.0),
             (100.0, 0.0),
-            7,
             (0.0, 0.0),
+            7,
             0,
             2,
             &[],
@@ -2532,7 +2935,7 @@ mod tests {
         .unwrap();
         assert_eq!(outcome, BackgroundDragOutcome::DragSession { ended: false });
         assert_eq!(capture.posted().last().unwrap().event, "LeftMouseUp");
-        assert_eq!(capture.positions().last().unwrap().0, [100.0, 0.0]);
+        assert_eq!(capture.locations().last(), Some(&(100.0, 0.0)));
     }
 
     /// Every global-HID pointer primitive checks for a security prompt before
@@ -2541,7 +2944,7 @@ mod tests {
     fn hid_pointer_primitives_send_nothing_onto_a_security_prompt() {
         use crate::security_prompt::{fixture::PromptShown, PromptProtected};
         type Primitive = fn(PromptInput) -> anyhow::Result<()>;
-        let primitives: [(&str, Primitive); 8] = [
+        let primitives: [(&str, Primitive); 7] = [
             ("click_at_xy_desktop", |prompt| {
                 click_at_xy_desktop(prompt, 5.0, 5.0, 1, "left")
             }),
@@ -2566,9 +2969,6 @@ mod tests {
             }),
             ("scroll_wheel_desktop", |prompt| {
                 scroll_wheel_desktop(prompt, 5.0, 5.0, -12, 0, 1)
-            }),
-            ("scroll_pixels_desktop", |prompt| {
-                scroll_pixels_desktop(prompt, 5.0, 5.0, -37, 0)
             }),
             ("drag_at_xy_foreground_observed", |prompt| {
                 drag_at_xy_foreground_observed(
@@ -2725,28 +3125,5 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("window_id"));
         assert!(capture.posted().is_empty());
-    }
-}
-
-#[cfg(test)]
-mod explicit_flags_tests {
-    use super::*;
-
-    #[test]
-    fn explicit_flags_clear_an_inherited_modifier() {
-        let source = CGEventSource::new(CGEventSourceStateID::Private).expect("event source");
-        let event = CGEvent::new_mouse_event(
-            source,
-            CGEventType::LeftMouseDown,
-            core_graphics::geometry::CGPoint::new(10.0, 10.0),
-            CGMouseButton::Left,
-        )
-        .expect("mouse event");
-        // As if the HID state had Control down when the event was made.
-        event.set_flags(CGEventFlags::CGEventFlagControl);
-        set_explicit_flags(&event, CGEventFlags::CGEventFlagNull);
-        assert_eq!(event.get_flags(), CGEventFlags::CGEventFlagNull);
-        set_explicit_flags(&event, CGEventFlags::CGEventFlagCommand);
-        assert_eq!(event.get_flags(), CGEventFlags::CGEventFlagCommand);
     }
 }

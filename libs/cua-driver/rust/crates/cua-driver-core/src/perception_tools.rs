@@ -18,7 +18,7 @@ use cua_driver_contract::{
 };
 
 use crate::capture_registry::{CaptureLookupError, PerceptionCapture};
-use crate::capture_runtime::{CaptureBinding, CaptureService, CaptureTarget, ScreenshotCodec};
+use crate::capture_runtime::{CaptureBinding, CaptureService, CaptureTarget};
 use crate::perception_client::{error, PerceptionCancellation, PerceptionClientHandle};
 use crate::protocol::ToolResult;
 use crate::tool::{Tool, ToolDef, ToolRegistry};
@@ -130,7 +130,7 @@ impl Tool for ParseVisualRegionsTool {
                     "capture_id is unknown",
                     false,
                     Some(cause.to_string()),
-                ));
+                ))
             }
         };
         input.capture_id = capture_id.to_string();
@@ -146,8 +146,7 @@ impl Tool for ParseVisualRegionsTool {
                 &input.capture_id,
                 dimensions.width(),
                 dimensions.height(),
-                capture.codec(),
-                &capture.encoded_bytes(),
+                &capture.png_bytes(),
                 &PerceptionCancellation::default(),
             )
             .await;
@@ -401,7 +400,7 @@ fn worker_parser_metadata(worker: &Value) -> Result<VisualParserMetadata, Visual
         _ => {
             return Err(invalid_worker_artifact(
                 "worker reported an unsupported backend identity",
-            ));
+            ))
         }
     }
     Ok(parser)
@@ -425,15 +424,7 @@ fn capture_provenance(
             display_id: "primary".into(),
         },
     };
-    let transform = capture.screenshot_to_action().ok_or_else(|| {
-        error(
-            VisualParseErrorCode::InvalidFrame,
-            "capture producer did not report a native image origin",
-            false,
-            None,
-        )
-    })?;
-    let [m11, m12, m21, m22, tx, ty] = transform.coefficients();
+    let [m11, m12, m21, m22, tx, ty] = capture.screenshot_to_action().coefficients();
     let action_coordinate_space = if [m11, m12, m21, m22, tx, ty] == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
     {
         VisualActionCoordinateSpace::ScreenshotPixels
@@ -451,16 +442,10 @@ fn capture_provenance(
         capture_id: capture.id().to_string(),
         source,
         screenshot: VisualScreenshotReference {
-            reference: format!(
-                "{}-sha256:{digest}",
-                match capture.codec() {
-                    ScreenshotCodec::Png => "png",
-                    ScreenshotCodec::Jpeg => "jpeg",
-                }
-            ),
+            reference: format!("png-sha256:{digest}"),
             width: dimensions.width(),
             height: dimensions.height(),
-            mime_type: capture.codec().mime_type().into(),
+            mime_type: "image/png".into(),
             sha256: Some(digest),
         },
         action_coordinate_space,
@@ -552,11 +537,13 @@ fn map_capture_error(cause: CaptureLookupError) -> VisualParseError {
         }
         CaptureLookupError::Expired => VisualParseErrorCode::CaptureExpired,
         CaptureLookupError::GenerationMismatch => VisualParseErrorCode::CaptureGenerationMismatch,
-        // Read-only capture lookup does not produce this action-only error;
-        // keep the shared enum mapping honest if it crosses that boundary.
-        CaptureLookupError::WindowFrameRequired => VisualParseErrorCode::InvalidFrame,
     };
-    error(code, cause.to_string(), false, None)
+    error(
+        code,
+        cause.to_string(),
+        false,
+        cause.session_hint().map(str::to_owned),
+    )
 }
 
 fn invalid_worker_artifact(cause: impl ToString) -> VisualParseError {
@@ -603,8 +590,7 @@ mod tests {
         let png = encode_rgba_to_png(&[7, 8, 9, 255], 1, 1).unwrap();
         let id = service
             .publish(CapturePublication {
-                encoded_bytes: png,
-                codec: ScreenshotCodec::Png,
+                png_bytes: png,
                 target: CaptureTarget::PrimaryDesktop,
                 encoded_dimensions: EncodedScreenshotDimensions::new(1, 1).unwrap(),
                 native_action_dimensions: NativeActionDimensions::new(1, 1).unwrap(),
@@ -745,9 +731,11 @@ mod tests {
         )
         .invoke(json!({"capture_id": capture_id.clone()}))
         .await;
+        let cross_session = cross_session.structured_content.unwrap();
+        assert_eq!(cross_session["code"], "capture_generation_mismatch");
         assert_eq!(
-            cross_session.structured_content.unwrap()["code"],
-            "capture_generation_mismatch"
+            cross_session["detail"],
+            crate::capture_runtime::CAPTURE_SESSION_HINT
         );
 
         let malformed = ParseVisualRegionsTool::new(
@@ -1119,80 +1107,71 @@ else:
 
     #[test]
     fn parsed_window_provenance_keeps_native_ids_and_full_affine_mapping() {
-        for codec in [ScreenshotCodec::Png, ScreenshotCodec::Jpeg] {
-            let service = Arc::new(CaptureService::default());
-            let png = encode_rgba_to_png(&[17; 4 * 3 * 4], 4, 3).unwrap();
-            let bytes = match codec {
-                ScreenshotCodec::Png => png,
-                ScreenshotCodec::Jpeg => crate::image_utils::png_bytes_to_jpeg(&png, 80).unwrap(),
-            };
-            let transform =
-                ScreenshotToActionTransform::new(1.5, 0.25, -0.5, 2.0, 7.25, -3.5).unwrap();
-            let target = CaptureTarget::Window {
-                pid: 4242,
-                window_id: 0xfeed,
-            };
-            let id = service
-                .publish(CapturePublication {
-                    encoded_bytes: bytes.clone(),
-                    codec,
-                    target: target.clone(),
-                    encoded_dimensions: EncodedScreenshotDimensions::new(4, 3).unwrap(),
-                    native_action_dimensions: NativeActionDimensions::new(9, 7).unwrap(),
-                    screenshot_to_action: transform,
-                    session_id: Arc::from("window-parse"),
-                    session_generation: 1,
-                })
-                .unwrap();
-            let binding = service.binding("window-parse", 1).unwrap();
-            let capture = service.read_for_perception(id, &binding).unwrap();
-            let input = ParseVisualRegionsInput {
-                capture_id: id.to_string(),
-                options: Default::default(),
-            };
-            let output = build_output(
-                &input,
-                &capture,
-                json!({
-                    "runtime": "fixture_only",
-                    "identity": {
-                        "extension": {"id": "cua-perception", "version": "0.1.0"},
-                        "backend": "deterministic_fixture",
-                        "fixture_sha256": "a".repeat(64)
-                    },
-                    "regions": [{
-                        "id": "target",
-                        "kind": "icon",
-                        "bounds": {"x": 1, "y": 1, "width": 1, "height": 1},
-                        "label": "target",
-                        "confidence": 1.0
-                    }]
-                }),
-                0,
-            )
+        let service = Arc::new(CaptureService::default());
+        let png = encode_rgba_to_png(&[17; 4 * 3 * 4], 4, 3).unwrap();
+        let transform = ScreenshotToActionTransform::new(1.5, 0.25, -0.5, 2.0, 7.25, -3.5).unwrap();
+        let target = CaptureTarget::Window {
+            pid: 4242,
+            window_id: 0xfeed,
+        };
+        let id = service
+            .publish(CapturePublication {
+                png_bytes: png.clone(),
+                target: target.clone(),
+                encoded_dimensions: EncodedScreenshotDimensions::new(4, 3).unwrap(),
+                native_action_dimensions: NativeActionDimensions::new(9, 7).unwrap(),
+                screenshot_to_action: transform,
+                session_id: Arc::from("window-parse"),
+                session_generation: 1,
+            })
             .unwrap();
-            assert_eq!(
-                output.capture.source,
-                VisualCaptureSource::Window {
-                    pid: 4242,
-                    window_id: 0xfeed
-                }
-            );
-            assert_eq!(output.capture.capture_id, id.to_string());
-            assert_eq!(output.capture.screenshot.mime_type, codec.mime_type());
-            assert_eq!(
-                output.capture.screenshot.sha256,
-                Some(
-                    sha2::Sha256::digest(&bytes)
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect()
-                )
-            );
-            assert_eq!(
-                output.capture.action_coordinate_space.map_point(1.5, 1.5),
-                transform.apply(1.5, 1.5)
-            );
-        }
+        let binding = service.binding("window-parse", 1).unwrap();
+        let capture = service.read_for_perception(id, &binding).unwrap();
+        let input = ParseVisualRegionsInput {
+            capture_id: id.to_string(),
+            options: Default::default(),
+        };
+        let output = build_output(
+            &input,
+            &capture,
+            json!({
+                "runtime": "fixture_only",
+                "identity": {
+                    "extension": {"id": "cua-perception", "version": "0.1.0"},
+                    "backend": "deterministic_fixture",
+                    "fixture_sha256": "a".repeat(64)
+                },
+                "regions": [{
+                    "id": "target",
+                    "kind": "icon",
+                    "bounds": {"x": 1, "y": 1, "width": 1, "height": 1},
+                    "label": "target",
+                    "confidence": 1.0
+                }]
+            }),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            output.capture.source,
+            VisualCaptureSource::Window {
+                pid: 4242,
+                window_id: 0xfeed
+            }
+        );
+        assert_eq!(output.capture.capture_id, id.to_string());
+        assert_eq!(
+            output.capture.screenshot.sha256,
+            Some(
+                sha2::Sha256::digest(&png)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            )
+        );
+        assert_eq!(
+            output.capture.action_coordinate_space.map_point(1.5, 1.5),
+            transform.apply(1.5, 1.5)
+        );
     }
 }

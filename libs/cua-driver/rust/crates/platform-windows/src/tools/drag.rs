@@ -11,9 +11,9 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use super::gesture_focus::GestureFocus;
 use super::impl_::{
-    bitmap_to_screen, capture_admission_refusal, overlay_glide_to, pin_overlay_above,
-    resolve_cursor_key, restore_foreground_polling_best_effort, screenshot_scale,
+    bitmap_to_screen, overlay_glide_to, pin_overlay_above, resolve_cursor_key, screenshot_scale,
     winui3_background_gesture, ToolState,
 };
 
@@ -74,7 +74,6 @@ impl Tool for DragTool {
                 "scope":{"type":"string","enum":["window","desktop"],"description":"Use desktop with no pid/window_id for screen-absolute coordinates."},
                 "pid":{"type":"integer","description":"Target process ID."},
                 "window_id":{"type":"integer","description":"Target window handle (HWND). Optional — driver picks frontmost window of pid when omitted."},
-                "capture_id":{"type":"string","minLength":1,"description":"Exact capture for both endpoints; consumed once only after both points pass admission."},
                 "from_x":{"type":"number","description":"Drag-start X in window-local screenshot pixels."},
                 "from_y":{"type":"number","description":"Drag-start Y in window-local screenshot pixels."},
                 "to_x":{"type":"number","description":"Drag-end X in window-local screenshot pixels."},
@@ -101,53 +100,28 @@ impl Tool for DragTool {
                 Ok(input) => input,
                 Err(error) => return error,
             };
-            let points = if args.get("capture_id").is_some() {
-                let Some(bridge) = &self.state.capture_bridge else {
-                    return capture_admission_refusal(anyhow::anyhow!(
-                        "capture service is unavailable"
-                    ));
-                };
-                match bridge.admit_drag(
-                    &args,
-                    crate::capture_admission::WindowsCaptureTarget::PrimaryDesktop,
-                    (input.from_x, input.from_y),
-                    (input.to_x, input.to_y),
-                ) {
-                    Ok(Some([from, to])) => {
-                        let from =
-                            match crate::capture_admission::round_action_point(from.0, from.1) {
-                                Ok(point) => point,
-                                Err(error) => return capture_admission_refusal(error),
-                            };
-                        let to = match crate::capture_admission::round_action_point(to.0, to.1) {
-                            Ok(point) => point,
-                            Err(error) => return capture_admission_refusal(error),
-                        };
-                        [from, to]
-                    }
-                    Ok(None) => {
-                        return capture_admission_refusal(anyhow::anyhow!(
-                            "capture_id must be a string"
-                        ))
-                    }
-                    Err(error) => return capture_admission_refusal(error),
-                }
-            } else {
-                [
-                    (input.from_x as i32, input.from_y as i32),
-                    (input.to_x as i32, input.to_y as i32),
-                ]
-            };
-            let [(from_x, from_y), (to_x, to_y)] = points;
+            let from_x = input.from_x as i32;
+            let from_y = input.from_y as i32;
+            let to_x = input.to_x as i32;
+            let to_y = input.to_y as i32;
             let duration_ms = input.duration_ms.unwrap_or(500);
             let steps = input.steps.unwrap_or(20) as usize;
             let button = input.button.unwrap_or(ClickButton::Left).as_str();
             let modifiers = input.modifier.unwrap_or_default();
-            let hwnd = match crate::input::mouse::foreground_window() {
+            // Issue #5783: resolve the window that actually owns the drag
+            // start point instead of the foreground window. A desktop-scope
+            // drag is coordinate-routed, so the pointer press lands on
+            // whatever sits under (from_x, from_y). For a `WS_EX_NOACTIVATE`
+            // overlay (Wails floating ball) the foreground window is never
+            // the ball at all, so a foreground-based target would always be
+            // a different window and the drag could never move it. Mirror
+            // the desktop click path, which resolves the root window under
+            // the point via WindowFromPoint.
+            let hwnd = match crate::input::mouse::window_root_at_point(from_x, from_y) {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
-            let native_drag = crate::input::owned::spawn_blocking(move || {
+            let native_drag = tokio::task::spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::mouse::send_drag_synthesized(
                     hwnd,
@@ -178,18 +152,7 @@ impl Tool for DragTool {
                     "from": {"x": from_x, "y": from_y}, "to": {"x": to_x, "y": to_y},
                     "effect": "unverifiable"
                 })),
-                Ok(Err(error)) => {
-                    let message = error.to_string();
-                    if error.is::<crate::input::mouse::DragInputUnverifiable>() {
-                        ToolResult::error(message).with_structured(json!({
-                            "code": "input_outcome_unknown",
-                            "effect": "unverifiable",
-                            "path": "SendInput",
-                        }))
-                    } else {
-                        ToolResult::error(message)
-                    }
-                }
+                Ok(Err(error)) => ToolResult::error(error.to_string()),
                 Err(error) => ToolResult::error(format!("desktop drag task failed: {error}")),
             };
         }
@@ -241,14 +204,36 @@ impl Tool for DragTool {
         let button = args.str_or("button", "left");
         let from_zoom = args.bool_or("from_zoom", false);
 
+        if from_zoom {
+            match self.state.zoom_context(&args, pid, hwnd_opt) {
+                Ok(ctx) => {
+                    let (wx, wy) = ctx.zoom_to_window(from_x, from_y);
+                    let (wx2, wy2) = ctx.zoom_to_window(to_x, to_y);
+                    from_x = wx;
+                    from_y = wy;
+                    to_x = wx2;
+                    to_y = wy2;
+                }
+                Err(refusal) => return refusal,
+            }
+        } else {
+            let ratio = match screenshot_scale(&self.state, &args, pid, hwnd_opt) {
+                Ok(ratio) => ratio,
+                Err(refusal) => return refusal,
+            };
+            from_x *= ratio;
+            from_y *= ratio;
+            to_x *= ratio;
+            to_y *= ratio;
+        }
+
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
-                let windows = crate::input::owned::spawn_blocking(move || {
-                    crate::win32::list_windows(Some(pid))
-                })
-                .await
-                .unwrap_or_default();
+                let windows =
+                    tokio::task::spawn_blocking(move || crate::win32::list_windows(Some(pid)))
+                        .await
+                        .unwrap_or_default();
                 match windows.first() {
                     Some(w) => w.hwnd,
                     None => {
@@ -260,138 +245,11 @@ impl Tool for DragTool {
             }
         };
 
-        let native_frame = match super::window_coordinates::admit(&args, pid, hwnd) {
-            Ok(frame) => frame,
-            Err(error) => return error,
-        };
-        let capture_frame = if args.get("capture_id").is_some() {
-            let Some(bridge) = &self.state.capture_bridge else {
-                return capture_admission_refusal(anyhow::anyhow!(
-                    "capture service is unavailable"
-                ));
-            };
-            match bridge.action_frame(
-                &args,
-                crate::capture_admission::WindowsCaptureTarget::Window {
-                    pid,
-                    window_id: hwnd,
-                },
-            ) {
-                Ok(frame) => frame,
-                Err(error) => return capture_admission_refusal(error),
-            }
-        } else {
-            None
-        };
-        if capture_frame.is_some() && delivery != DeliveryMode::Foreground {
-            return capture_admission_refusal(anyhow::anyhow!(
-                "raw window capture requires foreground coordinate delivery"
-            ));
-        }
-        let input_frame = native_frame.or(capture_frame);
-        if let (Some(frame), Some(bridge)) = (native_frame, self.state.capture_bridge.as_ref()) {
-            if let Err(error) = bridge.refresh_window_observation(&args, frame) {
-                return capture_admission_refusal(error);
-            }
-        }
-        let captured = if args.get("capture_id").is_some() {
-            if from_zoom || hwnd_opt.is_none() {
-                return capture_admission_refusal(anyhow::anyhow!(
-                    "capture_id requires an exact window_id without zoom"
-                ));
-            }
-            let Some(bridge) = &self.state.capture_bridge else {
-                return capture_admission_refusal(anyhow::anyhow!(
-                    "capture service is unavailable"
-                ));
-            };
-            match bridge.admit_drag(
-                &args,
-                crate::capture_admission::WindowsCaptureTarget::Window {
-                    pid,
-                    window_id: hwnd,
-                },
-                (from_x, from_y),
-                (to_x, to_y),
-            ) {
-                Ok(Some(points)) => Some(points),
-                Ok(None) => {
-                    return capture_admission_refusal(anyhow::anyhow!(
-                        "capture_id must be a string"
-                    ))
-                }
-                Err(error) => return capture_admission_refusal(error),
-            }
-        } else {
-            None
-        };
-        let ((sx_from, sy_from), (sx_to, sy_to)) = if let Some(frame) = native_frame {
-            let from = match super::window_coordinates::screen_point(frame, from_x, from_y) {
-                Ok(point) => point,
-                Err(error) => return error,
-            };
-            let to = match super::window_coordinates::screen_point(frame, to_x, to_y) {
-                Ok(point) => point,
-                Err(error) => return error,
-            };
-            (from, to)
-        } else {
-            if let Some([from, to]) = captured {
-                let from = match crate::capture_admission::round_action_point(from.0, from.1) {
-                    Ok(point) => point,
-                    Err(error) => return capture_admission_refusal(error),
-                };
-                let to = match crate::capture_admission::round_action_point(to.0, to.1) {
-                    Ok(point) => point,
-                    Err(error) => return capture_admission_refusal(error),
-                };
-                from_x = f64::from(from.0);
-                from_y = f64::from(from.1);
-                to_x = f64::from(to.0);
-                to_y = f64::from(to.1);
-            } else if from_zoom {
-                match self.state.zoom_context(&args, pid, hwnd_opt) {
-                    Ok(ctx) => {
-                        (from_x, from_y) = ctx.zoom_to_window(from_x, from_y);
-                        (to_x, to_y) = ctx.zoom_to_window(to_x, to_y);
-                    }
-                    Err(refusal) => return refusal,
-                }
-            } else {
-                let ratio = match screenshot_scale(&self.state, &args, pid, hwnd_opt) {
-                    Ok(ratio) => ratio,
-                    Err(refusal) => return refusal,
-                };
-                from_x *= ratio;
-                from_y *= ratio;
-                to_x *= ratio;
-                to_y *= ratio;
-            }
-            if let Some(frame) = capture_frame {
-                let from = match crate::capture_admission::capture_screen_point(
-                    frame,
-                    from_x as i32,
-                    from_y as i32,
-                ) {
-                    Ok(point) => point,
-                    Err(error) => return capture_admission_refusal(error),
-                };
-                let to = match crate::capture_admission::capture_screen_point(
-                    frame,
-                    to_x as i32,
-                    to_y as i32,
-                ) {
-                    Ok(point) => point,
-                    Err(error) => return capture_admission_refusal(error),
-                };
-                (from, to)
-            } else {
-                (
-                    bitmap_to_screen(hwnd, from_x as i32, from_y as i32),
-                    bitmap_to_screen(hwnd, to_x as i32, to_y as i32),
-                )
-            }
-        };
+        // Compute screen-coord endpoints. Same correction as the click
+        // tools — bitmap pixels are anchored to the DWM-frame top-left,
+        // not the client area top-left (see `bitmap_to_screen` doc).
+        let (sx_from, sy_from) = bitmap_to_screen(hwnd, from_x as i32, from_y as i32);
+        let (sx_to, sy_to) = bitmap_to_screen(hwnd, to_x as i32, to_y as i32);
 
         // delivery_mode:"background" on WinUI3: a pointer drag can't both land and
         // hold the contract — the content island only consumes real
@@ -401,7 +259,7 @@ impl Tool for DragTool {
         // the structured error so the caller retries with delivery_mode:foreground
         // (a WinUI3 Slider can also be set with the set_value tool, which uses
         // UIA RangeValuePattern and holds the contract).
-        if delivery == DeliveryMode::Background {
+        if delivery.is_background() {
             if let Some(r) = winui3_background_gesture(&None, pid, hwnd, None, 1, &button).await {
                 return r;
             }
@@ -413,13 +271,16 @@ impl Tool for DragTool {
         // synthetic-pen drag injection instead of refusing. No foreground swap,
         // no cursor move; the target is held non-activatable + cloaked for the
         // stroke (mirrors the click pen path).
-        if delivery == DeliveryMode::Background
+        if delivery.is_background()
             && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseMove)
         {
             let target = hwnd;
             let btn = button.clone();
             pin_overlay_above(&cursor_key, hwnd);
             overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64).await;
+            if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
+                return refusal;
+            }
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -427,7 +288,7 @@ impl Tool for DragTool {
                     y: sy_from as f64,
                 },
             );
-            let inj = crate::input::owned::spawn_blocking(move || {
+            let inj = tokio::task::spawn_blocking(move || {
                 crate::input::inject::inject_drag_screen(
                     target,
                     sx_from,
@@ -452,10 +313,10 @@ impl Tool for DragTool {
                          from screen ({sx_from},{sy_from}) → ({sx_to},{sy_to}) \
                          (delivery_mode:background, PostMessage would have been dropped)."
                 )),
-                Ok(Err(e)) => crate::input::delivery::background_unavailable_error_with_cause(
+                Ok(Err(e)) => crate::input::delivery::background_injection_error(
                     hwnd,
                     EventKind::MouseMove,
-                    e.to_string(),
+                    &e,
                 ),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
@@ -469,13 +330,8 @@ impl Tool for DragTool {
         if delivery == DeliveryMode::Foreground {
             let btn_fg = button.clone();
             pin_overlay_above(&cursor_key, hwnd);
-            let prev_fg_addr = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
-            };
-            let send_result = crate::input::owned::spawn_blocking(move || {
-                if let Some(frame) = input_frame {
-                    super::window_coordinates::revalidate(frame)?;
-                }
+            let focus = GestureFocus::capture(hwnd, pid);
+            let send_result = tokio::task::spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::mouse::send_drag_synthesized_active(
                     hwnd,
@@ -497,7 +353,7 @@ impl Tool for DragTool {
                 steps,
             );
             let (send_result, ()) = tokio::join!(send_result, visual_drag);
-            tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+            focus.restore_after_gesture();
             let button_suffix = if button == "left" {
                 String::new()
             } else {
@@ -510,11 +366,6 @@ impl Tool for DragTool {
                      in {duration_ms}ms / {steps} steps (delivery_mode:foreground)."
                 )),
                 Ok(Err(e)) => {
-                    if let Some(refusal) =
-                        e.downcast_ref::<super::window_coordinates::NativeFrameRefused>()
-                    {
-                        return refusal.result();
-                    }
                     let message = e.to_string();
                     if message.starts_with("foreground_unavailable:") {
                         // Nothing was sent; give callers the structured code
@@ -524,12 +375,6 @@ impl Tool for DragTool {
                             "effect": "refused",
                             "pid": raw_pid,
                             "window_id": hwnd,
-                        }))
-                    } else if e.is::<crate::input::mouse::DragInputUnverifiable>() {
-                        ToolResult::error(message).with_structured(json!({
-                            "code": "input_outcome_unknown",
-                            "effect": "unverifiable",
-                            "path": "SendInput",
                         }))
                     } else {
                         ToolResult::error(message)
@@ -547,7 +392,7 @@ impl Tool for DragTool {
         // structured background_unavailable error so callers escalate to
         // delivery_mode:"foreground" per the documented ladder instead of
         // trusting a drag that did nothing.
-        let nc_hit = crate::input::owned::spawn_blocking(move || {
+        let nc_hit = tokio::task::spawn_blocking(move || {
             crate::input::mouse::non_client_move_resize_hit(hwnd, sx_from, sy_from)
         })
         .await
@@ -576,6 +421,9 @@ impl Tool for DragTool {
         // track the same interpolated step count and duration while the
         // posted-message drag runs.
         overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64).await;
+        if let Some(refusal) = super::impl_::refuse_blocked_window(pid, hwnd, None, "drag") {
+            return refusal;
+        }
         crate::overlay::send_command(
             cursor_key.clone(),
             cursor_overlay::OverlayCommand::ClickPulse {
@@ -585,7 +433,7 @@ impl Tool for DragTool {
         );
 
         let button_c = button.clone();
-        let result = crate::input::owned::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             // Screen-coord, deepest-child variant: routes the gesture to the
             // child control under the start point (e.g. a WinForms Panel),
             // not the top-level frame that would ignore it.

@@ -4,6 +4,7 @@
 use async_trait::async_trait;
 use cua_driver_contract::MoveCursorInput;
 use cua_driver_core::{
+    action_record::{ActionExecutionRecord, ActionTransport},
     protocol::ToolResult,
     tool::{Tool, ToolDef},
     tool_args::parse_typed_projection,
@@ -21,85 +22,6 @@ impl MoveCursorTool {
     pub fn new(state: Arc<ToolState>) -> Self {
         Self { state }
     }
-
-    async fn invoke_native_move(
-        &self,
-        args: Value,
-        request: crate::input::native_move::NativeMoveRequest,
-    ) -> ToolResult {
-        use cua_driver_core::background_input::BackgroundAction;
-        if !native_move_arguments_match(&args, &request) {
-            return native_move_error(
-                "native_move_request_mismatch",
-                "native move data does not match the authorized arguments".into(),
-            );
-        }
-        let lease = match super::gate_background_window_action(
-            request.pid,
-            request.window_id,
-            None,
-            BackgroundAction::WindowPointer,
-        )
-        .await
-        {
-            Ok(lease) => lease,
-            Err(refusal) => return refusal,
-        };
-        let outcome = tokio::task::spawn_blocking(move || {
-            let _lease = lease;
-            objc2::rc::autoreleasepool(|_| {
-                crate::input::native_move::prepare_native_move(request)
-                    .map_err(|error| {
-                        native_move_error("native_move_preparation_failed", error.to_string())
-                    })?
-                    .post()
-                    .map_err(|error| native_move_error("input_outcome_unknown", error.to_string()))
-            })
-        })
-        .await;
-        match outcome {
-            Ok(Ok(())) => native_move_posted_result(&request),
-            Ok(Err(error)) => error,
-            Err(error) => native_move_error(
-                "input_outcome_unknown",
-                format!("native move worker did not complete normally: {error}"),
-            ),
-        }
-    }
-}
-
-fn native_move_arguments_match(
-    args: &Value,
-    request: &crate::input::native_move::NativeMoveRequest,
-) -> bool {
-    args.get("pid").and_then(Value::as_i64) == Some(i64::from(request.pid))
-        && args.get("window_id").and_then(Value::as_u64) == Some(u64::from(request.window_id))
-        && args.get("scope").and_then(Value::as_str) == Some("window")
-        && args.get("delivery_mode").and_then(Value::as_str) == Some("background")
-        && args.get("x").and_then(Value::as_f64) == Some(request.native_window_pixels[0])
-        && args.get("y").and_then(Value::as_f64) == Some(request.native_window_pixels[1])
-        && request
-            .native_window_pixels
-            .iter()
-            .all(|value| value.is_finite())
-}
-
-fn native_move_posted_result(request: &crate::input::native_move::NativeMoveRequest) -> ToolResult {
-    ToolResult::text("Native mouse move posted.").with_structured(serde_json::json!({
-        "path":"cgevent", "native_profile":"native_move",
-        "effect":"unverifiable", "verified":false,
-        "native_move_request":{
-            "pid":request.pid,"window_id":request.window_id,
-            "native_window_pixels":request.native_window_pixels,
-            "native_window_pixels_unit":"window_local_physical_pixels",
-            "screen_point":[request.screen_point.x,request.screen_point.y],
-            "screen_point_unit":"global_logical_points",
-        },
-    }))
-}
-
-fn native_move_error(code: &str, reason: String) -> ToolResult {
-    ToolResult::error(reason).with_structured(serde_json::json!({"code":code}))
 }
 
 static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -145,9 +67,6 @@ impl Tool for MoveCursorTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
-        if let Some(request) = crate::input::native_move::take_native_move() {
-            return self.invoke_native_move(args, request).await;
-        }
         if args.opt_str("scope").as_deref() == Some("desktop") {
             let input = match parse_typed_projection::<MoveCursorInput>("move_cursor", &args) {
                 Ok(input) => input,
@@ -173,12 +92,10 @@ impl Tool for MoveCursorTool {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "Moved the real desktop pointer to ({x:.1}, {y:.1}).{note}"
                 ))
-                .with_structured(serde_json::json!({
-                    "scope": "desktop",
-                    "x": x,
-                    "y": y,
-                    "effect": "unverifiable"
-                })),
+                .with_action_record(ActionExecutionRecord::cursor_move(
+                    ActionTransport::MacosCgEventHid,
+                    &args,
+                )),
                 Ok(Err(error)) => {
                     ToolResult::error(format!("desktop pointer move failed: {error}"))
                 }
@@ -200,27 +117,27 @@ impl Tool for MoveCursorTool {
             Err(e) => return e,
         };
         let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
+        crate::cursor::overlay::send_command(
+            cursor_id.clone(),
+            cursor_overlay::OverlayCommand::Unpin,
+        );
 
-        // Drive the DRAWN cursor via the same path as click's animation.
-        // Distinguish intentional non-overlay sessions (human-origin, disabled,
-        // empty key) from genuine overlay presentation failures.
-        match crate::cursor::overlay::animate_cursor_to_outcome(cursor_id.clone(), x, y).await {
-            crate::cursor::overlay::ArrivalOutcome::Presented => {
-                self.state.cursor_registry.update_position(&cursor_id, x, y);
-                ToolResult::text(format!(
-                    "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1})."
-                ))
-            }
-            crate::cursor::overlay::ArrivalOutcome::NotApplicable => {
-                self.state.cursor_registry.update_position(&cursor_id, x, y);
-                ToolResult::text(format!(
-                    "Agent cursor overlay is not active for '{cursor_id}'; recorded position ({x:.1}, {y:.1})."
-                ))
-            }
-            crate::cursor::overlay::ArrivalOutcome::NotPresented => ToolResult::error(format!(
-                "Agent cursor '{cursor_id}' could not be presented at ({x:.1}, {y:.1})."
-            )),
-        }
+        self.state.cursor_registry.update_position(&cursor_id, x, y);
+        // Drive the DRAWN cursor via the same path as click's animation. A raw
+        // `MoveTo` doesn't reliably bring a brand-new session cursor on-screen —
+        // it sits at the off-screen sentinel until a click seeds it, so the
+        // visible cursor wouldn't move (the reported position would, but the
+        // overlay wouldn't). `animate_cursor_to` seeds the sentinel on-screen
+        // then glides in, identical to `click`. No-op for an empty (anonymous)
+        // key or when the overlay is disabled for this cursor.
+        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), x, y).await;
+        ToolResult::text(format!(
+            "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1})."
+        ))
+        .with_action_record(ActionExecutionRecord::cursor_move(
+            ActionTransport::AgentCursorOverlay,
+            &args,
+        ))
     }
 }
 
@@ -266,34 +183,19 @@ impl MoveCursorTool {
             cursor_id.clone(),
             cursor_overlay::OverlayCommand::PinAbove(wid as u64),
         );
-        let overlay_drawn = match crate::cursor::overlay::animate_cursor_to_outcome(
-            cursor_id.clone(),
-            screen_x,
-            screen_y,
-        )
-        .await
-        {
-            crate::cursor::overlay::ArrivalOutcome::Presented => true,
-            crate::cursor::overlay::ArrivalOutcome::NotApplicable => false,
-            crate::cursor::overlay::ArrivalOutcome::NotPresented => {
-                return ToolResult::error(format!(
-                    "Agent cursor '{cursor_id}' could not be presented over window {wid} at ({x:.0}, {y:.0})."
-                ));
-            }
-        };
-        let move_prefix = window_move_prefix(&cursor_id, wid, x, y, overlay_drawn);
+        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), screen_x, screen_y).await;
         self.state
             .cursor_registry
             .update_position(&cursor_id, screen_x, screen_y);
         if crate::apps::frontmost_pid() == Some(pid) {
-            return ToolResult::text(format!("{move_prefix}; the real pointer did not move."))
-                .with_structured(serde_json::json!({
-                    "scope": "window",
-                    "window_id": wid,
-                    "screen_point": [screen_x, screen_y],
-                    "hover_delivered": false,
-                    "effect": "unverifiable"
-                }));
+            return ToolResult::text(format!(
+                "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
+                 pointer did not move."
+            ))
+            .with_action_record(ActionExecutionRecord::cursor_move(
+                ActionTransport::AgentCursorOverlay,
+                args,
+            ));
         }
         // Background app: try the hover routes that leave the real pointer alone.
         let chromium = tokio::task::spawn_blocking(move || {
@@ -317,16 +219,7 @@ impl MoveCursorTool {
             };
             let revealed = reveal.revealed_new_controls();
             if !revealed && chromium {
-                return browser_hover_result_with_overlay(
-                    &cursor_id,
-                    pid,
-                    wid,
-                    x,
-                    y,
-                    screen_x,
-                    screen_y,
-                    overlay_drawn,
-                );
+                return browser_hover_result(&cursor_id, args, wid, x, y);
             }
             let outcome = if revealed {
                 format!(
@@ -344,18 +237,13 @@ impl MoveCursorTool {
                     reveal.role
                 )
             };
-            return ToolResult::text(format!("{move_prefix}. {outcome}")).with_structured(
-                serde_json::json!({
-                    "scope": "window",
-                    "window_id": wid,
-                    "screen_point": [screen_x, screen_y],
-                    "hover_delivered": true,
-                    "hover_route": "ax_alternate_ui",
-                    "alternate_ui_visible": reveal.visible,
-                    "new_elements": reveal.elements_after.saturating_sub(reveal.elements_before),
-                    "effect": if revealed { "confirmed" } else { "unverifiable" }
-                }),
-            );
+            return ToolResult::text(format!(
+                "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). {outcome}"
+            ))
+            .with_action_record(ActionExecutionRecord::cursor_move(
+                ActionTransport::AgentCursorOverlay,
+                args,
+            ));
         }
         if tokio::task::spawn_blocking(move || crate::browser::ElectronJs::is_electron(pid))
             .await
@@ -365,43 +253,29 @@ impl MoveCursorTool {
             if let Ok(reply) = crate::browser::ElectronJs::execute_main(&js, pid).await {
                 if crate::input::hover::electron_hover_delivered(&reply) {
                     return ToolResult::text(format!(
-                        "{move_prefix}. Hovered the Electron page there with \
-                         webContents.sendInputEvent, without the real pointer, focus or raise. \
-                         Hover effects in the page update; native tooltips do not show."
+                        "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). \
+                         Hovered the Electron page there with webContents.sendInputEvent, without \
+                         the real pointer, focus or raise. Hover effects in the page update; \
+                         native tooltips do not show."
                     ))
-                    .with_structured(serde_json::json!({
-                        "scope": "window",
-                        "window_id": wid,
-                        "screen_point": [screen_x, screen_y],
-                        "hover_delivered": true,
-                        "hover_route": "electron_input",
-                        "effect": "unverifiable"
-                    }));
+                    .with_action_record(ActionExecutionRecord::cursor_move(
+                        ActionTransport::AgentCursorOverlay,
+                        args,
+                    ));
                 }
             }
         }
         if chromium {
-            return browser_hover_result_with_overlay(
-                &cursor_id,
-                pid,
-                wid,
-                x,
-                y,
-                screen_x,
-                screen_y,
-                overlay_drawn,
-            );
+            return browser_hover_result(&cursor_id, args, wid, x, y);
         }
         ToolResult::text(format!(
-            "{move_prefix}; the real pointer did not move.{BACKGROUND_HOVER_NOTE}"
+            "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
+             pointer did not move.{BACKGROUND_HOVER_NOTE}"
         ))
-        .with_structured(serde_json::json!({
-            "scope": "window",
-            "window_id": wid,
-            "screen_point": [screen_x, screen_y],
-            "hover_delivered": false,
-            "effect": "unverifiable"
-        }))
+        .with_action_record(ActionExecutionRecord::cursor_move(
+            ActionTransport::AgentCursorOverlay,
+            args,
+        ))
     }
 }
 
@@ -409,55 +283,15 @@ impl MoveCursorTool {
 /// hover, and the browser tools are the route that delivers one without the
 /// user's pointer. Bench v2 PR-03 agents read the generic note's desktop
 /// option as the way forward and moved the user's pointer.
-fn window_move_prefix(cursor_id: &str, wid: u32, x: f64, y: f64, overlay_drawn: bool) -> String {
-    if overlay_drawn {
-        format!("Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0})")
-    } else {
-        format!(
-            "Targeted window {wid} at ({x:.0}, {y:.0}) (no agent cursor overlay drawn for '{cursor_id}')"
-        )
-    }
-}
-
-#[cfg(test)]
-fn browser_hover_result(
-    cursor_id: &str,
-    pid: i32,
-    wid: u32,
-    x: f64,
-    y: f64,
-    screen_x: f64,
-    screen_y: f64,
-) -> ToolResult {
-    browser_hover_result_with_overlay(cursor_id, pid, wid, x, y, screen_x, screen_y, true)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn browser_hover_result_with_overlay(
-    cursor_id: &str,
-    pid: i32,
-    wid: u32,
-    x: f64,
-    y: f64,
-    screen_x: f64,
-    screen_y: f64,
-    overlay_drawn: bool,
-) -> ToolResult {
-    let move_prefix = window_move_prefix(cursor_id, wid, x, y, overlay_drawn);
+fn browser_hover_result(cursor_id: &str, args: &Value, wid: u32, x: f64, y: f64) -> ToolResult {
     ToolResult::text(format!(
-        "{move_prefix}; the real pointer did not move and the page saw no hover. {BROWSER_HOVER_NOTE}"
+        "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}); the real \
+         pointer did not move and the page saw no hover. {BROWSER_HOVER_NOTE}"
     ))
-    .with_structured(serde_json::json!({
-        "scope": "window",
-        "window_id": wid,
-        "screen_point": [screen_x, screen_y],
-        "hover_delivered": false,
-        "effect": "unverifiable",
-        "next_call": {
-            "tool": "get_browser_state",
-            "arguments": { "pid": pid, "window_id": wid },
-        },
-    }))
+    .with_action_record(ActionExecutionRecord::cursor_move(
+        ActionTransport::AgentCursorOverlay,
+        args,
+    ))
 }
 
 /// The browser route for hover on a background web page.
@@ -507,53 +341,6 @@ fn inactive_app_note(app: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn native_move_matches_the_actual_target_and_publishes_unverified_pid_delivery() {
-        use cua_driver_core::action_record::{
-            ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery,
-        };
-        let request = crate::input::native_move::NativeMoveRequest {
-            pid: 123,
-            window_id: 456,
-            screen_point: Default::default(),
-            window_bounds: Default::default(),
-            window_uses_flipped_coordinates: false,
-            native_window_pixels: [37.5, 25.0],
-        };
-        let args = serde_json::json!({
-            "pid":123,"window_id":456,"scope":"window","delivery_mode":"background",
-            "x":37.5,"y":25.0,
-        });
-        assert!(super::native_move_arguments_match(&args, &request));
-        for (field, wrong) in [
-            ("pid", serde_json::json!(124)),
-            ("window_id", serde_json::json!(457)),
-            ("x", serde_json::json!(0)),
-            ("delivery_mode", serde_json::json!("foreground")),
-        ] {
-            let mut changed = args.clone();
-            changed[field] = wrong;
-            assert!(!super::native_move_arguments_match(&changed, &request));
-        }
-        let produced = super::native_move_posted_result(&request);
-        let record = ActionExecutionRecord::from_legacy(
-            "move_cursor",
-            &args,
-            produced.structured_content.as_ref().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(record.transport, ActionTransport::MacosCgEventPid);
-        assert_eq!(record.effect, ActionEffect::Unverifiable);
-        assert_eq!(record.actual_delivery, Some(ActualDelivery::Background));
-        let public = record.public_result().unwrap();
-        public.validate_invariants().unwrap();
-        assert_eq!(
-            public.route,
-            cua_driver_contract::ActionRoute::SyntheticEvents
-        );
-        assert!(public.evidence.is_none());
-    }
-
-    #[test]
     fn the_background_hover_note_names_both_routes_and_the_alternatives() {
         let note = super::BACKGROUND_HOVER_NOTE;
         assert!(note.contains("scope:\"desktop\""));
@@ -563,7 +350,9 @@ mod tests {
 
     #[test]
     fn the_browser_hover_note_routes_to_the_browser_tools_not_the_desktop() {
-        let result = super::browser_hover_result("default", 8601, 659, 344.0, 450.0, 384.0, 490.0);
+        use cua_driver_core::action_record::{ActionExecutionRecord, ActionTransport};
+        let args = serde_json::json!({"pid": 8601, "window_id": 659, "x": 344.0, "y": 450.0});
+        let result = super::browser_hover_result("default", &args, 659, 344.0, 450.0);
         let value = serde_json::to_value(&result).unwrap();
         let text = value["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("the page saw no hover"));
@@ -571,19 +360,18 @@ mod tests {
         assert!(text.contains("browser_pointer with action \"hover\""));
         assert!(text.contains("detail.next_call"));
         assert!(!text.contains("scope:\"desktop\""));
-        let structured = result.structured_content.unwrap();
-        assert_eq!(structured["hover_delivered"], false);
-        assert_eq!(structured["next_call"]["tool"], "get_browser_state");
-        assert_eq!(structured["next_call"]["arguments"]["pid"], 8601);
+        assert_eq!(
+            result.action_record,
+            Some(ActionExecutionRecord::cursor_move(
+                ActionTransport::AgentCursorOverlay,
+                &args
+            ))
+        );
     }
 
     #[test]
     fn desktop_scope_advertises_the_foreground_opt_in() {
         let def = super::def();
-        assert!(def
-            .description
-            .contains("refuses unless delivery_mode is \"foreground\""));
-        assert!(def.description.contains("browser_pointer hover"));
         let mode = &def.input_schema["properties"]["delivery_mode"];
         assert_eq!(
             mode["enum"],
@@ -596,15 +384,5 @@ mod tests {
         let note = super::inactive_app_note("BenchLab");
         assert!(note.starts_with(" BenchLab is not the active app"));
         assert!(note.contains("bring_to_front"));
-    }
-
-    #[test]
-    fn suppressed_overlay_prefix_does_not_claim_cursor_was_drawn() {
-        let drawn = super::window_move_prefix("sessA", 42, 10.0, 20.0, true);
-        assert!(drawn.contains("Agent cursor 'sessA' moved over window 42"));
-
-        let suppressed = super::window_move_prefix("human-sess", 42, 10.0, 20.0, false);
-        assert!(!suppressed.contains("moved over window"));
-        assert!(suppressed.contains("no agent cursor overlay drawn"));
     }
 }

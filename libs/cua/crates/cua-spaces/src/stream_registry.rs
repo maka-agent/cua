@@ -420,6 +420,7 @@ impl Spaces {
             Route::Direct => ticket,
             Route::Proxied => StreamTicket {
                 needs_gateway_headers: true,
+                quic: None,
                 ..ticket
             },
         };
@@ -469,14 +470,6 @@ mod tests {
         assert_eq!(decide(&Access::Grant("viewer".into())), Route::Direct);
         assert_eq!(decide(&Access::Grant("editor".into())), Route::Direct);
         assert_eq!(decide(&Access::None), Route::Proxied);
-    }
-
-    #[test]
-    fn a_grant_revoked_mid_stream_decides_proxied_at_the_next_open() {
-        let mut access = Access::Grant("viewer".into());
-        assert_eq!(decide(&access), Route::Direct);
-        access = Access::None;
-        assert_eq!(decide(&access), Route::Proxied);
     }
 
     #[test]

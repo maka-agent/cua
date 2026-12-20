@@ -27,18 +27,20 @@ tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 clipboard-rs = "0.3.5"
 cua-driver-core = { path = "../cua-driver-core", features = ["keyring"] }
 image = { workspace = true }
-windows = { version = "0.58", features = [
+windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_Accessibility",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
-    "Win32_System_Performance",
     # CreatePipe: the result pipe of the standard-user shell launch helper.
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",
+    # GetApplicationUserModelId / GetPackageFamilyName: the OS-attested
+    # package identity list_apps uses to match running packaged apps.
+    "Win32_Storage_Packaging_Appx",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -56,6 +58,9 @@ windows = { version = "0.58", features = [
     # token an elevated Driver uses to run isolated browsers.
     "Win32_Security_AppLocker",
     "Win32_System_Com",
+    # VARIANT and the UIA/MSAA methods that take or return it.
+    "Win32_System_Ole",
+    "Win32_System_Variant",
     "Win32_Storage_Xps",
     "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
@@ -65,7 +70,6 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_Com_StructuredStorage",
     "Win32_Media",
-    "Win32_Media_Audio",
     "Win32_System_Registry",
     # Locale-independent TCP listener ownership for browser endpoint proof.
     "Win32_NetworkManagement_IpHelper",
@@ -85,8 +89,6 @@ windows = { version = "0.58", features = [
     # and the screen-region BitBlt fallback returns the occluding
     # window's pixels. Min OS: Win10 1903 (~100% of users today).
     "Graphics_Capture",
-    "Graphics_Imaging",
-    "Storage_Streams",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Win32_Graphics_Direct3D11",
@@ -99,5 +101,6 @@ windows = { version = "0.58", features = [
 base64 = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true }
 tempfile = "3"

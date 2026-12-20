@@ -56,7 +56,7 @@ impl Tool for ListWindowsTool {
         use cua_driver_core::tool_args::ArgsExt;
         let filter_pid = args.opt_u64("pid").map(|v| v as u32);
         let on_screen_only = args.bool_or("on_screen_only", false);
-        let (mut windows, pid_to_name) = crate::input::owned::spawn_blocking(move || {
+        let (mut windows, pid_to_name) = tokio::task::spawn_blocking(move || {
             let wins = crate::win32::list_windows(filter_pid);
             let procs = crate::win32::list_processes();
             let map: std::collections::HashMap<u32, String> =
@@ -72,7 +72,7 @@ impl Tool for ListWindowsTool {
         if let Some(filter) = args.opt_str("app") {
             windows.retain(|w| {
                 let app_name = pid_to_name.get(&w.pid).map(String::as_str).unwrap_or("");
-                cua_driver_core::tool_args::app_filter_matches(&filter, app_name, None)
+                cua_driver_core::tool_args::app_filter_matches(&filter, &[app_name], None)
             });
         }
 

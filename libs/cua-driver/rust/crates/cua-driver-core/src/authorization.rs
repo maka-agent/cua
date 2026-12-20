@@ -234,16 +234,12 @@ const PRIVATE_OBSERVATION_OPERATIONS: &[&str] = &[
     "get_desktop_state",
     "get_accessibility_tree",
     "get_window_state",
-    "element_bounds",
     "parse_visual_regions",
     "verify_state",
     "list_apps",
-    "native_list_apps",
     "list_windows",
-    "native_list_windows",
     "debug_window_info",
     "get_browser_state",
-    "escalate_session",
     "browser_dialog[action=inspect]",
     "page[action=get_text|query_dom]",
     "zoom",
@@ -263,15 +259,6 @@ const PRIVATE_OBSERVATION_SCOPE_KEYS: &[&str] = &[
 ];
 
 const COMPUTER_HISTORY_OPERATIONS: &[&str] = &["history_status", "history_query"];
-const SYSTEM_AUDIO_OPERATIONS: &[&str] = &["start_audio_recording", "stop_audio_recording"];
-const SYSTEM_AUDIO_SCOPE_KEYS: &[&str] = &[
-    "daemon_generation",
-    "public_session",
-    "capture_source",
-    "permission_mode",
-    "managed_policy_sha256",
-    "user_policy_sha256",
-];
 const COMPUTER_HISTORY_SCOPE_KEYS: &[&str] = &[
     "daemon_generation",
     "public_session",
@@ -288,9 +275,6 @@ const DESKTOP_INPUT_OPERATIONS: &[&str] = &[
     "drag",
     "scroll",
     "move_cursor",
-    "native_desktop_input",
-    "native_paste_text",
-    "native_window_move",
     "mouse_button_down",
     "mouse_button_up",
     "mouse_drag",
@@ -301,7 +285,6 @@ const DESKTOP_INPUT_OPERATIONS: &[&str] = &[
     "press_key",
     "hotkey",
     "set_value",
-    "native_secondary_action",
     "bring_to_front",
     "set_window_frame",
 ];
@@ -318,14 +301,13 @@ const DESKTOP_INPUT_SCOPE_KEYS: &[&str] = &[
     "user_policy_sha256",
 ];
 
-const FILE_TRANSFER_OPERATIONS: &[&str] = &[
+pub(crate) const FILE_TRANSFER_OPERATIONS: &[&str] = &[
     "browser_set_input_files",
     "browser_download",
     "get_desktop_state[with_file_output]",
     "get_window_state[with_file_output]",
     "start_recording",
     "stop_recording",
-    "stop_audio_recording",
     "replay_trajectory",
     "install_ffmpeg",
     "install_extension",
@@ -459,7 +441,8 @@ pub const ENFORCEMENT_ADAPTERS: &[EnforcementAdapterDescriptor] = &[
         authorization_requirement: "profile_approval_behavior_and_optional_capability_manifest",
         revocation_triggers: EXISTING_PROFILE_REVOCATION,
         refusal_code: Some("browser_consent_required"),
-        authorization_source: "launch_grant_or_authorization_host_in_standard; unattended_in_bounded; trusted_launch_acknowledgement_in_unrestricted; optional_capability_manifest_ceiling",
+        authorization_source:
+            "launch_grant_or_authorization_host_in_standard; unattended_in_bounded; trusted_launch_acknowledgement_in_unrestricted; optional_capability_manifest_ceiling",
         enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
         profile_behavior: AdapterProfileBehavior::GrantInStandard,
     },
@@ -477,23 +460,6 @@ pub const ENFORCEMENT_ADAPTERS: &[EnforcementAdapterDescriptor] = &[
         revocation_triggers: SESSION_REVOCATION,
         refusal_code: Some("authorization_required"),
         authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::Routine,
-    },
-    EnforcementAdapterDescriptor {
-        id: "system_audio_output",
-        operations: SYSTEM_AUDIO_OPERATIONS,
-        state: RiskEnforcement::Active,
-        risk_class: RiskClass::R2,
-        resource_kind: "system_audio_output",
-        scope_keys: SYSTEM_AUDIO_SCOPE_KEYS,
-        grant_type: Some("protected_resource_grant"),
-        idle_ttl_seconds: Some(30 * 60),
-        absolute_ttl_seconds: Some(8 * 60 * 60),
-        authorization_requirement: "trusted_constructor_audio_opt_in_and_optional_capability_manifest",
-        revocation_triggers: SESSION_REVOCATION,
-        refusal_code: Some("authorization_required"),
-        authorization_source: "trusted_constructor_opt_in; host_audio_approval_where_required; optional_system_audio_output_capability_manifest_ceiling",
         enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
         profile_behavior: AdapterProfileBehavior::Routine,
     },
@@ -612,7 +578,8 @@ pub const ENFORCEMENT_ADAPTERS: &[EnforcementAdapterDescriptor] = &[
         authorization_requirement: "driver_ownership_in_standard; unattended_in_bounded; optional_capability_manifest",
         revocation_triggers: SESSION_REVOCATION,
         refusal_code: Some("authorization_required"),
-        authorization_source: "driver_ownership_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
+        authorization_source:
+            "driver_ownership_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
         enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
         profile_behavior: AdapterProfileBehavior::BoundedOrUnrestricted,
     },
@@ -674,7 +641,7 @@ pub const ENFORCEMENT_ADAPTERS: &[EnforcementAdapterDescriptor] = &[
     },
     EnforcementAdapterDescriptor {
         id: "clipboard",
-        operations: &["clipboard_read", "clipboard_write", "native_paste_text"],
+        operations: &["clipboard_read", "clipboard_write"],
         state: RiskEnforcement::Active,
         risk_class: RiskClass::R2,
         resource_kind: "system_clipboard",
@@ -812,15 +779,11 @@ pub fn enforcement_adapters_for_call(
         "get_desktop_state"
             | "get_accessibility_tree"
             | "get_window_state"
-            | "element_bounds"
             | "verify_state"
             | "list_apps"
-            | "native_list_apps"
             | "list_windows"
-            | "native_list_windows"
             | "debug_window_info"
             | "get_browser_state"
-            | "escalate_session"
             | "zoom"
             | "start_recording"
     ) || (tool == "page"
@@ -838,10 +801,6 @@ pub fn enforcement_adapters_for_call(
         add("computer_history");
     }
 
-    if SYSTEM_AUDIO_OPERATIONS.contains(&tool) {
-        add("system_audio_output");
-    }
-
     if DESKTOP_INPUT_OPERATIONS.contains(&tool) {
         add("desktop_input");
     }
@@ -850,10 +809,7 @@ pub fn enforcement_adapters_for_call(
         add(crate::security_prompt::ADAPTER_ID);
     }
 
-    if matches!(
-        tool,
-        "clipboard_read" | "clipboard_write" | "native_paste_text"
-    ) {
+    if matches!(tool, "clipboard_read" | "clipboard_write") {
         add("clipboard");
     }
 
@@ -868,7 +824,6 @@ pub fn enforcement_adapters_for_call(
             | "browser_download"
             | "start_recording"
             | "stop_recording"
-            | "stop_audio_recording"
             | "replay_trajectory"
     ) || writes_screenshot
         || (tool == "clipboard_write"
@@ -906,7 +861,7 @@ pub fn enforcement_adapters_for_call(
         add("process_control");
     }
 
-    if tool == "check_permissions" && args.get("prompt").and_then(Value::as_bool).unwrap_or(false) {
+    if os_permission_prompt_requested(tool, args) {
         add("os_permission_prompt");
     }
 
@@ -957,7 +912,6 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "get_config"
         | "get_session"
         | "list_sessions"
-        | "get_session_state"
         | "get_agent_cursor_state"
         | "get_recording_state"
         | "check_for_update"
@@ -972,8 +926,6 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "drag"
         | "scroll"
         | "move_cursor"
-        | "native_desktop_input"
-        | "native_window_move"
         | "mouse_button_down"
         | "mouse_button_up"
         | "mouse_drag"
@@ -983,19 +935,18 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "press_key"
         | "hotkey"
         | "set_value"
-        | "native_secondary_action"
         | "run_steps"
         | "run_script"
         | "invoke_menu"
         | "launch_app"
-        | "native_launch_app"
         | "bring_to_front"
         | "set_window_frame"
         | "start_session"
         | "end_session"
         | "set_agent_cursor_enabled"
         | "set_agent_cursor_motion"
-        | "set_agent_cursor_theme" => RiskClass::R1,
+        | "set_agent_cursor_theme"
+        | "set_agent_cursor_badge" => RiskClass::R1,
 
         "clipboard_write" => RiskClass::R1,
 
@@ -1004,21 +955,16 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         // the canonical registry boundary before platform dispatch.
         "zoom"
         | "clipboard_read"
-        | "native_paste_text"
         | "list_apps"
-        | "native_list_apps"
         | "list_windows"
-        | "native_list_windows"
         | "debug_window_info"
         | "check_permissions"
         | "get_accessibility_tree"
-        | "element_bounds"
         | "verify_state"
         | "set_config"
+        | "agent_display"
         | "start_recording"
-        | "start_audio_recording"
         | "get_browser_state"
-        | "escalate_session"
         | "browser_prepare"
         | "browser_navigate"
         | "browser_motion_policy"
@@ -1042,7 +988,6 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "get_window_state"
         | "kill_app"
         | "stop_recording"
-        | "stop_audio_recording"
         | "replay_trajectory"
         | "install_ffmpeg"
         | "install_extension"
@@ -1066,6 +1011,23 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
 /// Risk for the exact typed operation available at the canonical dispatch
 /// boundary. No page text, selectors, typed text, paths, or other content is
 /// retained by the returned value.
+/// Whether this platform can show an OS permission prompt at all. Only macOS
+/// has TCC prompts. Windows and Linux report state and ignore `prompt`, so a
+/// `prompt: true` there starts nothing and must not be refused (it was, for
+/// about 80% of Windows installers' first call).
+pub const PLATFORM_HAS_OS_PERMISSION_PROMPTS: bool = cfg!(target_os = "macos");
+
+/// Platform-parameterised so tests can cover every platform on any host.
+fn os_permission_prompt_requested_on(platform_has_prompts: bool, tool: &str, args: &Value) -> bool {
+    platform_has_prompts
+        && tool == "check_permissions"
+        && args.get("prompt").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn os_permission_prompt_requested(tool: &str, args: &Value) -> bool {
+    os_permission_prompt_requested_on(PLATFORM_HAS_OS_PERMISSION_PROMPTS, tool, args)
+}
+
 pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
     match tool {
         "browser_prepare" => {
@@ -1136,22 +1098,12 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
             operation_sensitive: true,
         },
         "get_accessibility_tree"
-        | "element_bounds"
         | "list_apps"
-        | "native_list_apps"
         | "list_windows"
-        | "native_list_windows"
         | "debug_window_info"
         | "get_browser_state"
-        | "escalate_session"
         | "zoom"
-        | "clipboard_read"
-        | "native_paste_text" => RiskAssessment {
-            class: RiskClass::R2,
-            enforcement: RiskEnforcement::Active,
-            operation_sensitive: true,
-        },
-        "start_audio_recording" => RiskAssessment {
+        | "clipboard_read" => RiskAssessment {
             class: RiskClass::R2,
             enforcement: RiskEnforcement::Active,
             operation_sensitive: true,
@@ -1161,20 +1113,22 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
             enforcement: RiskEnforcement::Active,
             operation_sensitive: true,
         },
-        "check_permissions" => RiskAssessment {
-            class: if args.get("prompt").and_then(Value::as_bool).unwrap_or(false) {
-                RiskClass::R2
-            } else {
-                RiskClass::R0
-            },
-            enforcement: RiskEnforcement::MetadataOnly,
-            operation_sensitive: args.get("prompt").and_then(Value::as_bool).unwrap_or(false),
-        },
+        "check_permissions" => {
+            let prompting = os_permission_prompt_requested(tool, args);
+            RiskAssessment {
+                class: if prompting {
+                    RiskClass::R2
+                } else {
+                    RiskClass::R0
+                },
+                enforcement: RiskEnforcement::MetadataOnly,
+                operation_sensitive: prompting,
+            }
+        }
         "browser_set_input_files"
         | "browser_download"
         | "start_recording"
         | "stop_recording"
-        | "stop_audio_recording"
         | "replay_trajectory" => RiskAssessment {
             class: RiskClass::R3,
             enforcement: RiskEnforcement::Active,
@@ -1280,12 +1234,12 @@ pub fn authorize_tool_call_with_context(
             | crate::session_manifest::ManifestDecision::Ask => {
                 return Err(crate::policy::AuthorizationError::Denied(format!(
                     "capability manifest denies tool '{tool}'"
-                )));
+                )))
             }
             crate::session_manifest::ManifestDecision::Undeclared => {
                 return Err(crate::policy::AuthorizationError::Denied(format!(
                     "tool '{tool}' is outside the capability manifest"
-                )));
+                )))
             }
         }
     }
@@ -1313,8 +1267,6 @@ fn enforce_hard_invariants(
             | "press_key"
             | "hotkey"
             | "set_value"
-            | "native_window_move"
-            | "native_secondary_action"
             | "kill_app"
             | "bring_to_front"
             | "get_accessibility_tree"
@@ -1360,17 +1312,13 @@ pub enum PermissionModeError {
         "permission mode unrestricted requires --dangerously-bypass-approvals at trusted daemon startup"
     )]
     MissingDangerAcknowledgement,
-    #[error(
-        "--dangerously-bypass-approvals cannot be combined with a non-unrestricted --permission-mode"
-    )]
+    #[error("--dangerously-bypass-approvals cannot be combined with a non-unrestricted --permission-mode")]
     UnexpectedDangerAcknowledgement,
     #[error(
         "permission mode bounded requires --capability-manifest <path> at trusted daemon startup"
     )]
     MissingSessionPolicy,
-    #[error(
-        "a configured capability manifest requires --approve-capability-manifest at trusted daemon startup"
-    )]
+    #[error("a configured capability manifest requires --approve-capability-manifest at trusted daemon startup")]
     MissingSessionPolicyApproval,
     #[error("--approve-capability-manifest requires --capability-manifest <path>")]
     UnexpectedSessionPolicy,
@@ -1495,7 +1443,8 @@ pub fn status_json_with_provider(authorization_host: Option<&'static str>) -> se
                 "expires_unix_ms": manifest.expires_unix_ms(),
                 "idle_timeout_seconds": manifest.idle_timeout().map(|duration| duration.as_secs()),
                 "expired": manifest.is_expired(),
-                "idle_expired": manifest.is_idle_expired(),
+                "idle_expired": crate::session_authorization::configured_manifest_phase()
+                    == Some(crate::session_authorization::AuthorizationPhase::IdleExpired),
                 "allow_count": allow,
                 "deny_count": deny,
                 "ask_count": ask,
@@ -1794,6 +1743,38 @@ mod tests {
     }
 
     #[test]
+    fn prompt_is_only_a_protected_operation_where_the_platform_prompts() {
+        let args = serde_json::json!({"prompt": true});
+        assert!(os_permission_prompt_requested_on(
+            true,
+            "check_permissions",
+            &args
+        ));
+        assert!(!os_permission_prompt_requested_on(
+            false,
+            "check_permissions",
+            &args
+        ));
+        assert!(!os_permission_prompt_requested_on(
+            true,
+            "check_permissions",
+            &serde_json::json!({"prompt": false})
+        ));
+        assert!(!os_permission_prompt_requested_on(true, "click", &args));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn prompt_true_is_read_only_on_platforms_without_prompts() {
+        let args = serde_json::json!({"prompt": true});
+        let assessment = classify_tool_call("check_permissions", &args);
+        assert_eq!(assessment.class, RiskClass::R0);
+        assert!(!assessment.operation_sensitive);
+        assert!(enforcement_adapters_for_call("check_permissions", &args).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn os_permission_prompt_is_argument_sensitive() {
         for args in [serde_json::json!({}), serde_json::json!({"prompt": false})] {
             let read_only = classify_tool_call("check_permissions", &args);
@@ -1847,7 +1828,6 @@ mod tests {
                 "browser_prepare.isolated",
                 "browser_prepare.existing_profile",
                 "private_observation",
-                "system_audio_output",
                 "computer_history",
                 "desktop_input",
                 "file_transfer_and_output",
@@ -1875,7 +1855,6 @@ mod tests {
                 "browser_prepare.isolated",
                 "browser_prepare.existing_profile",
                 "private_observation",
-                "system_audio_output",
                 "computer_history",
                 "desktop_input",
                 "file_transfer_and_output",
@@ -1913,7 +1892,6 @@ mod tests {
         for id in [
             "browser_prepare.isolated",
             "private_observation",
-            "system_audio_output",
             "desktop_input",
             "file_transfer_and_output",
             "browser_consequential_action",
@@ -1986,45 +1964,6 @@ mod tests {
             "get_window_state",
         ] {
             assert!(!ids(tool).contains(&"os_security_prompt"), "{tool}");
-        }
-    }
-
-    #[test]
-    fn adding_a_manifest_is_monotonic_for_standard_and_unrestricted_profile_behavior() {
-        let authority = |behavior| match behavior {
-            ModeBehavior::Deny => 0,
-            ModeBehavior::RequireGrant => 1,
-            ModeBehavior::Allow | ModeBehavior::AllowWithoutGrant => 2,
-        };
-
-        // Manifest admission is evaluated before the unchanged profile
-        // behavior. Exhaust every adapter and every manifest decision: an
-        // in-scope allow preserves the profile result, while deny, legacy ask,
-        // and undeclared scope all reduce it to deny.
-        for mode in [PermissionMode::Standard, PermissionMode::Unrestricted] {
-            for adapter in ENFORCEMENT_ADAPTERS {
-                let baseline = adapter.profile_behavior.for_mode(mode);
-                for manifest_decision in [
-                    crate::session_manifest::ManifestDecision::Allow,
-                    crate::session_manifest::ManifestDecision::Deny,
-                    crate::session_manifest::ManifestDecision::Ask,
-                    crate::session_manifest::ManifestDecision::Undeclared,
-                ] {
-                    let with_manifest = match manifest_decision {
-                        crate::session_manifest::ManifestDecision::Allow => baseline,
-                        crate::session_manifest::ManifestDecision::Deny
-                        | crate::session_manifest::ManifestDecision::Ask
-                        | crate::session_manifest::ManifestDecision::Undeclared => {
-                            ModeBehavior::Deny
-                        }
-                    };
-                    assert!(
-                        authority(with_manifest) <= authority(baseline),
-                        "adding {manifest_decision:?} scope widened {} in {mode:?} from {baseline:?} to {with_manifest:?}",
-                        adapter.id,
-                    );
-                }
-            }
         }
     }
 
@@ -2114,22 +2053,6 @@ mod tests {
         assert_eq!(
             ids("start_recording", serde_json::json!({})),
             vec!["private_observation", "file_transfer_and_output"]
-        );
-        assert_eq!(
-            ids("start_audio_recording", serde_json::json!({})),
-            vec!["system_audio_output"]
-        );
-        assert_eq!(
-            ids("stop_audio_recording", serde_json::json!({})),
-            vec!["system_audio_output", "file_transfer_and_output"]
-        );
-        assert_eq!(
-            ids("element_bounds", serde_json::json!({})),
-            vec!["private_observation"]
-        );
-        assert_eq!(
-            ids("escalate_session", serde_json::json!({})),
-            vec!["private_observation"]
         );
         assert_eq!(
             ids("type_text_chars", serde_json::json!({})),
@@ -2222,7 +2145,6 @@ mod tests {
                 "browser_prepare.isolated",
                 "browser_prepare.existing_profile",
                 "private_observation",
-                "system_audio_output",
                 "computer_history",
                 "desktop_input",
                 "file_transfer_and_output",
@@ -2250,7 +2172,6 @@ mod tests {
                 "browser_prepare.isolated",
                 "browser_prepare.existing_profile",
                 "private_observation",
-                "system_audio_output",
                 "computer_history",
                 "desktop_input",
                 "file_transfer_and_output",

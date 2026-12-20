@@ -33,7 +33,7 @@
 
 #![allow(non_snake_case, non_upper_case_globals)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -62,15 +62,6 @@ static RENDER: Mutex<Option<RenderMap>> = Mutex::new(None);
 // dispatching the actual UIA / PostMessage action.
 static ARRIVAL_TX: Mutex<Option<HashMap<CursorKey, tokio::sync::oneshot::Sender<()>>>> =
     Mutex::new(None);
-
-fn arrival_register(key: CursorKey, tx: tokio::sync::oneshot::Sender<()>) {
-    let mut guard = ARRIVAL_TX.lock().unwrap();
-    let map = guard.get_or_insert_with(HashMap::new);
-    // Cancel only the same key's previous waiter (superseded by new animation).
-    if let Some(old_tx) = map.insert(key, tx) {
-        let _ = old_tx.send(());
-    }
-}
 
 fn arrival_fire(key: &CursorKey) {
     if let Ok(mut guard) = ARRIVAL_TX.lock() {
@@ -223,27 +214,17 @@ fn queue_cursor_event(
     }
 }
 
-fn tick_frame(
-    map: &mut RenderMap,
+fn tick_cursor(
+    key: &str,
+    state: &mut RenderState,
     dt: f64,
-    new_moves: &HashSet<CursorKey>,
     events: &mut Vec<PendingCursorEvent>,
-) -> Vec<CursorKey> {
-    if !cursor_hook::cursor_hook_enabled() {
-        return map.tick_frame(dt, new_moves);
-    }
-
-    // Sample around the shared frame tick so hooks see the same motion and
-    // press state that the overlay will paint.
-    let before: Vec<_> = map
-        .cursors
-        .iter()
-        .map(|(key, state)| (key.clone(), cursor_sample(state)))
-        .collect();
-    let arrived = map.tick_frame(dt, new_moves);
-    for (key, sample) in before {
-        queue_cursor_event(&key, &map.cursors[&key], sample, false, events);
-    }
+) -> bool {
+    let before = cursor_hook::cursor_hook_enabled()
+        .then(|| cursor_sample(state))
+        .flatten();
+    let arrived = state.tick(dt);
+    queue_cursor_event(key, state, before, false, events);
     arrived
 }
 
@@ -316,6 +297,9 @@ pub fn init(cfg: CursorConfig) {
                 CursorEvent::SelectMotion { session, motion } => {
                     (session, OverlayCommand::ApplyMotion(motion))
                 }
+                CursorEvent::SetSessionLabelVisible { session, visible } => {
+                    (session, OverlayCommand::SetSessionLabelVisible(visible))
+                }
             };
             send_command(session, cmd);
         },
@@ -375,7 +359,7 @@ fn wake_overlay() {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::SetTimer;
         let hwnd = HWND(hwnd_isize as *mut _);
-        SetTimer(hwnd, TIMER_ID, TIMER_MS_ACTIVE, None);
+        SetTimer(Some(hwnd), TIMER_ID, TIMER_MS_ACTIVE, None);
     }
 }
 
@@ -447,6 +431,10 @@ pub fn current_motion(key: &str) -> MotionConfig {
     read_render(|map| map.motion(key)).unwrap_or_default()
 }
 
+pub fn current_show_session_label(key: &str) -> bool {
+    read_render(|map| map.show_session_label(key)).unwrap_or(true)
+}
+
 pub fn current_theme_state(key: &str) -> Option<cursor_overlay::CursorThemeState> {
     read_render(|map| map.theme_state(key)).flatten()
 }
@@ -454,6 +442,26 @@ pub fn current_theme_state(key: &str) -> Option<cursor_overlay::CursorThemeState
 /// Current screen position, or `None` for an absent or unplaced cursor.
 pub fn current_position(key: &str) -> Option<(f64, f64)> {
     read_render(|map| map.placed_position(key)).flatten()
+}
+
+/// Clicks can place the cursor without updating the move registry. Use the
+/// applied hotspot, including during a glide, once this session's cursor is
+/// placed. Until then use the registry: a first keyboard action records its
+/// point there before the overlay thread applies the queued snap.
+pub(crate) fn session_hotspot(key: &str, remembered: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    read_render(|map| session_hotspot_in(map, key, remembered)).unwrap_or(remembered)
+}
+
+fn session_hotspot_in(
+    map: &RenderMap,
+    key: &str,
+    remembered: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    map.cursors
+        .get(key)
+        .and_then(cursor_sample)
+        .map(|(x, y, _)| (x, y))
+        .or(remembered)
 }
 
 /// Seed a brand-new (sentinel-positioned) cursor at an on-screen start point
@@ -485,9 +493,11 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
     animate_cursor_to_target(key, x, y, None).await;
 }
 
-/// [`animate_cursor_to`] with the targeted element's screen rect
-/// `[x, y, width, height]` in the same space as `x`/`y`, so motion styles can
-/// use Fitts timing and highlight the target. `None` for pixel actions.
+/// Enqueue a cursor glide toward `(x, y)` without stalling the calling action.
+///
+/// The Win32 overlay thread animates and smoothly retargets the trajectory
+/// concurrently, adapting duration to rapid interaction cadences so input
+/// dispatch never waits on visual arrival.
 pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
     if key.is_empty() {
         return;
@@ -507,12 +517,6 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
         return;
     }
 
-    // Install the keyed oneshot sender BEFORE issuing MoveTo, so the render
-    // thread's arrival-fire can never lose a race against an immediate
-    // path-end (e.g. zero-length glide).
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    arrival_register(key.clone(), tx);
-
     send_command(
         key,
         OverlayCommand::MoveTo {
@@ -524,8 +528,18 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
             target,
         },
     );
+}
 
-    let _ = rx.await;
+#[cfg(test)]
+const ARRIVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[cfg(test)]
+async fn await_arrival(mut rx: tokio::sync::oneshot::Receiver<()>) -> bool {
+    let limit = cua_driver_core::step_pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
+    if limit.is_zero() {
+        return rx.try_recv().is_ok();
+    }
+    tokio::time::timeout(limit, rx).await.is_ok()
 }
 
 /// Spin up the overlay on a dedicated thread (STA for Win32 message loop).
@@ -548,11 +562,19 @@ pub fn run_on_thread() {
         return;
     }
 
+    let work = move || run_overlay_thread(cfg, rx);
+    #[cfg(target_os = "windows")]
+    let work = crate::dpi::owned_thread(work);
     std::thread::Builder::new()
         .name("cua-overlay-win".into())
         .spawn(move || {
             // Windows message loops must run on the same thread that created the window.
-            run_overlay_thread(cfg, rx);
+            #[cfg(target_os = "windows")]
+            if let Err(error) = work() {
+                tracing::error!("Windows overlay thread refused: {error}");
+            }
+            #[cfg(not(target_os = "windows"))]
+            work();
         })
         .expect("spawn overlay thread");
 }
@@ -632,10 +654,44 @@ impl RenderEntry for RenderState {
     // `tick` (arrival on path end) and `needs_frame_tick` use the shared
     // defaults. The shared predicate keeps a revealed cursor with resting
     // motion (the float bob) at the ACTIVE cadence, and parks a reduced-motion
-    // cursor through its constant-alpha idle-hide countdown.
+    // cursor through its constant-alpha idle-hide countdown; that countdown is
+    // advanced by [`RenderState::in_idle_countdown`] at the slow IDLE cadence.
+}
+
+impl RenderState {
+    /// True while the cursor rests on-screen at full alpha with idle-hide
+    /// pending: pixels are static (alpha pinned at 1.0) but `idle_secs` must
+    /// keep accruing wall-clock time so the fade still starts on schedule.
+    /// Ticked at the slow IDLE cadence; see the `real_dt` catch-up in the
+    /// WM_TIMER handler, which compensates for the 0.05 s motion-dt clamp.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn in_idle_countdown(&self) -> bool {
+        self.core.trajectory.is_none()
+            && self.core.click_t.is_none()
+            && self.core.click_age.is_none()
+            && self.core.motion.idle_hide_ms > 0.0
+            && self.core.visible
+            && self.core.placed
+            && self.core.idle_alpha >= 1.0
+    }
 }
 
 // ── Win32 message-loop thread ─────────────────────────────────────────────
+
+#[cfg(target_os = "windows")]
+const NON_RUDE_HWND_PROP: windows::core::PCWSTR = windows::core::w!("NonRudeHWND");
+
+/// Ask Explorer to exclude the virtual-screen overlay from full-screen
+/// detection so it doesn't suppress notifications or demote the taskbar.
+#[cfg(target_os = "windows")]
+unsafe fn mark_non_rude_hwnd(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+    let marker = HANDLE(std::ptr::without_provenance_mut(1));
+    if let Err(error) = SetPropW(hwnd, NON_RUDE_HWND_PROP, Some(marker)) {
+        tracing::warn!("Win32 overlay: could not set NonRudeHWND: {error}");
+    }
+}
 
 #[cfg(target_os = "windows")]
 fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMsg>) {
@@ -707,7 +763,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
             virt_h,
             None,
             None,
-            hinstance,
+            Some(hinstance.into()),
             None,
         )
     };
@@ -718,8 +774,9 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     }
     let hwnd = hwnd.unwrap();
 
-    // Show without activation.
+    // Explorer can classify the window as soon as it becomes visible.
     unsafe {
+        mark_non_rude_hwnd(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 
@@ -728,7 +785,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // to the slow IDLE cadence as soon as every cursor goes quiescent and
     // re-arms ACTIVE the instant a command arrives (issue #1808).
     unsafe {
-        SetTimer(hwnd, TIMER_ID, TIMER_MS_ACTIVE, None);
+        SetTimer(Some(hwnd), TIMER_ID, TIMER_MS_ACTIVE, None);
     }
     TIMER_PERIOD_MS.store(TIMER_MS_ACTIVE, std::sync::atomic::Ordering::Relaxed);
     // Timer starts ACTIVE, so the 1 ms resolution is needed until the first
@@ -755,6 +812,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 
     // Message loop ended (WM_DESTROY): release the raised timer resolution
     // if the loop went down while still at the ACTIVE cadence.
+    OVERLAY_HWND.store(0, std::sync::atomic::Ordering::Release);
     set_timer_resolution_raised(false);
 }
 
@@ -768,6 +826,8 @@ fn run_overlay_thread(_cfg: CursorConfig, _rx: std::sync::mpsc::Receiver<Overlay
 static OVERLAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static CMD_RX_WIN: Mutex<Option<std::sync::mpsc::Receiver<OverlayMsg>>> = Mutex::new(None);
 static LAST_ZTICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Pin target (0 = none) the overlay's z-slot was last asserted for.
+static LAST_PIN_WID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static Z_ORDER: OnceLock<WinZOrderEnforcer> = OnceLock::new();
 
 // ── Scoped multimedia timer resolution ────────────────────────────────────
@@ -962,7 +1022,7 @@ impl WinSurface {
 
         let pixmap = tiny_skia::Pixmap::new(w.max(1) as u32, h.max(1) as u32)?;
         let hdc_screen = GetDC(None);
-        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -976,18 +1036,18 @@ impl WinSurface {
             ..Default::default()
         };
         let mut bits_ptr = std::ptr::null_mut::<std::ffi::c_void>();
-        let hbmp = CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0);
+        let hbmp = CreateDIBSection(Some(hdc_mem), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0);
         ReleaseDC(None, hdc_screen);
         let Ok(hbmp) = hbmp else {
             let _ = DeleteDC(hdc_mem);
             return None;
         };
         if bits_ptr.is_null() {
-            let _ = DeleteObject(hbmp);
+            let _ = DeleteObject(hbmp.into());
             let _ = DeleteDC(hdc_mem);
             return None;
         }
-        SelectObject(hdc_mem, hbmp);
+        SelectObject(hdc_mem, hbmp.into());
         Some(WinSurface {
             pixmap,
             hdc_mem: hdc_mem.0 as isize,
@@ -1040,7 +1100,7 @@ impl Drop for WinSurface {
     fn drop(&mut self) {
         use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, HBITMAP, HDC};
         unsafe {
-            let _ = DeleteObject(HBITMAP(self.hbmp as *mut _));
+            let _ = DeleteObject(HBITMAP(self.hbmp as *mut _).into());
             let _ = DeleteDC(HDC(self.hdc_mem as *mut _));
         }
     }
@@ -1307,27 +1367,34 @@ unsafe extern "system" fn wnd_proc(
             let (upload, arrived, pinned_wid, needs_tick, needs_hover_poll) = {
                 let mut guard = RENDER.lock().unwrap();
                 if let Some(map) = guard.as_mut() {
+                    let now = Instant::now();
+                    let real_dt = now.duration_since(map.platform.last_tick).as_secs_f64();
+                    // Clamped dt for the motion physics: a large gap between
+                    // ticks must not teleport an in-flight glide.
+                    let dt = real_dt.clamp(0.0, 0.05);
+                    map.platform.last_tick = now;
+
+                    // Credit any unclamped idle remainder to the cadence clock
+                    // before draining commands so a wake after a quiet period
+                    // resets burst cadence without double-counting `dt`.
+                    if real_dt > dt {
+                        for rs in map.cursors.values_mut() {
+                            rs.core.advance_cadence_clock(real_dt - dt);
+                        }
+                    }
+
                     // Drain the channel via get-or-create; the shared map
                     // tracks the last-touched key for z-order pinning.
                     let mut had_msg = false;
-                    let mut new_moves = HashSet::new();
                     if let Ok(rx_guard) = CMD_RX_WIN.try_lock() {
                         if let Some(ref rx) = *rx_guard {
                             while let Ok(m) = rx.try_recv() {
                                 had_msg = true;
-                                if let OverlayMsg::Cmd(KeyedOverlayCommand {
-                                    key,
-                                    cmd: OverlayCommand::MoveTo { .. },
-                                }) = &m
-                                {
-                                    new_moves.insert(key.clone());
-                                }
                                 apply_msg(map, m, &mut cursor_events);
                             }
                         }
                     }
 
-                    let now = Instant::now();
                     // Follow display-layout changes (resolution, monitor
                     // attach) so screen-coordinate cursors stay on the pointer.
                     let refit = SURFACE_FIT.with(|fit| {
@@ -1343,11 +1410,28 @@ unsafe extern "system" fn wnd_proc(
                             None => false,
                         }
                     });
-                    let dt = now.duration_since(map.platform.last_tick).as_secs_f64();
-                    map.platform.last_tick = now;
 
                     // Tick every cursor; record the ones that just arrived.
-                    let arrived = tick_frame(map, dt, &new_moves, &mut cursor_events);
+                    let mut arrived: Vec<CursorKey> = Vec::new();
+                    for (k, rs) in map.cursors.iter_mut() {
+                        if tick_cursor(k, rs, dt, &mut cursor_events) {
+                            arrived.push(k.clone());
+                        }
+                        // Idle-countdown wall-clock catch-up (render-gate fix):
+                        // cursors parked in the constant-alpha countdown tick at
+                        // the slow IDLE cadence, where the 0.05 s motion clamp
+                        // would stretch the `idle_hide_ms` countdown ~5x. Credit
+                        // the unclamped remainder so the fade starts on real
+                        // time — but never advance past `fade_start`, so the
+                        // 180 ms fade itself always plays out at frame cadence
+                        // (a single 250 ms step would otherwise skip the fade
+                        // and pop the cursor out).
+                        if real_dt > dt && rs.in_idle_countdown() {
+                            let fade_start = rs.core.motion.idle_hide_ms / 1000.0;
+                            rs.core.idle_secs =
+                                (rs.core.idle_secs + (real_dt - dt)).min(fade_start);
+                        }
+                    }
                     let mut pointer = POINT::default();
                     let pointer = GetCursorPos(&mut pointer)
                         .ok()
@@ -1364,6 +1448,40 @@ unsafe extern "system" fn wnd_proc(
                         .values()
                         .any(|rs| rs.core.session_badge_needs_hover_poll());
 
+                    // Decide where to pin the single overlay window in z. This is
+                    // computed on every tick, rendered or not: z-order is a
+                    // property of the window stack, not of pixel changes, so a
+                    // quiescent overlay must still be able to notice that it
+                    // sits in the wrong slot.
+                    //
+                    // The overlay is ONE full-virtual-screen layered window,
+                    // so it can occupy only one z-slot. It must sit ABOVE
+                    // every window a live cursor is actuating, but NOT above
+                    // whatever sits above those (the user's foreground). The
+                    // right slot is therefore "just above the HIGHEST-z
+                    // actuating window": the overlay is full-screen, so being
+                    // above the topmost driven window puts it above all of
+                    // them while still below anything stacked above them.
+                    // Pinning above one fixed window (the old last-active
+                    // behaviour) instead let any other driven window stacked
+                    // above it occlude its cursors — the blink-out. NB: this
+                    // is a RELATIVE z move (insert above a specific window),
+                    // which works from this non-foreground thread; an
+                    // absolute HWND_TOP can be refused by the foreground lock
+                    // and sink the overlay behind everything.
+                    let mut driven: Vec<u64> = Vec::new();
+                    for rs in map.cursors.values() {
+                        if !rs.core.visible || rs.core.idle_alpha < 0.004 {
+                            continue;
+                        }
+                        if let Some(w) = rs.core.pinned_wid {
+                            if !driven.contains(&w) {
+                                driven.push(w);
+                            }
+                        }
+                    }
+                    let pinned = unsafe { topmost_of(&driven) };
+
                     // Render only when something can have changed pixels this
                     // frame: a fresh command, a still-running animation, or the
                     // final settle frame as the previous animation winds down
@@ -1373,38 +1491,8 @@ unsafe extern "system" fn wnd_proc(
                         had_msg || refit || hover_changed || needs_tick || was_active;
 
                     if !should_render {
-                        (None, arrived, None, needs_tick, needs_hover_poll)
+                        (None, arrived, pinned, needs_tick, needs_hover_poll)
                     } else {
-                        // Decide where to pin the single overlay window in z.
-                        //
-                        // The overlay is ONE full-virtual-screen layered window,
-                        // so it can occupy only one z-slot. It must sit ABOVE
-                        // every window a live cursor is actuating, but NOT above
-                        // whatever sits above those (the user's foreground). The
-                        // right slot is therefore "just above the HIGHEST-z
-                        // actuating window": the overlay is full-screen, so being
-                        // above the topmost driven window puts it above all of
-                        // them while still below anything stacked above them.
-                        // Pinning above one fixed window (the old last-active
-                        // behaviour) instead let any other driven window stacked
-                        // above it occlude its cursors — the blink-out. NB: this
-                        // is a RELATIVE z move (insert above a specific window),
-                        // which works from this non-foreground thread; an
-                        // absolute HWND_TOP can be refused by the foreground lock
-                        // and sink the overlay behind everything.
-                        let mut driven: Vec<u64> = Vec::new();
-                        for rs in map.cursors.values() {
-                            if !rs.core.visible || rs.core.idle_alpha < 0.004 {
-                                continue;
-                            }
-                            if let Some(w) = rs.core.pinned_wid {
-                                if !driven.contains(&w) {
-                                    driven.push(w);
-                                }
-                            }
-                        }
-                        let pinned = unsafe { topmost_of(&driven) };
-
                         // Dirty-rect composite: paint only the union of last
                         // frame's and this frame's cursor bounds into the
                         // persistent surface (see `composite_dirty`). The old
@@ -1427,18 +1515,32 @@ unsafe extern "system" fn wnd_proc(
 
             if let Some(dirty) = upload {
                 unsafe { present_surface(hwnd, dirty) };
+            }
 
-                // Z-order maintenance every 80ms — delegate to the cross-platform
-                // ZOrderEnforcer so the contract for "z+1 of the application under
-                // test" is documented once in `cursor_overlay::z_order`. Only run
-                // while we actually rendered: a quiescent overlay leaves its z-slot
-                // untouched until the next command wakes the loop.
+            // Z-order maintenance, delegated to the cross-platform
+            // ZOrderEnforcer so the contract for "z+1 of the application under
+            // test" is documented once in `cursor_overlay::z_order`.
+            //
+            // It runs independently of rendering. It used to run only on ticks
+            // that painted pixels, at most every 80 ms, with no trailing pass.
+            // A pin change that painted nothing, or whose last painted frame
+            // fell inside the throttle window, left the overlay in a stale slot
+            // until some later render, so a target-bound overlay was sometimes
+            // not directly above its target when the action returned.
+            //
+            // Reassert immediately when the pin target changes. Otherwise
+            // reassert (throttled to 80 ms) whenever the overlay is observably
+            // not in its slot, including on the slow idle heartbeat, and keep
+            // the old once-per-80ms refresh while rendering.
+            if let Some(enforcer) = Z_ORDER.get() {
+                let pin_key = pinned_wid.unwrap_or(0);
+                let pin_changed =
+                    LAST_PIN_WID.swap(pin_key, std::sync::atomic::Ordering::Relaxed) != pin_key;
                 let last = LAST_ZTICK.load(std::sync::atomic::Ordering::Relaxed);
-                if now_ms.wrapping_sub(last) >= 80 {
+                let due = now_ms.wrapping_sub(last) >= 80;
+                if pin_changed || (due && (upload.is_some() || !enforcer.is_settled(pinned_wid))) {
                     LAST_ZTICK.store(now_ms, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(enforcer) = Z_ORDER.get() {
-                        enforcer.reassert(pinned_wid);
-                    }
+                    enforcer.reassert(pinned_wid);
                 }
             }
 
@@ -1469,7 +1571,7 @@ unsafe extern "system" fn wnd_proc(
             if TIMER_PERIOD_MS.swap(desired_ms, std::sync::atomic::Ordering::Relaxed) != desired_ms
             {
                 unsafe {
-                    SetTimer(hwnd, TIMER_ID, desired_ms, None);
+                    SetTimer(Some(hwnd), TIMER_ID, desired_ms, None);
                 }
                 if desired_ms == TIMER_MS_IDLE {
                     // Parked: free the render surface (pixmap + DIB, tens of
@@ -1487,6 +1589,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = RemovePropW(hwnd, NON_RUDE_HWND_PROP);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1526,6 +1629,41 @@ unsafe fn topmost_of(ids: &[u64]) -> Option<u64> {
     ids.first().copied()
 }
 
+impl WinZOrderEnforcer {
+    /// True when the overlay already satisfies the target-bound contract:
+    /// directly above `target` and outside the topmost band. Untargeted
+    /// overlays have no observable slot to verify, so they are reported
+    /// settled and rely on the periodic reassert while rendering. A target
+    /// that lives in the topmost band cannot be matched from the ordinary
+    /// band, so it is also reported settled rather than re-asserted forever.
+    fn is_settled(&self, target: Option<u64>) -> bool {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let Some(target) = target else { return true };
+            let target = HWND(target as *mut _);
+            if !IsWindow(Some(target)).as_bool() {
+                return true;
+            }
+            let overlay = HWND(self.hwnd_isize as *mut _);
+            let ex_style = |h: HWND| GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            if ex_style(target) & WS_EX_TOPMOST.0 != 0 {
+                return true;
+            }
+            if ex_style(overlay) & WS_EX_TOPMOST.0 != 0 {
+                return false;
+            }
+            GetWindow(target, GW_HWNDPREV).ok() == Some(overlay)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = target;
+            true
+        }
+    }
+}
+
 impl ZOrderEnforcer for WinZOrderEnforcer {
     fn reassert(&self, target: Option<u64>) {
         #[cfg(target_os = "windows")]
@@ -1537,7 +1675,7 @@ impl ZOrderEnforcer for WinZOrderEnforcer {
 
             let pinned_target = target.and_then(|wid| {
                 let h = HWND(wid as *mut _);
-                if IsWindow(h).as_bool() {
+                if IsWindow(Some(h)).as_bool() {
                     Some(h)
                 } else {
                     None
@@ -1575,7 +1713,7 @@ impl ZOrderEnforcer for WinZOrderEnforcer {
                     // topmost band, then insert exactly one slot above target.
                     let _ = SetWindowPos(
                         hwnd,
-                        HWND_NOTOPMOST,
+                        Some(HWND_NOTOPMOST),
                         0,
                         0,
                         0,
@@ -1586,7 +1724,7 @@ impl ZOrderEnforcer for WinZOrderEnforcer {
                     let insert_after = if !prev.0.is_null() { prev } else { HWND_TOP };
                     let _ = SetWindowPos(
                         hwnd,
-                        insert_after,
+                        Some(insert_after),
                         0,
                         0,
                         0,
@@ -1610,8 +1748,8 @@ impl ZOrderEnforcer for WinZOrderEnforcer {
                         | SWP_NOACTIVATE
                         | SWP_SHOWWINDOW
                         | SWP_NOOWNERZORDER;
-                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-                    let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                    let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
                 }
             }
 
@@ -1720,6 +1858,24 @@ fn set_capture_excluded(_hwnd_isize: isize, _excluded: bool) -> Result<(), Strin
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn direct_and_batched_glides_never_stall_waiting_for_arrival() {
+        use cua_driver_core::step_pacing::{scope, StepPacing};
+        // The sender stays alive and never fires; cursor motion never blocks.
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let started = tokio::time::Instant::now();
+        assert!(!await_arrival(rx).await);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        assert!(!scope(StepPacing::Batched, await_arrival(rx)).await);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tx.send(()).unwrap();
+        assert!(scope(StepPacing::Batched, await_arrival(rx)).await);
+    }
+
     /// A human-origin session (a Cua Spaces viewer's relayed input) never
     /// reaches the renderer; an agent's session does. The rule itself lives
     /// in `cua_driver_core::agent_cursor`.
@@ -1794,6 +1950,38 @@ mod tests {
     }
 
     #[test]
+    fn session_hotspot_follows_a_click_without_a_registry_update() {
+        let mut map = empty_map();
+        let key = "clicked";
+        let remembered = Some((14.0, 22.0));
+        map.apply_msg(OverlayMsg::Cmd(KeyedOverlayCommand {
+            key: key.to_owned(),
+            cmd: OverlayCommand::ClickPulse { x: -80.0, y: 70.0 },
+        }));
+        let (x, y, pressed) = cursor_sample(&map.cursors[key]).unwrap();
+        assert!(pressed);
+        assert!((x + 80.0).abs() < 0.001 && (y - 70.0).abs() < 0.001);
+        assert_eq!(session_hotspot_in(&map, key, None), Some((x, y)));
+        assert_eq!(session_hotspot_in(&map, key, remembered), Some((x, y)));
+    }
+
+    #[test]
+    fn session_hotspot_uses_the_registry_until_the_session_cursor_is_placed() {
+        let mut map = empty_map();
+        map.apply_msg(move_msg("default", 60.0, 50.0));
+        settle(&mut map);
+        assert!(cursor_sample(&map.cursors["default"]).is_some());
+        let remembered = Some((14.0, 22.0));
+        assert_eq!(session_hotspot_in(&map, "other", None), None);
+        assert_eq!(session_hotspot_in(&map, "other", remembered), remembered);
+        // Enabling creates an unplaced entry. A keyboard action's registry
+        // point stands until the overlay thread applies its queued snap.
+        map.cursor_mut("other").unwrap();
+        assert_eq!(session_hotspot_in(&map, "other", None), None);
+        assert_eq!(session_hotspot_in(&map, "other", remembered), remembered);
+    }
+
+    #[test]
     fn cursor_hook_observes_applied_motion_press_edges_and_session_boundaries() {
         use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
         use std::sync::Arc;
@@ -1824,7 +2012,7 @@ mod tests {
         apply_msg(&mut map, move_msg(key, 80.0, 70.0), &mut events);
         let start = cursor_sample(&map.cursors[key]).unwrap();
         assert_ne!((start.0, start.1), (80.0, 70.0));
-        tick_frame(&mut map, 0.016, &HashSet::new(), &mut events);
+        tick_cursor(key, map.cursors.get_mut(key).unwrap(), 0.016, &mut events);
         let moved = &events.last().unwrap().event;
         let rendered = cursor_sample(&map.cursors[key]).unwrap();
         assert_eq!((moved.x, moved.y, moved.pressed), rendered);
@@ -1854,7 +2042,7 @@ mod tests {
             presses + 1
         );
         for _ in 0..200 {
-            tick_frame(&mut map, 0.016, &HashSet::new(), &mut events);
+            tick_cursor(key, map.cursors.get_mut(key).unwrap(), 0.016, &mut events);
         }
         assert!(
             !events.last().unwrap().event.pressed,
@@ -2120,26 +2308,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_move_does_not_consume_time_before_its_command() {
-        let mut map = empty_map();
-        let mut events = Vec::new();
-        apply_msg(&mut map, move_msg("existing", 80.0, 80.0), &mut events);
-        apply_msg(&mut map, move_msg("new", 250.0, 150.0), &mut events);
-        let arrived = tick_frame(
-            &mut map,
-            1.0,
-            &HashSet::from(["new".to_owned()]),
-            &mut events,
-        );
-        assert_eq!(arrived, ["existing"]);
-        assert_eq!(map.cursors["new"].core.motion_t, 0.0);
-        assert_eq!(
-            tick_frame(&mut map, 1.0, &HashSet::new(), &mut events),
-            ["new"]
-        );
-    }
-
-    #[test]
     fn removal_through_the_adapter_resolves_no_pin_key() {
         let mut map = empty_map();
         let mut events = Vec::new();
@@ -2201,6 +2369,13 @@ mod tests {
         assert!(rs.core.trajectory.is_none());
         assert_eq!(rs.core.idle_alpha, 1.0);
         assert!(!map.needs_frame_tick());
+        assert!(rs.in_idle_countdown());
+        let rs = map.cursors.get_mut("sessA").unwrap();
+        rs.core.pos = (-200.0, -200.0);
+        assert!(rs.in_idle_countdown());
+        rs.core.placed = false;
+        assert!(!rs.in_idle_countdown());
+        rs.core.placed = true;
 
         // The fade animates pixels, so frame ticks return until alpha ~0.
         let rs = map.cursors.get_mut("sessA").unwrap();
@@ -2208,6 +2383,7 @@ mod tests {
         rs.tick(0.016);
         assert!(rs.core.idle_alpha < 1.0 && rs.core.idle_alpha >= 0.004);
         assert!(rs.needs_frame_tick());
+        assert!(!rs.in_idle_countdown());
 
         for _ in 0..60 {
             map.tick_all(0.016);

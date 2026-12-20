@@ -18,7 +18,7 @@ use cua_relay::client::JoinConfig;
 use cua_relay::oidc::testing::FakeIssuer;
 use cua_relay::oidc::{OidcConfig, OidcValidator};
 use cua_relay::push_api::PushConfig;
-use cua_relay::route_marker::{RouteMarker, HEADER};
+use cua_relay::route_marker::HEADER;
 use cua_relay::server::{Relay, RelayConfig};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -145,6 +145,24 @@ async fn health_carries_ok_in_every_mode() {
             .unwrap();
         assert_eq!(r.status(), 204, "{mode:?}");
         assert_eq!(marker(&r).as_deref(), Some("ok"), "{mode:?}");
+        // The boot identity: stable across requests to one process, public.
+        let boot = |r: &reqwest::Response, name: &str| {
+            r.headers()
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+        let id = boot(&r, cua_relay::route_marker::BOOT_HEADER).expect("boot id");
+        assert_eq!(id, cua_relay::route_marker::boot().id(), "{mode:?}");
+        assert_eq!(id.len(), 32, "{mode:?}");
+        assert_eq!(
+            boot(&r, cua_relay::route_marker::STARTED_HEADER),
+            Some(cua_relay::route_marker::boot().started().to_string()),
+            "{mode:?}"
+        );
+        assert!(
+            boot(&r, cua_relay::route_marker::VERSION_HEADER).is_some(),
+            "{mode:?}"
+        );
 
         let r = env
             .http
@@ -258,17 +276,6 @@ async fn forwarded_and_offline_in_every_mode() {
     }
 }
 
-#[test]
-fn every_value_is_a_valid_header_value() {
-    for m in RouteMarker::ALL {
-        let v = m.as_str();
-        assert!(
-            !v.is_empty() && v.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
-            "{v}"
-        );
-    }
-}
-
 /// The probe port (`CUA_RELAY_HEALTH_LISTEN`) and STUN-only pods answer
 /// `/healthz` from their own listener: same status, same marker.
 #[tokio::test]
@@ -286,5 +293,8 @@ async fn the_probe_port_carries_ok() {
         .unwrap();
     assert_eq!(r.status(), 204);
     assert_eq!(marker(&r).as_deref(), Some("ok"));
+    assert!(r
+        .headers()
+        .contains_key(cua_relay::route_marker::BOOT_HEADER));
     task.abort();
 }

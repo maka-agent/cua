@@ -172,7 +172,7 @@ impl Tool for HotkeyTool {
                     None => {
                         return ToolResult::error(format!(
                             "No windows found for pid {pid}. Provide window_id."
-                        ));
+                        ))
                     }
                 }
             }
@@ -214,9 +214,7 @@ impl Tool for HotkeyTool {
                 || args.get("x").is_some()
                 || args.get("y").is_some()
             {
-                return isolated_hyprland_refusal(
-                    "isolated hotkeys address the exact top-level; first click the child explicitly",
-                );
+                return isolated_hyprland_refusal("isolated hotkeys address the exact top-level; first click the child explicitly");
             }
             if let Some(keys) = args.get("keys").and_then(Value::as_array) {
                 if keys
@@ -385,11 +383,11 @@ impl Tool for HotkeyTool {
                 Ok(Ok(false)) => {
                     return ToolResult::error(format!(
                         "AT-SPI Component.GrabFocus returned false for element {element_index}"
-                    ));
+                    ))
                 }
                 Ok(Err(error)) => {
                     return stale_observed_element("hotkey", element_index, &error)
-                        .unwrap_or_else(|| ToolResult::error(error.to_string()));
+                        .unwrap_or_else(|| ToolResult::error(error.to_string()))
                 }
                 Err(error) => return ToolResult::error(format!("Task error: {error}")),
             }

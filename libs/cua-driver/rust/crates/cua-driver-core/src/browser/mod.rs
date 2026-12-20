@@ -38,6 +38,7 @@
 //! is re-proven before any mutation; frames whose identity or
 //! capability cannot be proven are omitted or refused, never guessed.
 
+pub(crate) mod action_outcome;
 mod adapter_support;
 pub mod binding;
 pub mod cdp_ws;
@@ -82,14 +83,14 @@ pub use adapter_support::{
 };
 pub use engine::BrowserEngine;
 pub use platform::{
-    BrowserConsentOutcome, BrowserConsentRequest, BrowserPlatform, BrowserVisualAction,
-    BrowserVisualActionKind, ExistingProfileSetupOutcome, ExistingProfileSetupRequest,
-    IsolatedBrowserProcess, PrepareAction, PrepareAttachment, PrepareAttachmentKind,
-    PrepareOutcome, PrepareProfile, PrepareProfileMode, PrepareRequest, PrepareSideEffects,
-    PrepareStrategy,
+    BrowserConsentOutcome, BrowserConsentRequest, BrowserForegroundWatch, BrowserPlatform,
+    BrowserVisualAction, BrowserVisualActionKind, ExistingProfileSetupOutcome,
+    ExistingProfileSetupRequest, IsolatedBrowserProcess, PrepareAction, PrepareAttachment,
+    PrepareAttachmentKind, PrepareOutcome, PrepareProfile, PrepareProfileMode, PrepareRequest,
+    PrepareSideEffects, PrepareStrategy,
 };
 pub use refusal::{BrowserRefusal, BrowserRefusalCode};
-pub use semantic::{semantic_ax_tree, SEMANTIC_COMPUTED_STYLES};
+
 pub use setup_descriptor::{
     existing_profile_setup_descriptor, BrowserSetupDescriptor, EXISTING_PROFILE_SETUP_READY_TIMEOUT,
 };

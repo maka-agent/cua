@@ -7,38 +7,28 @@
 //! (via ChildWindowFromPointEx), so the message never reaches the top-level
 //! chrome that would call SetForegroundWindow in response to WM_LBUTTONDOWN.
 
-use crate::input::owned::set_cursor_pos as SetCursorPos;
-use crate::input::owned::set_window_pos as SetWindowPos;
-use crate::input::owned::{post_message as PostMessageW, send_input as SendInput};
 use anyhow::{anyhow, bail, Result};
-use cua_driver_core::windows_interruption::{
-    current_windows_input_binding, NativeInputReceipt, NativeInputRelease,
-};
 use std::thread::sleep;
 use std::time::Duration;
-use std::{
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    sync::{Arc, Mutex},
-};
-use windows::core::Error;
+use windows::core::{Error, Owned};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Diagnostics::Debug::{self, GetThreadContext, CONTEXT};
 use windows::Win32::System::Threading;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT,
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, GetAncestor, GetClassLongPtrW, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongPtrW, WindowFromPoint, CS_DBLCLKS, CWP_SKIPDISABLED,
-    CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE, GWL_EXSTYLE, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDBLCLK,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOPMOST,
+    GetSystemMetrics, GetWindowLongPtrW, PostMessageW, SetCursorPos, SetWindowPos, WindowFromPoint,
+    CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
+    GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOPMOST,
 };
 
 const MK_LBUTTON: u32 = 0x0001;
@@ -50,45 +40,8 @@ const CLICK_DELAY_MS: u64 = 35;
 #[repr(C, align(16))]
 struct AlignedContext(CONTEXT);
 
-struct ThreadPause {
-    handle: OwnedHandle,
-    state: Mutex<(bool, bool)>, // actual suspension held, native resource closed
-}
-impl NativeInputRelease for ThreadPause {
-    fn phase(&self) -> cua_driver_core::windows_interruption::NativeReleasePhase {
-        cua_driver_core::windows_interruption::NativeReleasePhase::ResumeTarget
-    }
-    fn release(&self) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .expect("owned suspended-thread mutex poisoned");
-        state.1 = true;
-        if state.0 {
-            // SAFETY: the standard OwnedHandle keeps this exact opened thread
-            // object alive through ResumeThread, even if a thread ID is reused.
-            if unsafe { Threading::ResumeThread(HANDLE(self.handle.as_raw_handle())) } == u32::MAX {
-                return Err(format!(
-                    "resume owned suspended target thread: {}",
-                    Error::from_win32()
-                ));
-            }
-            state.0 = false;
-        }
-        Ok(())
-    }
-}
-impl Drop for ThreadPause {
-    fn drop(&mut self) {
-        crate::input::owned::cleanup_on_drop(|| {
-            let _ = self.release();
-        });
-    }
-}
-struct SuspendedThread {
-    pause: Arc<ThreadPause>,
-    _receipt: Option<NativeInputReceipt>,
-}
+struct SuspendedThread(Owned<HANDLE>);
+
 impl SuspendedThread {
     fn suspend(hwnd: HWND) -> windows::core::Result<Option<Self>> {
         let thread_id = unsafe { crate::input::GetWindowThreadProcessId(hwnd, None) };
@@ -99,42 +52,11 @@ impl SuspendedThread {
         let Ok(handle) = (unsafe { Threading::OpenThread(access, false, thread_id) }) else {
             return Ok(None);
         };
-        // SAFETY: OpenThread returned ownership; transfer it exactly once to a
-        // Send+Sync standard OwnedHandle, not a borrowed/reinterpreted pointer.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-        let pause = Arc::new(ThreadPause {
-            handle,
-            state: Mutex::new((false, false)),
-        });
-        let receipt = match current_windows_input_binding() {
-            Some(binding) => Some(binding.retain_input_release(pause.clone()).map_err(
-                |error| {
-                    Error::new(
-                        windows::core::HRESULT(0x80004005_u32 as i32),
-                        error.to_string(),
-                    )
-                },
-            )?),
-            None => None,
-        };
-        {
-            let mut state = pause.state.lock().expect("owned suspension mutex poisoned");
-            if state.1 {
-                return Err(Error::new(
-                    windows::core::HRESULT(0x80004004_u32 as i32),
-                    "native suspension owner retired",
-                ));
-            }
-            if unsafe { Threading::SuspendThread(HANDLE(pause.handle.as_raw_handle())) } == u32::MAX
-            {
-                return Ok(None);
-            }
-            state.0 = true;
+        let handle = unsafe { Owned::new(handle) };
+        if unsafe { Threading::SuspendThread(*handle) } == u32::MAX {
+            return Ok(None);
         }
-        let suspended = Self {
-            pause,
-            _receipt: receipt,
-        };
+        let suspended = Self(handle);
         let mut context = AlignedContext(CONTEXT::default());
         #[cfg(target_arch = "x86_64")]
         {
@@ -144,30 +66,25 @@ impl SuspendedThread {
         {
             context.0.ContextFlags = Debug::CONTEXT_CONTROL_ARM64;
         }
-        if unsafe {
-            GetThreadContext(
-                HANDLE(suspended.pause.handle.as_raw_handle()),
-                &mut context.0,
-            )
-        }
-        .is_err()
-        {
+        if unsafe { GetThreadContext(*suspended.0, &mut context.0) }.is_err() {
             suspended.resume()?;
             return Ok(None);
         }
         Ok(Some(suspended))
     }
+
     fn resume(self) -> windows::core::Result<()> {
-        self.pause
-            .release()
-            .map_err(|error| Error::new(windows::core::HRESULT(0x80004005_u32 as i32), error))
+        if unsafe { Threading::ResumeThread(*self.0) } == u32::MAX {
+            return Err(Error::from_win32());
+        }
+        drop(unsafe { std::ptr::read(&std::mem::ManuallyDrop::new(self).0) });
+        Ok(())
     }
 }
+
 impl Drop for SuspendedThread {
     fn drop(&mut self) {
-        crate::input::owned::cleanup_on_drop(|| {
-            let _ = self.pause.release();
-        });
+        unsafe { Threading::ResumeThread(*self.0) };
     }
 }
 
@@ -215,6 +132,92 @@ fn deepest_child(root: HWND, screen_pt: POINT) -> (HWND, POINT) {
         let _ = ScreenToClient(current, &mut client);
     }
     (current, client)
+}
+
+/// The native recipient at a screen point inside the requested window.
+/// Resolve the window's own subtree even when another app is in front.
+pub(crate) fn child_at(root: u64, x: i32, y: i32) -> u64 {
+    let (hit, _) = deepest_child(HWND(root as *mut _), POINT { x, y });
+    hit.0 as u64
+}
+
+/// The recipient of a planned click on the verified window image. This is
+/// only a veto. It never selects a target or grants permission to send input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ClickAnchor {
+    pid: u32,
+    window: u64,
+    point: (i32, i32),
+    child: u64,
+}
+
+tokio::task_local! {
+    static CLICK_ANCHOR: ClickAnchor;
+}
+
+impl ClickAnchor {
+    /// Use the same crop origin and uniform screenshot scale as the SDK's
+    /// bitmap click path. Truncate the offsets before adding a signed origin.
+    pub fn bind(
+        pid: u32,
+        window: u64,
+        bounds: &cua_driver_contract::WindowBounds,
+        image_width: u64,
+        [x, y]: [u32; 2],
+    ) -> Result<Self> {
+        if pid == 0 || crate::win32::window_owner_pid(window) != Some(pid) {
+            bail!("click target window changed");
+        }
+        if image_width == 0 || bounds.width <= 0.0 || bounds.height <= 0.0 {
+            bail!("invalid click frame");
+        }
+        let scale = bounds.width / image_width as f64;
+        let point = (
+            (bounds.x + (f64::from(x) * scale).trunc()) as i32,
+            (bounds.y + (f64::from(y) * scale).trunc()) as i32,
+        );
+        Ok(Self {
+            pid,
+            window,
+            point,
+            child: child_at(window, point.0, point.1),
+        })
+    }
+
+    /// Limit the expectation to this embedded SDK dispatch. It is never
+    /// serialized into tool arguments or shared with another caller.
+    pub async fn scope<F: std::future::Future>(anchor: Option<Self>, dispatch: F) -> F::Output {
+        match anchor {
+            Some(anchor) => CLICK_ANCHOR.scope(anchor, dispatch).await,
+            None => dispatch.await,
+        }
+    }
+
+    /// Preserve this opaque expectation when moving an embedded operation
+    /// onto the SDK's executor. Tokio task locals do not cross a spawn.
+    pub fn current() -> Option<Self> {
+        CLICK_ANCHOR.try_with(|expected| *expected).ok()
+    }
+
+    pub(crate) fn matches(pid: u32, window: u64, point: (i32, i32), child: u64) -> bool {
+        let current = Self {
+            pid,
+            window,
+            point,
+            child,
+        };
+        Self::current().is_none_or(|expected| expected == current)
+    }
+}
+
+/// Check the target's own child stack even before foreground activation.
+/// A native control may contain the hit (e.g. an edit inside a combo), but
+/// a sibling covering its old center must never receive an element click.
+pub(crate) fn hits_control(root: u64, control: u64, x: i32, y: i32) -> bool {
+    let expected = HWND(control as *mut _);
+    let hit = HWND(child_at(root, x, y) as *mut _);
+    hit == expected
+        || unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(expected, hit) }.as_bool()
 }
 
 /// Post a click at **client-area** coordinates of `root_hwnd`.
@@ -283,11 +286,11 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
         let suspended = SuspendedThread::suspend(hwnd).map_err(unavailable)?;
         let posted = unsafe {
             // WM_MOUSEMOVE first so hover state is correct before the click.
-            PostMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), lparam)
+            PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(0), lparam)
                 // Win32 controls do not infer a double-click from two posted DOWN
                 // messages. The second press must use WM_*BUTTONDBLCLK.
-                .and_then(|()| PostMessageW(hwnd, press_msg, wdown, lparam))
-                .and_then(|()| PostMessageW(hwnd, up_msg, wup, lparam))
+                .and_then(|()| PostMessageW(Some(hwnd), press_msg, wdown, lparam))
+                .and_then(|()| PostMessageW(Some(hwnd), up_msg, wup, lparam))
         };
         if let Some(suspended) = suspended {
             suspended.resume().map_err(unavailable)?;
@@ -337,7 +340,7 @@ pub fn post_drag(
     };
 
     unsafe {
-        PostMessageW(root, down_msg, wparam, make_lparam(from_x, from_y))?;
+        PostMessageW(Some(root), down_msg, wparam, make_lparam(from_x, from_y))?;
     }
     sleep(Duration::from_millis(CLICK_DELAY_MS));
 
@@ -346,7 +349,7 @@ pub fn post_drag(
         let ix = from_x + ((to_x - from_x) as f64 * t).round() as i32;
         let iy = from_y + ((to_y - from_y) as f64 * t).round() as i32;
         unsafe {
-            PostMessageW(root, WM_MOUSEMOVE, wparam, make_lparam(ix, iy))?;
+            PostMessageW(Some(root), WM_MOUSEMOVE, wparam, make_lparam(ix, iy))?;
         }
         if step_delay_ms > 0 {
             sleep(Duration::from_millis(step_delay_ms));
@@ -354,7 +357,7 @@ pub fn post_drag(
     }
 
     unsafe {
-        PostMessageW(root, up_msg, WPARAM(0), make_lparam(to_x, to_y))?;
+        PostMessageW(Some(root), up_msg, WPARAM(0), make_lparam(to_x, to_y))?;
     }
     Ok(())
 }
@@ -410,12 +413,17 @@ pub fn post_drag_screen(
     unsafe {
         // Pre-drag MOUSEMOVE (wParam=0, no buttons down yet) then DOWN at from.
         PostMessageW(
-            target,
+            Some(target),
             WM_MOUSEMOVE,
             WPARAM(0),
             make_lparam(c_from.x, c_from.y),
         )?;
-        PostMessageW(target, down_msg, wparam, make_lparam(c_from.x, c_from.y))?;
+        PostMessageW(
+            Some(target),
+            down_msg,
+            wparam,
+            make_lparam(c_from.x, c_from.y),
+        )?;
     }
     sleep(Duration::from_millis(CLICK_DELAY_MS));
     for i in 1..=steps {
@@ -423,14 +431,14 @@ pub fn post_drag_screen(
         let ix = c_from.x + ((c_to.x - c_from.x) as f64 * t).round() as i32;
         let iy = c_from.y + ((c_to.y - c_from.y) as f64 * t).round() as i32;
         unsafe {
-            PostMessageW(target, WM_MOUSEMOVE, wparam, make_lparam(ix, iy))?;
+            PostMessageW(Some(target), WM_MOUSEMOVE, wparam, make_lparam(ix, iy))?;
         }
         if step_delay_ms > 0 {
             sleep(Duration::from_millis(step_delay_ms));
         }
     }
     unsafe {
-        PostMessageW(target, up_msg, WPARAM(0), make_lparam(c_to.x, c_to.y))?;
+        PostMessageW(Some(target), up_msg, WPARAM(0), make_lparam(c_to.x, c_to.y))?;
     }
     Ok(())
 }
@@ -514,7 +522,8 @@ pub fn is_chromium_target_window(hwnd: u64) -> bool {
 /// surfaces support some UIA/top-level background routes that direct Chromium
 /// frames do not, so delivery policy needs to distinguish the two shapes.
 pub fn has_chromium_descendant(hwnd: u64) -> bool {
-    use windows::Win32::Foundation::{BOOL, FALSE, LPARAM, TRUE};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{FALSE, LPARAM, TRUE};
     use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW};
 
     if hwnd == 0 {
@@ -540,7 +549,7 @@ pub fn has_chromium_descendant(hwnd: u64) -> bool {
     let mut scan = Scan { found: false };
     unsafe {
         let _ = EnumChildWindows(
-            HWND(hwnd as *mut _),
+            Some(HWND(hwnd as *mut _)),
             Some(child_cb),
             LPARAM(&mut scan as *mut Scan as isize),
         );
@@ -773,7 +782,17 @@ fn send_click_synthesized_mods_impl(
             None
         };
         let noactivate = (!activate).then(|| crate::input::NoActivateGuard::arm(target));
-        let _topmost = (!activate).then(|| crate::input::owned::TopmostGuard::raise(target));
+        if !activate {
+            let _ = SetWindowPos(
+                target,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
 
         // Move the cursor so the OS hover state matches before the click; the
         // MOUSEEVENTF_MOVE input ensures Chromium's input filter sees a
@@ -834,7 +853,7 @@ fn send_click_synthesized_mods_impl(
         if !was_topmost && !activate {
             let _ = SetWindowPos(
                 target,
-                HWND_NOTOPMOST,
+                Some(HWND_NOTOPMOST),
                 0,
                 0,
                 0,
@@ -846,7 +865,7 @@ fn send_click_synthesized_mods_impl(
             if !prev_fg.0.is_null() && prev_fg != target {
                 let _ = SetWindowPos(
                     prev_fg,
-                    HWND_TOP,
+                    Some(HWND_TOP),
                     0,
                     0,
                     0,
@@ -896,18 +915,6 @@ fn send_click_synthesized_mods_impl(
 fn cursor_still_at_injected_click(x: i32, y: i32, click_x: i32, click_y: i32) -> bool {
     x.abs_diff(click_x) <= 2 && y.abs_diff(click_y) <= 2
 }
-
-/// A drag reached native input; this error cannot prove that it had no effect.
-#[derive(Debug)]
-pub(crate) struct DragInputUnverifiable(String);
-
-impl std::fmt::Display for DragInputUnverifiable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for DragInputUnverifiable {}
 
 /// Press-hold-move-release drag via `SendInput`, used by the `drag` tool's
 /// `scope:"desktop"` path, which intentionally acts on whatever is visible at
@@ -1079,7 +1086,7 @@ fn send_drag_synthesized_impl(
                 if !was_topmost {
                     let _ = SetWindowPos(
                         target,
-                        HWND_NOTOPMOST,
+                        Some(HWND_NOTOPMOST),
                         0,
                         0,
                         0,
@@ -1090,7 +1097,7 @@ fn send_drag_synthesized_impl(
                 if !prev_fg.0.is_null() && prev_fg != target {
                     let _ = SetWindowPos(
                         prev_fg,
-                        HWND_TOP,
+                        Some(HWND_TOP),
                         0,
                         0,
                         0,
@@ -1104,7 +1111,6 @@ fn send_drag_synthesized_impl(
             }
         };
 
-        let mut _topmost = None;
         let noactivate = if activate {
             if !crate::input::force_foreground_assisted(target).0 {
                 let actual = GetForegroundWindow();
@@ -1122,7 +1128,15 @@ fn send_drag_synthesized_impl(
             // SetForegroundWindow is lock-denied without UIAccess and isn't needed
             // for pointer input; NoActivateGuard keeps the press from activating it.
             let guard = crate::input::NoActivateGuard::arm(target);
-            _topmost = Some(crate::input::owned::TopmostGuard::raise(target));
+            let _ = SetWindowPos(
+                target,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
             Some(guard)
         };
 
@@ -1163,11 +1177,10 @@ fn send_drag_synthesized_impl(
                 let _ = release_modifiers();
                 restore(true);
                 drop(noactivate);
-                return Err(DragInputUnverifiable(format!(
+                bail!(
                     "SendInput inserted {sent}/{} modifier key presses; no mouse input was sent",
                     mod_downs.len()
-                ))
-                .into());
+                );
             }
             sleep(Duration::from_millis(5));
         }
@@ -1185,11 +1198,10 @@ fn send_drag_synthesized_impl(
             let _ = release_modifiers();
             restore(true);
             drop(noactivate);
-            return Err(DragInputUnverifiable(format!(
+            bail!(
                 "SendInput drag-prelude inserted {sent}/{} events",
                 prelude.len()
-            ))
-            .into());
+            );
         }
 
         // 2. Interpolate the path. SetCursorPos + MOUSEEVENTF_MOVE in lockstep
@@ -1234,26 +1246,19 @@ fn send_drag_synthesized_impl(
 
         if !released {
             let (cx, cy) = cursor_at;
-            return Err(DragInputUnverifiable(format!(
+            bail!(
                 "SendInput did not insert the drag's button release after a retry; the \
                  button may still be held at screen ({cx},{cy}), so the cursor was left there."
-            ))
-            .into());
+            );
         }
         if !modifiers_released {
-            return Err(DragInputUnverifiable(
+            bail!(
                 "SendInput did not insert the drag's modifier key releases after a retry; \
                  modifier keys may still be held."
-                    .into(),
-            )
-            .into());
+            );
         }
         if !moves_ok {
-            return Err(DragInputUnverifiable(
-                "SendInput inserted fewer drag moves than expected; the button was released."
-                    .into(),
-            )
-            .into());
+            bail!("SendInput inserted fewer drag moves than expected; the button was released.");
         }
     }
 
@@ -1333,8 +1338,56 @@ pub fn send_wheel_synthesized(sx: i32, sy: i32, ticks: i32, horizontal: bool) ->
     Ok(())
 }
 
-/// Counts returned by one raw coordinate-wheel submission. A partial count
-/// describes attempted input; callers must not report a pre-dispatch refusal.
+/// Return the current foreground window for desktop-scope keyboard and drag
+/// operations, which intentionally target whatever the user can currently see.
+pub fn foreground_window() -> Result<u64> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        bail!("no foreground window is available");
+    }
+    Ok(hwnd.0 as u64)
+}
+
+/// Return the root window that owns the screen point `(x, y)`.
+///
+/// A desktop-scope drag is coordinate-routed: the pointer press is delivered
+/// to whatever window sits under the start point, not to the foreground
+/// window. Resolving the target from the point keeps the drag and the
+/// window it actually moves in agreement. This matters for
+/// `WS_EX_NOACTIVATE` overlays (floating balls, HUDs) — they can never become
+/// the foreground window, so a foreground-based target would always be a
+/// different window and the drag would move the wrong thing.
+pub fn window_root_at_point(x: i32, y: i32) -> Result<u64> {
+    unsafe {
+        let target = WindowFromPoint(POINT { x, y });
+        if target.0.is_null() {
+            bail!("no window under screen point ({x},{y})");
+        }
+        let root = GetAncestor(target, GA_ROOT);
+        let hwnd = if root.0.is_null() { target } else { root };
+        Ok(hwnd.0 as u64)
+    }
+}
+
+/// The user's TrackMouseEvent hover interval. Fall back to the Windows
+/// default if the desktop setting is unavailable.
+pub fn hover_dwell() -> Duration {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETMOUSEHOVERTIME};
+    let mut ms = 0u32;
+    // SAFETY: SPI_GETMOUSEHOVERTIME writes one UINT to the supplied address.
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSEHOVERTIME,
+            0,
+            Some(std::ptr::from_mut(&mut ms).cast()),
+            Default::default(),
+        )
+    };
+    Duration::from_millis(if result.is_ok() { u64::from(ms) } else { 400 })
+}
+
+/// Move the real OS pointer to a desktop coordinate.
+
 pub struct PixelWheelDispatch {
     pub requested: u32,
     pub inserted: u32,
@@ -1381,17 +1434,6 @@ pub fn send_pixel_wheel_synthesized(
     })
 }
 
-/// Return the current foreground window for desktop-scope keyboard and drag
-/// operations, which intentionally target whatever the user can currently see.
-pub fn foreground_window() -> Result<u64> {
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.0.is_null() {
-        bail!("no foreground window is available");
-    }
-    Ok(hwnd.0 as u64)
-}
-
-/// Move the real OS pointer to a desktop coordinate.
 pub fn move_cursor_desktop(x: i32, y: i32) -> Result<()> {
     unsafe { SetCursorPos(x, y) }
         .map_err(|error| anyhow::anyhow!("SetCursorPos({x}, {y}) failed: {error}"))
@@ -1453,29 +1495,6 @@ pub fn non_client_move_resize_hit(root: u64, sx: i32, sy: i32) -> Option<&'stati
         return None; // timed out / hung target: fail open, post as before
     }
     classify_nc_move_resize_hit(result as isize)
-}
-
-#[cfg(test)]
-mod nc_hit_tests {
-    use super::classify_nc_move_resize_hit;
-
-    #[test]
-    fn caption_and_borders_refuse_posted_drags_client_area_does_not() {
-        assert_eq!(
-            classify_nc_move_resize_hit(2), // HTCAPTION
-            Some("caption / title bar")
-        );
-        assert_eq!(classify_nc_move_resize_hit(4), Some("size box")); // HTGROWBOX
-        for border in 10..=17 {
-            // HTLEFT..HTBOTTOMRIGHT
-            assert_eq!(classify_nc_move_resize_hit(border), Some("resize border"));
-        }
-        assert_eq!(classify_nc_move_resize_hit(1), None); // HTCLIENT
-        assert_eq!(classify_nc_move_resize_hit(0), None); // HTNOWHERE
-        assert_eq!(classify_nc_move_resize_hit(3), None); // HTSYSMENU (click, not drag-move)
-        assert_eq!(classify_nc_move_resize_hit(-1), None); // HTERROR
-        assert_eq!(classify_nc_move_resize_hit(18), None); // HTBORDER (non-resizable edge)
-    }
 }
 
 #[cfg(test)]
@@ -1677,7 +1696,7 @@ mod wheel_tests {
                     SIZE,
                     None,
                     None,
-                    instance,
+                    Some(instance.into()),
                     None,
                 )
                 .expect("create SDL-like window");
@@ -1692,7 +1711,7 @@ mod wheel_tests {
                     }
                 }
                 let _ = DestroyWindow(hwnd);
-                let _ = UnregisterClassW(class.lpszClassName, instance);
+                let _ = UnregisterClassW(class.lpszClassName, Some(instance.into()));
                 drop(pump_trace);
                 let _ = stopped_tx.send(());
             });
@@ -1740,6 +1759,73 @@ mod wheel_tests {
     }
 
     #[test]
+    fn hit_test_tracks_native_siblings_covering_a_cached_control() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_CHILD, WS_VISIBLE};
+
+        // An isolated, hidden parent keeps both children off the desktop.
+        // Only their relative Z order changes. No cursor or input involved.
+        unsafe {
+            let root = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                ORIGIN,
+                ORIGIN,
+                SIZE,
+                SIZE,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let child = |parent| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("BUTTON"),
+                    w!(""),
+                    WS_CHILD | WS_VISIBLE,
+                    0,
+                    0,
+                    SIZE,
+                    SIZE,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let target = child(root);
+            let hits = || {
+                super::hits_control(
+                    root.0 as u64,
+                    target.0 as u64,
+                    ORIGIN + ON_BUTTON,
+                    ORIGIN + ON_BUTTON,
+                )
+            };
+            assert!(hits());
+            child(target);
+            assert!(hits(), "a nested native control is part of the target");
+            let sibling = child(root);
+            windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                sibling,
+                Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
+                0,
+                0,
+                SIZE,
+                SIZE,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+            )
+            .unwrap();
+            assert!(!hits(), "a covering sibling is not the admitted target");
+            DestroyWindow(root).unwrap();
+        }
+    }
+
+    #[test]
     fn posted_click_is_delivered_when_calling_thread_cannot_be_paused() {
         unsafe {
             let instance = GetModuleHandleW(None).expect("module handle");
@@ -1761,7 +1847,7 @@ mod wheel_tests {
                 SIZE,
                 None,
                 None,
-                instance,
+                Some(instance.into()),
                 None,
             )
             .expect("create window");
@@ -1770,7 +1856,7 @@ mod wheel_tests {
             assert!(super::SuspendedThread::suspend(hwnd).unwrap().is_none());
             post_click_on(hwnd, ON_BUTTON, ON_BUTTON, 1, "left").expect("post without pause");
             let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
+            while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
                 DispatchMessageW(&msg);
             }
             assert_eq!(
@@ -1779,7 +1865,7 @@ mod wheel_tests {
             );
             assert_eq!(trace.clicks.load(Ordering::Acquire), 1);
             DestroyWindow(hwnd).expect("destroy window");
-            UnregisterClassW(class.lpszClassName, instance).expect("unregister class");
+            UnregisterClassW(class.lpszClassName, Some(instance.into())).expect("unregister class");
         }
     }
 

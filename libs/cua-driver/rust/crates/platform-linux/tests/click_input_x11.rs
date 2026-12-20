@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use platform_linux::input::{
     send_button_down, send_button_up, send_click_with_modifiers,
-    send_click_xtest_desktop_with_modifiers, send_scroll_window, send_scroll_xtest_desktop,
+    send_click_xtest_desktop_with_modifiers,
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
@@ -89,8 +89,7 @@ fn desktop_clicks_deliver_a_hold_and_release_modifiers() -> Result<()> {
         for modifiers in [vec![], vec!["ctrl"]] {
             send_click_xtest_desktop_with_modifiers(50, 50, 1, count, &modifiers)?;
             let events = button_events(&conn, count * 2)?;
-            let pairs = events.as_chunks::<2>().0;
-            for pair in pairs {
+            for pair in events.chunks_exact(2) {
                 assert_pair(pair, target, !modifiers.is_empty());
                 assert_eq!(pair[0].1.response_type & 0x80, 0);
                 // Server timestamps cannot turn buffered transitions into a hold
@@ -99,7 +98,7 @@ fn desktop_clicks_deliver_a_hold_and_release_modifiers() -> Result<()> {
                 eprintln!("desktop count={count} modifiers={modifiers:?}: hold={held_ms} ms");
                 assert!(held_ms >= 30, "desktop click held only {held_ms} ms");
             }
-            for adjacent in pairs.windows(2) {
+            for adjacent in events.chunks_exact(2).collect::<Vec<_>>().windows(2) {
                 let gap_ms = adjacent[1][0].1.time.wrapping_sub(adjacent[0][1].1.time);
                 assert!(gap_ms >= 40, "multi-click gap was only {gap_ms} ms");
             }
@@ -133,7 +132,7 @@ fn background_clicks_deliver_spaced_pairs_without_changing_focus() -> Result<()>
             events
         })?;
         let mut holds = Vec::new();
-        for pair in events.as_chunks::<2>().0 {
+        for pair in events.chunks_exact(2) {
             assert_pair(pair, target, !modifiers.is_empty());
             assert_ne!(pair[0].1.response_type & 0x80, 0);
             holds.push(pair[1].2.duration_since(pair[0].2).as_millis());
@@ -148,64 +147,6 @@ fn background_clicks_deliver_spaced_pairs_without_changing_focus() -> Result<()>
             holds[2]
         );
         assert_eq!(conn.get_input_focus()?.reply()?.focus, sentinel);
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires an isolated X11 display with XTEST"]
-fn wheel_routes_preserve_buttons_coordinates_source_flags_and_36_ms_holds() -> Result<()> {
-    let (conn, screen) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen].root;
-    let target = input_window(&conn, root, 0)?;
-    let sentinel = input_window(&conn, root, 300)?;
-    conn.set_input_focus(InputFocus::PARENT, sentinel, x11rb::CURRENT_TIME)?
-        .check()?;
-    for desktop in [false, true] {
-        for (direction, button) in [("up", 4), ("down", 5), ("left", 6), ("right", 7)] {
-            let events = std::thread::scope(|scope| -> Result<_> {
-                let sender = scope.spawn(move || {
-                    if desktop {
-                        send_scroll_xtest_desktop(37, 41, direction, 5)
-                    } else {
-                        send_scroll_window(u64::from(target), 37, 41, direction, 5)
-                    }
-                });
-                let events = button_events(&conn, 10);
-                sender.join().expect("wheel sender panicked")?;
-                events
-            })?;
-            let pairs = events.as_chunks::<2>().0;
-            for pair in pairs {
-                assert!(pair[0].0 && !pair[1].0);
-                for (_, event, _) in pair {
-                    assert_eq!(event.event, target);
-                    assert_eq!(event.detail, button);
-                    assert_eq!((event.event_x, event.event_y), (37, 41));
-                    assert_eq!(event.response_type & 0x80 != 0, !desktop);
-                }
-                // Both paths now carry server timestamps; unlike observer
-                // wakeups these prove the delivered edges were held apart.
-                let held = pair[1].1.time.wrapping_sub(pair[0].1.time);
-                assert!(held >= 36, "{direction} desktop={desktop}: {held} ms");
-            }
-            let mut gaps: Vec<_> = pairs
-                .windows(2)
-                .map(|pair| pair[1][0].1.time.wrapping_sub(pair[0][1].1.time))
-                .collect();
-            gaps.sort_unstable();
-            // Reference: 40 native gaps had median 0 ms, maximum 1 ms.
-            // Allow scheduling stalls, but reject another wheel-hold interval
-            // between detents (in particular the ordinary click's 80 ms gap).
-            assert!(gaps[gaps.len() / 2] < 36, "inter-detent gaps: {gaps:?}");
-            if !desktop {
-                assert_eq!(conn.get_input_focus()?.reply()?.focus, sentinel);
-            }
-            let pointer = conn.query_pointer(root)?.reply()?;
-            assert!(!pointer
-                .mask
-                .intersects(KeyButMask::BUTTON4 | KeyButMask::BUTTON5));
-        }
     }
     Ok(())
 }

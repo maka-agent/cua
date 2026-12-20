@@ -8,8 +8,8 @@
 
 use cua_driver_core::{
     capture_runtime::{
-        CaptureActionRequest, CaptureIdParseError, CapturePublication, CaptureService,
-        CaptureTarget, EncodedScreenshotDimensions, NativeActionDimensions, ScreenshotCodec,
+        CaptureActionError, CaptureActionRequest, CaptureIdParseError, CapturePublication,
+        CaptureService, CaptureTarget, EncodedScreenshotDimensions, NativeActionDimensions,
         ScreenshotToActionTransform,
     },
     protocol::ToolResult,
@@ -18,15 +18,6 @@ use std::sync::Arc;
 
 pub(crate) struct MacCaptureBindings {
     service: Arc<CaptureService>,
-}
-
-/// Encoded image and the native coordinate frame from the same capture.
-#[derive(Debug)]
-pub(super) struct CaptureImage {
-    pub encoded_bytes: Vec<u8>,
-    pub codec: ScreenshotCodec,
-    pub encoded_dimensions: (u32, u32),
-    pub native_dimensions: (u32, u32),
 }
 
 impl MacCaptureBindings {
@@ -39,14 +30,22 @@ impl MacCaptureBindings {
         args: &serde_json::Value,
         pid: i32,
         window_id: u32,
-        image: CaptureImage,
+        png_bytes: Vec<u8>,
+        encoded_dimensions: (u32, u32),
+        native_dimensions: (u32, u32),
     ) -> Result<String, ToolResult> {
         let target = CaptureTarget::Window {
             pid: u32::try_from(pid)
                 .map_err(|_| capture_error("invalid_target", "pid is negative"))?,
             window_id: u64::from(window_id),
         };
-        self.publish(args, target, image)
+        self.publish(
+            args,
+            target,
+            png_bytes,
+            encoded_dimensions,
+            native_dimensions,
+        )
     }
 
     pub(super) fn publish_desktop(
@@ -59,12 +58,9 @@ impl MacCaptureBindings {
         self.publish(
             args,
             CaptureTarget::PrimaryDesktop,
-            CaptureImage {
-                encoded_bytes: png_bytes,
-                codec: ScreenshotCodec::Png,
-                encoded_dimensions,
-                native_dimensions,
-            },
+            png_bytes,
+            encoded_dimensions,
+            native_dimensions,
         )
     }
 
@@ -72,14 +68,10 @@ impl MacCaptureBindings {
         &self,
         args: &serde_json::Value,
         target: CaptureTarget,
-        image: CaptureImage,
+        png_bytes: Vec<u8>,
+        encoded_dimensions: (u32, u32),
+        native_dimensions: (u32, u32),
     ) -> Result<String, ToolResult> {
-        let CaptureImage {
-            encoded_bytes,
-            codec,
-            encoded_dimensions,
-            native_dimensions,
-        } = image;
         let binding = self
             .service
             .binding_from_args(args)
@@ -91,8 +83,7 @@ impl MacCaptureBindings {
         let transform = scale_transform(encoded_dimensions, native_dimensions)?;
         self.service
             .publish(CapturePublication {
-                encoded_bytes,
-                codec,
+                png_bytes,
                 target,
                 encoded_dimensions: encoded,
                 native_action_dimensions: native,
@@ -176,7 +167,7 @@ impl MacCaptureBindings {
                 screenshot_y: y,
             })
             .map(|admission| (admission.action_x, admission.action_y))
-            .map_err(|error| capture_error(error.wire_code(), error))
+            .map_err(admission_refusal)
     }
 
     pub(super) fn retire_session(&self, session_id: &str) {
@@ -255,6 +246,20 @@ fn scale_transform(
         0.0,
     )
     .map_err(|error| capture_error("capture_publication_failed", error))
+}
+
+fn admission_refusal(error: CaptureActionError) -> ToolResult {
+    let Some(hint) = error.session_hint() else {
+        return capture_error(error.wire_code(), error);
+    };
+    ToolResult::error(format!(
+        "capture binding failed: {error}. Not dispatching click. {hint}"
+    ))
+    .with_structured(serde_json::json!({
+        "code": error.wire_code(),
+        "effect": "refused",
+        "hint": hint
+    }))
 }
 
 fn capture_error(code: &str, error: impl std::fmt::Display) -> ToolResult {
@@ -357,7 +362,7 @@ mod tests {
         let capture = service
             .read_for_perception(capture_id.parse().unwrap(), &binding)
             .unwrap();
-        assert_eq!(&*capture.encoded_bytes(), png.as_slice());
+        assert_eq!(&*capture.png_bytes(), png.as_slice());
         assert_eq!(capture.digest().hex().len(), 64);
     }
 
@@ -416,9 +421,11 @@ mod tests {
             (2, 2),
         )
         .unwrap_err();
+        let structured = error.structured_content.unwrap();
+        assert_eq!(structured["code"], "capture_generation_mismatch");
         assert_eq!(
-            error.structured_content.unwrap()["code"],
-            "capture_generation_mismatch"
+            structured["hint"],
+            cua_driver_core::capture_runtime::CAPTURE_SESSION_HINT
         );
     }
 
@@ -432,9 +439,11 @@ mod tests {
             .unwrap();
         bindings.retire_session("retired-session");
         let error = admit_desktop(&bindings, &capture_id, &args, 1.0, 1.0, (2, 2)).unwrap_err();
+        let structured = error.structured_content.unwrap();
+        assert_eq!(structured["code"], "capture_not_found");
         assert_eq!(
-            error.structured_content.unwrap()["code"],
-            "capture_not_found"
+            structured["hint"],
+            cua_driver_core::capture_runtime::CAPTURE_SESSION_HINT
         );
     }
 
@@ -444,17 +453,7 @@ mod tests {
         let bindings = MacCaptureBindings::new(service.clone());
         let args = args("resize-session");
         let capture_id = bindings
-            .publish_window(
-                &args,
-                8,
-                13,
-                CaptureImage {
-                    encoded_bytes: png(4, 3),
-                    codec: ScreenshotCodec::Png,
-                    encoded_dimensions: (4, 3),
-                    native_dimensions: (8, 6),
-                },
-            )
+            .publish_window(&args, 8, 13, png(4, 3), (4, 3), (8, 6))
             .unwrap();
         let mut dispatches = 0;
         let refusal = admit_window(&bindings, &capture_id, &args, (8, 13), 1.25, 1.5, (9, 6));

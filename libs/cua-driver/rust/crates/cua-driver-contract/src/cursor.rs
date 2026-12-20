@@ -477,14 +477,6 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
         | "browser_double_click"
         | "browser_right_click" => CursorAction::Click,
 
-        "browser_pointer" => match args.get("action").and_then(Value::as_str)? {
-            "hover" => CursorAction::Navigate,
-            "right_click" | "double_click" => CursorAction::Click,
-            "scroll" => CursorAction::Scroll,
-            "drag" => CursorAction::Drag,
-            _ => return None,
-        },
-
         "drag" | "browser_drag" => CursorAction::Drag,
         "scroll" | "browser_scroll" => CursorAction::Scroll,
         "type_text" | "set_value" | "browser_type" | "browser_fill" => CursorAction::Text,
@@ -496,7 +488,7 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
         }
 
         "launch_app" | "activate_app" | "bring_to_front" | "set_window_frame" | "invoke_menu"
-        | "list_apps" | "list_windows" | "kill_app" => CursorAction::App,
+        | "list_apps" | "list_windows" | "kill_app" | "agent_display" => CursorAction::App,
 
         "upload_file" | "download_file" | "copy_file" | "move_file" => CursorAction::Transfer,
 
@@ -504,16 +496,15 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
             CursorAction::Record
         }
 
-        "start_session" | "escalate_session" | "get_session_state" | "end_session"
-        | "check_permissions" | "get_config" | "set_config" | "health_report"
-        | "browser_prepare" | "browser_close" | "browser_release" | "browser_activate"
-        | "install_ffmpeg" | "install_extension" | "check_update" | "update" => {
-            CursorAction::System
-        }
+        "start_session" | "end_session" | "check_permissions" | "get_config" | "set_config"
+        | "health_report" | "browser_prepare" | "browser_close" | "browser_release"
+        | "browser_activate" | "install_ffmpeg" | "install_extension" | "check_update"
+        | "update" => CursorAction::System,
 
         "set_agent_cursor_enabled"
         | "set_agent_cursor_motion"
         | "set_agent_cursor_theme"
+        | "set_agent_cursor_badge"
         | "get_agent_cursor_state" => return None,
         _ => return None,
     };
@@ -567,12 +558,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn canonical_vocabulary_is_complete_and_unique() {
+    fn canonical_vocabulary_is_unique() {
         let mut names = std::collections::BTreeSet::new();
         for action in CursorAction::ALL {
             assert!(names.insert(action.as_str()));
         }
-        assert_eq!(names.len(), 12);
     }
 
     #[test]

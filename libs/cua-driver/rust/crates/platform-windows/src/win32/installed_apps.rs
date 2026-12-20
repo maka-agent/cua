@@ -7,7 +7,7 @@
 //!
 //! 1. **Start Menu shortcuts**: walks `[CSIDL_COMMON_PROGRAMS]\` and
 //!    `[CSIDL_PROGRAMS]\` recursively, resolves each `.lnk` via
-//!    `IShellLinkW::GetPath`, and emits one entry per launch command.
+//!    `IShellLinkW::GetPath`, and emits one entry per `.exe` target.
 //!
 //! 2. **UWP / packaged apps**: queries WinRT
 //!    `PackageManager::FindPackagesByUserSecurityIdWithPackageTypes("", Main)` for
@@ -18,7 +18,6 @@
 //!    Application.Id.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -73,16 +72,12 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
     tracing::debug!(target: "installed_apps", "scan_uwp_packages: {} entries ({}ms)", uwp.len(), t1.elapsed().as_millis());
     out.extend(uwp);
 
-    deduplicate_launchers(&mut out);
+    // Dedupe by (kind, bundle_id) — Start Menu may list both a per-user and a
+    // machine-wide shortcut for the same .exe target.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|a| seen.insert((a.kind.clone(), a.bundle_id.clone())));
     out.sort_by(app_sort_key);
     out
-}
-
-fn deduplicate_launchers(apps: &mut Vec<InstalledApp>) {
-    // User and machine-wide shortcuts may duplicate a launch command. Preserve
-    // distinct arguments: the same executable can expose different profiles.
-    let mut seen = std::collections::HashSet::new();
-    apps.retain(|a| seen.insert((a.kind.clone(), a.launch_path.clone())));
 }
 
 fn app_sort_key(a: &InstalledApp, b: &InstalledApp) -> std::cmp::Ordering {
@@ -284,7 +279,7 @@ where
     let Some(permit) = gate.try_acquire() else {
         return Err(UwpScanDeadlineError::Busy);
     };
-    let timed_out = permit.timeout_flag();
+    let deadline = permit.deadline();
 
     let (tx, rx) = mpsc::channel();
     let spawn = thread::Builder::new()
@@ -315,13 +310,10 @@ where
     match rx.recv_timeout(timeout) {
         Ok(result) => Ok(result),
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            timed_out.store(true, Ordering::Release);
-            // Arm the cooldown here as well as when the permit drops. The
-            // worker can return in the narrow interval between `recv_timeout`
-            // expiring and observing `timed_out`; recording it on the caller
-            // side ensures that race cannot immediately launch another package
-            // query.
-            gate.arm_cooldown();
+            // Starts the cooldown even when the worker returned in the
+            // narrow interval after `recv_timeout` expired, so that race
+            // cannot immediately launch another package query.
+            deadline.expire();
             tracing::warn!(
                 target: "installed_apps",
                 "scan_uwp_packages: current-user WinRT query exceeded {}ms; returning Start Menu apps without UWP results. No additional package worker will start until this query returns",
@@ -474,22 +466,60 @@ fn read_uwp_application_id(pkg: &windows::ApplicationModel::Package) -> Option<S
     }
     let manifest = std::path::Path::new(&base).join("AppxManifest.xml");
     let xml = std::fs::read_to_string(manifest).ok()?;
+    first_application_id(&xml)
+}
 
-    // Look for the first <Application ... Id="..."> start tag.
-    let app_pos = xml.find("<Application")?;
-    let tail = &xml[app_pos..];
-    let tag_end = tail.find('>')?;
-    let start_tag = &tail[..tag_end];
-
-    let id_key = "Id=\"";
-    let id_pos = start_tag.find(id_key)? + id_key.len();
-    let rest = &start_tag[id_pos..];
-    let id_end = rest.find('"')?;
-    let app_id = rest[..id_end].trim();
-    if app_id.is_empty() {
-        None
-    } else {
-        Some(app_id.to_owned())
+/// The `Id` of the first `<Application>` element in an AppxManifest. The
+/// enclosing `<Applications>` element shares the prefix and has no `Id`, so
+/// the tag name must end where the prefix does. Comments, CDATA, processing
+/// instructions and declarations are skipped, since only they can hold a `<`
+/// that does not start a tag. Attributes are read in XML syntax: whitespace
+/// around `=`, and either quote.
+fn first_application_id(xml: &str) -> Option<String> {
+    const TAG: &str = "<Application";
+    let mut rest = xml;
+    loop {
+        rest = &rest[rest.find('<')?..];
+        let skip_to = [
+            ("<!--", "-->"),
+            ("<![CDATA[", "]]>"),
+            ("<?", "?>"),
+            ("<!", ">"),
+        ]
+        .into_iter()
+        .find(|(open, _)| rest.starts_with(open));
+        if let Some((open, close)) = skip_to {
+            let body = &rest[open.len()..];
+            rest = &body[body.find(close)? + close.len()..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix(TAG) {
+            if after.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/') {
+                rest = after;
+                break;
+            }
+        }
+        rest = &rest[1..];
+    }
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with(['>', '/']) {
+            return None;
+        }
+        let name_end = rest.find(|c: char| c.is_whitespace() || c == '=')?;
+        let name = &rest[..name_end];
+        rest = rest[name_end..]
+            .trim_start()
+            .strip_prefix('=')?
+            .trim_start();
+        let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        rest = &rest[1..];
+        let value_end = rest.find(quote)?;
+        if name == "Id" {
+            let id = rest[..value_end].trim();
+            return (!id.is_empty()).then(|| id.to_owned());
+        }
+        rest = &rest[value_end + 1..];
     }
 }
 
@@ -591,28 +621,42 @@ fn read_install_mtime(pkg: &windows::ApplicationModel::Package) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     #[test]
-    fn launcher_deduplication_preserves_distinct_arguments() {
-        let first = InstalledApp {
-            name: "First profile".into(),
-            bundle_id: r"C:\app.exe".into(),
-            kind: "desktop".into(),
-            launch_path: r"C:\app.exe --profile=first".into(),
-            last_used: None,
-        };
-        let second = InstalledApp {
-            name: "Second profile".into(),
-            launch_path: r"C:\app.exe --profile=second".into(),
-            ..first.clone()
-        };
-        let mut apps = vec![first.clone(), second.clone(), first];
-        deduplicate_launchers(&mut apps);
-        assert_eq!(apps.len(), 2);
-        assert_eq!(apps[0].name, "First profile");
-        assert_eq!(apps[1].launch_path, second.launch_path);
+    fn first_application_id_skips_the_applications_wrapper() {
+        let manifest = r#"<Package><Applications>
+            <Application uap10:HostId="Host" Id="Editor" Executable="editor.exe" EntryPoint="Windows.FullTrustApplication">
+            </Application>
+            <Application Id="Viewer" Executable="viewer.exe"/>
+        </Applications></Package>"#;
+        assert_eq!(first_application_id(manifest).as_deref(), Some("Editor"));
+    }
+
+    #[test]
+    fn first_application_id_skips_markup_that_is_not_a_tag() {
+        let manifest = r#"<?xml version="1.0"?><Package><Applications>
+            <!-- <Application Id="OldEditor"/> -->
+            <![CDATA[<Application Id="Data"/>]]>
+            <?pi <Application Id="Instruction"/> ?>
+            <Application Id="Editor"/>
+        </Applications></Package>"#;
+        assert_eq!(first_application_id(manifest).as_deref(), Some("Editor"));
+    }
+
+    #[test]
+    fn first_application_id_reads_any_xml_attribute_spelling() {
+        let manifest = "<Applications><Application Name='a>b' Id = 'Editor'/></Applications>";
+        assert_eq!(first_application_id(manifest).as_deref(), Some("Editor"));
+    }
+
+    #[test]
+    fn first_application_id_is_none_without_an_application_element() {
+        assert_eq!(
+            first_application_id("<Package><Applications/></Package>"),
+            None
+        );
     }
 
     #[test]

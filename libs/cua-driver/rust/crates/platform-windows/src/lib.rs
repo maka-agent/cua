@@ -27,15 +27,13 @@
 use cua_driver_core::tool::ToolRegistry;
 
 #[cfg(any(target_os = "windows", test))]
-pub mod audio;
+mod cmdline_quote;
 pub mod diagnostics;
+#[cfg(target_os = "windows")]
+pub mod dpi;
 pub mod health_report;
-#[cfg(any(target_os = "windows", test))]
-pub mod interruption;
 pub mod overlay;
 pub mod recording_hooks;
-#[cfg(any(target_os = "windows", test))]
-mod scroll_pixels;
 pub mod terminal;
 pub mod tools;
 
@@ -136,18 +134,24 @@ pub mod msaa;
 
 #[cfg(target_os = "windows")]
 pub mod input;
+pub mod interruption;
+mod scroll_pixels;
 
 #[cfg(target_os = "windows")]
 pub mod capture;
 mod capture_admission;
+#[cfg(any(target_os = "windows", test))]
+mod capture_source;
 #[cfg(target_os = "windows")]
 mod clipboard;
 
-#[cfg(any(target_os = "windows", test))]
-mod element_bounds;
-
 #[cfg(target_os = "windows")]
 pub mod wgc;
+
+// DXGI Desktop Duplication fast path for fullscreen flip-model Direct3D
+// windows, whose content DWM does not keep up to date for PrintWindow.
+#[cfg(target_os = "windows")]
+mod dxgi_duplication;
 
 #[cfg(target_os = "windows")]
 pub mod launch_uwp;

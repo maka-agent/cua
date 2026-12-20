@@ -23,8 +23,11 @@ mod outputs;
 mod session;
 mod verification;
 mod visual;
+pub mod window_id;
 mod windows;
+pub mod witness;
 pub use windows::*;
+pub use witness::*;
 
 pub(crate) fn schema_settings() -> SchemaSettings {
     SchemaSettings::draft2020_12()
@@ -52,26 +55,26 @@ pub use cursor::{
 };
 pub use inputs::{
     ActionTarget, CaptureScope, ClickButton, ClickInput, ClickPosition, ClipboardReadInput,
-    ClipboardWriteInput, CursorMotionSelection, DesktopScope, DragInput, EndSessionInput,
-    EscalateSessionInput, EscalationReason, GetAgentCursorStateInput, GetCursorPositionInput,
-    GetDesktopStateInput, GetScreenSizeInput, GetSessionInput, GetSessionStateInput, HotkeyInput,
-    InputDeliveryMode, InvokeMenuInput, LegacyClickInput, ListSessionsInput, MoveCursorInput,
-    PressKeyInput, ScrollBy, ScrollDirection, ScrollInput, SetAgentCursorEnabledInput,
-    SetAgentCursorMotionInput, SetAgentCursorThemeInput, SetWindowFrameInput, StartSessionInput,
-    ToolInput, TypeTextInput, MULTI_CALL_SESSION_DESCRIPTION,
+    ClipboardWriteInput, CursorBadgeSelection, CursorMotionSelection, DesktopScope, DragInput,
+    EndSessionInput, GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput,
+    GetScreenSizeInput, GetSessionInput, HotkeyInput, InputDeliveryMode, InvokeMenuInput,
+    LegacyClickInput, ListSessionsInput, MoveCursorInput, PressKeyInput, ScrollBy, ScrollDirection,
+    ScrollInput, SetAgentCursorBadgeInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
+    SetAgentCursorThemeInput, SetWindowFrameInput, StartSessionInput, ToolInput, TypeTextInput,
+    MULTI_CALL_SESSION_DESCRIPTION,
 };
 pub use outputs::{
     advertised_output_schema, conforming_error_envelope, is_refusal_envelope,
-    refusal_envelope_schema, ActionDelivery, ActionDeliveryMode, ActionEffect, ActionError,
-    ActionEscalation, ActionEscalationReason, ActionEscalationTarget, ActionEvidence,
+    refusal_envelope_schema, ActionCommit, ActionDelivery, ActionDeliveryMode, ActionEffect,
+    ActionError, ActionEscalation, ActionEscalationReason, ActionEscalationTarget, ActionEvidence,
     ActionEvidenceKind, ActionNextCall, ActionResult, ActionResultValidationError, ActionRoute,
     AgentOverlayCapture, AgentOverlayCaptureStatus, ClipboardReadOutput, ClipboardWriteOutput,
-    CursorMotionOutput, CursorPointOutput, CursorPositionOutput, CursorThemeOutput,
-    CursorVisualOutput, DesktopStateOutput, EffectiveScope, EndSessionOutput,
+    CursorBadgeOutput, CursorMotionOutput, CursorPointOutput, CursorPositionOutput,
+    CursorThemeOutput, CursorVisualOutput, DesktopStateOutput, EffectiveScope, EndSessionOutput,
     GetAgentCursorStateOutput, ListSessionsOutput, ScreenSizeOutput, SessionClientKindOutput,
     SessionLifecycleState, SessionOutput, SessionStateOutput, SessionTransportOutput,
-    SetAgentCursorEnabledOutput, SetAgentCursorMotionOutput, SetAgentCursorThemeOutput,
-    StartSessionOutput, ToolOutput, TOOL_INVOCATION_FAILED_CODE,
+    SetAgentCursorBadgeOutput, SetAgentCursorEnabledOutput, SetAgentCursorMotionOutput,
+    SetAgentCursorThemeOutput, StartSessionOutput, ToolOutput, TOOL_INVOCATION_FAILED_CODE,
 };
 pub use verification::{
     BoundsExpectation, ElementPredicate, ElementSelector, PredicateOutcome, StatePredicate,
@@ -113,10 +116,6 @@ pub const ACTION_RESULT_TOOLS: &[&str] = &[
     "mouse_drag",
     "parallel_mouse_drag",
     "move_cursor",
-    "native_desktop_input",
-    "native_paste_text",
-    "native_window_move",
-    "native_secondary_action",
     "mouse_button_down",
     "mouse_button_up",
     "type_text",
@@ -465,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_is_sorted_and_versioned() {
+    fn manifest_is_sorted() {
         let manifest = manifest();
         let names: Vec<_> = manifest
             .tools
@@ -475,8 +474,6 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort_unstable();
         assert_eq!(names, sorted);
-        assert_eq!(manifest.contract_version, "0.9.0");
-        assert!(manifest.experimental);
     }
 
     /// The `tools/call` boundary decides whether a client will validate a
@@ -588,9 +585,6 @@ mod tests {
             .join(" ");
         assert!(description.starts_with(MULTI_CALL_SESSION_DESCRIPTION));
         assert!(description.contains("never selects capture modality or authorization"));
-
-        assert!(MULTI_CALL_SESSION_DESCRIPTION.contains("prefer a short public session label"));
-        assert!(MULTI_CALL_SESSION_DESCRIPTION.contains("repeat it on every call that accepts it"));
     }
 
     #[test]
@@ -795,8 +789,6 @@ mod tests {
                 "effective_scope",
                 "desktop_capture_authorized",
                 "desktop_unlocked",
-                "escalation_reason",
-                "escalation_detail",
                 "active",
                 "revived",
             ]

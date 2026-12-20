@@ -64,8 +64,9 @@ pub unsafe fn element_is_offscreen(element_ptr: usize) -> Option<bool> {
         return None;
     }
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    let elem = std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _));
+    let elem: IUIAutomationElement = IUIAutomationElement::from_raw(element_ptr as *mut _);
     let result = elem.CurrentIsOffscreen().ok().map(|value| value.as_bool());
+    std::mem::forget(elem);
     result
 }
 
@@ -84,7 +85,7 @@ pub unsafe fn element_is_offscreen(element_ptr: usize) -> Option<bool> {
 /// `element_ptr` must be a live `IUIAutomationElement` vtable pointer. Callers
 /// hold it alive through a `RetainedElement` guard (its COM `AddRef`) for the
 /// duration of this call. We borrow the pointer without consuming the cache's
-/// refcount (the borrowed handle is wrapped in `ManuallyDrop`).
+/// refcount (the constructed handle is `forget`-ten before return).
 pub unsafe fn scroll_into_view_and_recenter(
     host_hwnd: u64,
     element_ptr: usize,
@@ -100,7 +101,7 @@ pub unsafe fn scroll_into_view_and_recenter(
     // RPC_E_CHANGED_MODE, which the `let _ =` swallows.
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
-    let elem = std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _));
+    let elem: IUIAutomationElement = IUIAutomationElement::from_raw(element_ptr as *mut _);
 
     // A recentred point only counts if it actually lands inside the host window
     // - otherwise the coordinate tap would still miss. This mirrors the caller's
@@ -123,6 +124,7 @@ pub unsafe fn scroll_into_view_and_recenter(
         .or_else(|| scroll_ancestors_into_view(host_hwnd, &elem).and_then(actionable));
 
     // Don't Release the cache's ref - the RetainedElement guard owns it.
+    std::mem::forget(elem);
     result
 }
 
@@ -137,35 +139,25 @@ pub unsafe fn scroll_into_view_and_recenter(
 ///
 /// `element_ptr` must be a live `IUIAutomationElement` pointer that the caller
 /// retains for the duration of the call.
+///
+/// `shield_hwnd` is the host top level to run the `Scroll` calls under the
+/// foreground-steal shield (`fg_bypass::run_with_uwp_bypass`), or `0` for none.
+/// A Chromium/Electron `ScrollPattern.Scroll` reaches the browser's focus path
+/// and self-activates the host exactly like `InvokePattern.Invoke`; the shield
+/// is what keeps that from moving the user's foreground window. The shield also
+/// covers `settle`, because the renderer handles the scroll on a later turn.
 pub unsafe fn scroll_element(
     element_ptr: usize,
     direction: &str,
     amount: u32,
+    shield_hwnd: isize,
+    settle: Duration,
 ) -> anyhow::Result<()> {
-    scroll_element_by(element_ptr, direction, amount, "page")
-}
-
-/// Scroll the retained container using UIA's native line/page units.
-/// Pixel input is a separate native input path and cannot be approximated here.
-///
-/// # Safety
-/// `element_ptr` must remain a live, retained `IUIAutomationElement` pointer.
-pub unsafe fn scroll_element_by(
-    element_ptr: usize,
-    direction: &str,
-    amount: u32,
-    by: &str,
-) -> anyhow::Result<()> {
-    let (decrement, increment) = match by {
-        "line" => (ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement),
-        "page" => (ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement),
-        other => anyhow::bail!("UIA does not support scroll unit {other:?}"),
-    };
     if element_ptr == 0 {
         anyhow::bail!("cached UIA scroll element is null");
     }
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    let elem = std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _));
+    let elem: IUIAutomationElement = IUIAutomationElement::from_raw(element_ptr as *mut _);
     let pattern = elem
         .GetCurrentPattern(UIA_ScrollPatternId)
         .map_err(|e| anyhow::anyhow!("UIA ScrollPattern unavailable: {e}"))?;
@@ -173,20 +165,28 @@ pub unsafe fn scroll_element_by(
         .cast::<IUIAutomationScrollPattern>()
         .map_err(|e| anyhow::anyhow!("UIA ScrollPattern cast failed: {e}"))?;
     let vertical = match direction {
-        "up" | "left" => decrement,
-        "down" | "right" => increment,
+        "up" => ScrollAmount_LargeDecrement,
+        "down" => ScrollAmount_LargeIncrement,
+        "left" => ScrollAmount_LargeDecrement,
+        "right" => ScrollAmount_LargeIncrement,
         other => anyhow::bail!("unknown scroll direction {other:?}"),
     };
     let horizontal = matches!(direction, "left" | "right");
-    for _ in 0..amount.max(1) {
-        let result = if horizontal {
-            scroll.Scroll(vertical, ScrollAmount_NoAmount)
-        } else {
-            scroll.Scroll(ScrollAmount_NoAmount, vertical)
-        };
-        result.map_err(|e| anyhow::anyhow!("UIA scroll failed: {e}"))?;
-    }
-    Ok(())
+    let outcome = crate::uia::fg_bypass::run_with_uwp_bypass(shield_hwnd, || {
+        for _ in 0..amount.max(1) {
+            let result = if horizontal {
+                scroll.Scroll(vertical, ScrollAmount_NoAmount)
+            } else {
+                scroll.Scroll(ScrollAmount_NoAmount, vertical)
+            };
+            result.map_err(|e| anyhow::anyhow!("UIA scroll failed: {e}"))?;
+        }
+        // Keep the shield up while the host handles the queued scroll.
+        sleep(settle);
+        Ok(())
+    });
+    std::mem::forget(elem);
+    outcome
 }
 
 /// Strategy 1: `ScrollItemPattern::ScrollIntoView` on the element itself.

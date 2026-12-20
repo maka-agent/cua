@@ -117,6 +117,10 @@ pub struct ContainerReport {
     /// and `fusermount3`, work for the Space user); `None` when unknown.
     #[serde(default)]
     pub gvisor_allow_suid: Option<bool>,
+    /// Whether runsc is registered with `--overlay2=none`, so a container
+    /// Space's files survive stop and start; `None` when unknown.
+    #[serde(default)]
+    pub gvisor_keeps_files: Option<bool>,
 }
 
 /// A host check for `cua runtime doctor`.
@@ -672,11 +676,13 @@ pub async fn doctor() -> DoctorReport {
                     container.runtimes = rt.runtimes().await.unwrap_or_default();
                     container.gvisor = container.runtimes.iter().any(|r| r == "runsc");
                     if container.gvisor {
-                        container.gvisor_allow_suid =
-                            rt.runtime_args("runsc").await.ok().flatten().map(|a| {
-                                a.iter()
-                                    .any(|x| x == "--allow-suid" || x == "--allow-suid=true")
-                            });
+                        let args = rt.runtime_args("runsc").await.ok().flatten();
+                        container.gvisor_allow_suid = args.as_ref().map(|a| {
+                            a.iter()
+                                .any(|x| x == "--allow-suid" || x == "--allow-suid=true")
+                        });
+                        container.gvisor_keeps_files =
+                            args.as_deref().map(crate::container::gvisor::keeps_files);
                     }
                     container_status.ready = true;
                     container_status.detail = if container.gvisor {
@@ -708,11 +714,19 @@ pub async fn doctor() -> DoctorReport {
                 .push("a Docker-API container engine".into());
         }
     }
-    let managed_status = managed_status(
+    let managed_status = match hyperv_status(
         crate::managed::LinuxSource::current(),
         container_status.ready,
-        wsl_probe().await,
-    );
+    )
+    .await
+    {
+        Some(s) => s,
+        None => managed_status(
+            crate::managed::LinuxSource::current(),
+            container_status.ready,
+            wsl_probe().await,
+        ),
+    };
     if !container_status.ready && managed_status.provisionable {
         container_status
             .provisioning
@@ -1208,6 +1222,92 @@ fn nearest_existing(path: &std::path::Path) -> std::path::PathBuf {
         .to_path_buf()
 }
 
+/// The built-in Linux runtime when Hyper-V is its engine on Windows (the
+/// setting says so, this home already runs on it, or WSL 2 cannot run here
+/// and Hyper-V can); `None` when WSL 2 is ([`managed_status`] answers) and
+/// elsewhere.
+async fn hyperv_status(
+    source: crate::managed::LinuxSource,
+    engine_ready: bool,
+) -> Option<BackendStatus> {
+    use crate::managed::hyperv::{self, Backend, Probe};
+    use crate::managed::{self, wsl};
+    if !cfg!(windows) || !source.allows_builtin() {
+        return None;
+    }
+    let setting = Backend::current();
+    if setting == Backend::Wsl {
+        return None;
+    }
+    let hv = hyperv::probe().await;
+    let pick = match setting {
+        Backend::Hyperv => true,
+        _ => {
+            hyperv::provisioned()
+                || (!wsl::provisioned()
+                    && matches!(hv, Probe::Available { .. })
+                    && matches!(wsl::probe(&wsl::WslExe).await, wsl::Probe::Unavailable(_)))
+        }
+    };
+    let picked = pick
+        && (source == managed::LinuxSource::Builtin
+            || setting == Backend::Hyperv
+            || managed::exists()
+            || !engine_ready);
+    if !picked {
+        return None;
+    }
+    let mb = managed::disk_pin().size >> 20;
+    let status = |detail: String, missing: Vec<String>| BackendStatus {
+        backend: BackendKind::Managed,
+        ready: false,
+        provisionable: false,
+        detail,
+        missing,
+        provisioning: vec![],
+    };
+    if let Probe::Unavailable(why) = hv {
+        return Some(status(why, vec!["Hyper-V".into()]));
+    }
+    let exists = managed::exists();
+    if !exists
+        && let Err(e) = crate::disk::ensure_space(
+            &nearest_existing(&managed::root()),
+            (mb << 20) + (14 << 30),
+            "set up the built-in Linux runtime",
+        )
+    {
+        return Some(status(e.to_string(), vec!["disk space".into()]));
+    }
+    let running = managed::running();
+    Some(BackendStatus {
+        backend: BackendKind::Managed,
+        ready: running,
+        provisionable: !running,
+        detail: if running {
+            "built-in Linux runtime running (Hyper-V virtual machine, gVisor)".into()
+        } else if exists {
+            "built-in Linux runtime (Hyper-V virtual machine), started on demand".into()
+        } else {
+            format!(
+                "built-in Linux runtime in a Hyper-V virtual machine, set up on first use, about {mb} MB"
+            )
+        },
+        missing: vec![],
+        provisioning: if running {
+            vec![]
+        } else if exists {
+            vec!["start its Hyper-V virtual machine and Docker".into()]
+        } else {
+            vec![
+                format!("download the built-in Linux runtime (about {mb} MB)"),
+                "make a Hyper-V virtual machine from it".into(),
+                "start it and Docker".into(),
+            ]
+        },
+    })
+}
+
 /// What WSL 2 gives the built-in Linux runtime on Windows (`None` elsewhere).
 async fn wsl_probe() -> Option<crate::managed::wsl::Probe> {
     if !cfg!(windows) {
@@ -1378,16 +1478,6 @@ fn lume_builtin_allowed() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(feature = "qemu")]
-    #[test]
-    fn a_windows_pc_with_winget_can_have_qemu_set_up() {
-        assert_eq!(
-            windows_qemu_step(true).as_deref(),
-            Some("winget install -e --id SoftwareFreedomConservancy.QEMU")
-        );
-        assert_eq!(windows_qemu_step(false), None);
-    }
 
     /// The disk-space source is process-wide: tests that read or fake it take turns.
     #[cfg(windows)]
@@ -1780,38 +1870,6 @@ mod tests {
                     "passt",
                 ],
             ]
-        );
-    }
-
-    #[test]
-    fn apt_qemu_plan_render_matches_command_arguments() {
-        assert_eq!(
-            QemuPackageManager::Apt.render(),
-            "sudo -n apt-get update && sudo -n apt-get install -y qemu-system-x86 \
-             qemu-system-arm qemu-utils qemu-efi-aarch64 ovmf openssh-client passt"
-        );
-    }
-
-    #[test]
-    fn dnf_qemu_plan_render_matches_command_arguments() {
-        assert_eq!(
-            QemuPackageManager::Dnf.commands("dnf"),
-            [vec![
-                "-n",
-                "dnf",
-                "install",
-                "-y",
-                "qemu-kvm",
-                "qemu-img",
-                "edk2-ovmf",
-                "edk2-aarch64",
-                "openssh",
-                "passt",
-            ]]
-        );
-        assert_eq!(
-            QemuPackageManager::Dnf.render(),
-            "sudo -n dnf install -y qemu-kvm qemu-img edk2-ovmf edk2-aarch64 openssh passt"
         );
     }
 

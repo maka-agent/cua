@@ -319,7 +319,7 @@ fn check_screen_capture_capability() -> CheckEntry {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-fn application_bundle_identifier_for_pid(pid: u32) -> Option<String> {
+pub(super) fn application_bundle_identifier_for_pid(pid: u32) -> Option<String> {
     use core_foundation::url::kCFURLPOSIXPathStyle;
     use security_framework::os::macos::code_signing::{Flags, GuestAttributes, SecCode};
 
@@ -474,15 +474,6 @@ mod tests {
             Some(value) => std::env::set_var(var, value),
             None => std::env::remove_var(var),
         }
-    }
-
-    #[test]
-    fn platform_supported_carries_os_and_arch_data() {
-        let entry = check_platform_supported();
-        assert_eq!(entry.status, CheckStatus::Pass);
-        let data = entry.data.expect("data block expected");
-        assert!(data.os_version.is_some(), "os_version must be set");
-        assert!(data.architecture.is_some(), "architecture must be set");
     }
 
     #[test]

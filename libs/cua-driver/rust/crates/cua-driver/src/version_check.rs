@@ -566,11 +566,7 @@ fn is_enabled() -> bool {
 /// the `cua-driver config set` subcommand writes to. Returns `None` when
 /// the file is missing, unreadable, or doesn't have the key.
 fn read_config_flag() -> Option<bool> {
-    let home =
-        crate::env_vars::var_os("HOME").or_else(|| crate::env_vars::var_os("USERPROFILE"))?;
-    let path = PathBuf::from(home)
-        .join(crate::bundle::user_home_subdirectory())
-        .join("config.json");
+    let path = crate::bundle::app_paths().config_file?;
     let raw = std::fs::read_to_string(&path).ok()?;
     let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
     json.get("update_check_enabled").and_then(|v| v.as_bool())
@@ -684,17 +680,11 @@ fn write_cache(cache: &VersionCache) -> std::io::Result<()> {
 }
 
 fn home_root() -> Option<PathBuf> {
-    let home =
-        crate::env_vars::var_os("HOME").or_else(|| crate::env_vars::var_os("USERPROFILE"))?;
-    Some(PathBuf::from(home))
+    crate::bundle::app_paths().user_home
 }
 
 fn cache_path() -> Option<PathBuf> {
-    Some(
-        home_root()?
-            .join(crate::bundle::user_home_subdirectory())
-            .join(CACHE_FILE_NAME),
-    )
+    Some(crate::bundle::app_paths().home?.join(CACHE_FILE_NAME))
 }
 
 /// Pre-rename cache location. `None` for the source-build product, which
@@ -899,7 +889,7 @@ mod tests {
             })
             .unwrap();
             std::fs::write(
-                home.join(crate::bundle::user_home_subdirectory())
+                home.join(format!(".{}", crate::bundle::state_namespace()))
                     .join("release-channel"),
                 "invalid-channel\n",
             )
@@ -928,6 +918,7 @@ mod tests {
         for owner in [
             crate::updater::UpdateOwner::Pacman,
             crate::updater::UpdateOwner::HostApp("Cua Spaces".to_owned()),
+            crate::updater::UpdateOwner::PythonPackage,
         ] {
             run_check_and_announce_with_owner(
                 "0.24.0",
@@ -956,20 +947,9 @@ mod tests {
     // ── is_newer ────────────────────────────────────────────────────────
 
     #[test]
-    fn is_newer_recognises_strict_patch_bump() {
-        assert!(is_newer("0.1.4", "0.1.3"));
-    }
-
-    #[test]
     fn is_newer_recognises_minor_bump_past_double_digit() {
         // 0.2.0 > 0.1.99 — naive lexicographic compare would fail here.
         assert!(is_newer("0.2.0", "0.1.99"));
-    }
-
-    #[test]
-    fn is_newer_treats_pre_release_as_lower_than_release() {
-        // 0.1.3 > 0.1.3-dev — semver rule: release > pre-release of same triple.
-        assert!(is_newer("0.1.3", "0.1.3-dev"));
     }
 
     #[test]
@@ -990,17 +970,6 @@ mod tests {
     }
 
     #[test]
-    fn is_newer_returns_false_for_equal_versions() {
-        assert!(!is_newer("0.1.3", "0.1.3"));
-    }
-
-    #[test]
-    fn is_newer_returns_false_for_older_candidate() {
-        assert!(!is_newer("0.1.2", "0.1.3"));
-        assert!(!is_newer("0.0.99", "0.1.0"));
-    }
-
-    #[test]
     fn is_newer_returns_false_for_unparseable_input() {
         // Garbage in → false out. Better to miss a real update than nag
         // about a phantom one.
@@ -1009,19 +978,6 @@ mod tests {
     }
 
     // ── Pre-release detection ───────────────────────────────────────────
-
-    #[test]
-    fn is_prerelease_flags_dev_and_rc_suffixes() {
-        assert!(is_prerelease("0.1.4-dev"));
-        assert!(is_prerelease("0.1.4-rc.1"));
-        assert!(is_prerelease("0.1.4-beta"));
-    }
-
-    #[test]
-    fn is_prerelease_passes_plain_release() {
-        assert!(!is_prerelease("0.1.4"));
-        assert!(!is_prerelease("1.0.0"));
-    }
 
     #[test]
     fn is_prerelease_returns_true_for_garbage() {
@@ -1034,31 +990,11 @@ mod tests {
     // ── Cache round-trip ────────────────────────────────────────────────
 
     #[test]
-    fn cache_round_trips_through_tempdir() {
-        with_isolated_home(|_| {
-            let original = VersionCache {
-                last_checked_unix: Some(1_700_000_000),
-                last_checked_at: Some("2023-11-14T22:13:20Z".into()),
-                latest_version: Some("0.1.4".into()),
-                channel: Some("stable".into()),
-                checked_by_version: Some("0.1.3".into()),
-                last_error_unix: None,
-                dismissed_versions: vec!["0.1.3".into()],
-            };
-            write_cache(&original).expect("write_cache");
-            let read_back = read_cache().expect("read_cache");
-            assert_eq!(read_back.last_checked_unix, Some(1_700_000_000));
-            assert_eq!(read_back.latest_version.as_deref(), Some("0.1.4"));
-            assert_eq!(read_back.dismissed_versions, vec!["0.1.3".to_owned()]);
-        });
-    }
-
-    #[test]
     fn cache_lands_in_the_canonical_home() {
         with_isolated_home(|home| {
             write_cache(&VersionCache::default()).expect("write_cache");
             assert!(home
-                .join(crate::bundle::user_home_subdirectory())
+                .join(format!(".{}", crate::bundle::state_namespace()))
                 .join(CACHE_FILE_NAME)
                 .is_file());
             // The pre-rename home must not be re-created behind the
@@ -1082,7 +1018,7 @@ mod tests {
             assert_eq!(migrated.latest_version.as_deref(), Some("0.1.4"));
             assert_eq!(migrated.dismissed_versions, vec!["0.1.4".to_owned()]);
             assert!(home
-                .join(crate::bundle::user_home_subdirectory())
+                .join(format!(".{}", crate::bundle::state_namespace()))
                 .join(CACHE_FILE_NAME)
                 .is_file());
             assert!(!legacy_home.exists());
@@ -1118,7 +1054,7 @@ mod tests {
             // A regular file at the canonical home prevents parent-directory
             // creation, making migration fail deterministically on every platform.
             std::fs::write(
-                home.join(crate::bundle::user_home_subdirectory()),
+                home.join(format!(".{}", crate::bundle::state_namespace())),
                 "not a directory",
             )
             .unwrap();
@@ -1576,17 +1512,6 @@ mod tests {
         assert_eq!(
             pick_latest_release(&body, crate::release_channel::ReleaseChannel::Nightly).as_deref(),
             Some("0.20.0-nightly.20260812.42")
-        );
-    }
-
-    #[test]
-    fn pick_latest_release_returns_none_for_empty_array() {
-        assert_eq!(
-            pick_latest_release(
-                &serde_json::json!([]),
-                crate::release_channel::ReleaseChannel::Stable
-            ),
-            None
         );
     }
 

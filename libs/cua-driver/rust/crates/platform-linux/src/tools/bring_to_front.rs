@@ -6,10 +6,9 @@ use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::impl_::{foreground_hyprland_action, foreground_hyprland_refusal};
-use crate::wayland::ActivationEffect;
 
 // ── bring_to_front (Linux) ───────────────────────────────────────────────────
 
@@ -60,57 +59,34 @@ impl Tool for BringToFrontTool {
                     None => {
                         return ToolResult::error(format!(
                             "bring_to_front: no window_id given and no Wayland windows found for pid {pid}."
-                        ));
+                        ))
                     }
                 },
             };
-            if crate::wayland::hyprland::is_session() {
+            if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
                 if args.opt_u64("window_id").is_none() {
                     return foreground_hyprland_refusal("an exact window_id is required");
                 }
-                let mut result = foreground_hyprland_action(
+                return foreground_hyprland_action(
                     &args,
                     pid,
                     window_id,
                     crate::wayland::hyprland_input::Action::Activate,
                 )
                 .await;
-                if result.is_error != Some(true) {
-                    let verified = tokio::task::spawn_blocking(move || {
-                        crate::wayland::hyprland::target_is_active(window_id, Some(pid))
-                    })
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|result| result);
-                    let receipt = result.structured_content.get_or_insert_with(|| json!({}));
-                    receipt["pid"] = pid.into();
-                    receipt["window_id"] = window_id.into();
-                    receipt["verified"] = matches!(verified, Ok(true)).into();
-                    if let Err(error) = verified {
-                        receipt["verification_error"] = error.to_string().into();
-                    }
-                }
-                return result;
             }
             let result = tokio::task::spawn_blocking(move || {
-                crate::wayland::activate_window_with_effect(window_id, Some(pid))
+                crate::wayland::activate_window(window_id, Some(pid))
             })
             .await;
             return match result {
-                Ok(Ok(effect)) => {
-                    let verified = effect == ActivationEffect::Confirmed;
-                    let message = if verified {
-                        format!("Brought Wayland window {window_id} to front.")
-                    } else {
-                        format!("Wayland activation of window {window_id} was not confirmed.")
-                    };
-                    ToolResult::text(message).with_structured(json!({
-                        "pid": pid,
-                        "window_id": window_id,
-                        "verified": verified,
-                        "platform": "linux",
-                        "session": "wayland",
-                    }))
+                Ok(Ok(())) => {
+                    ToolResult::text(format!("Brought Wayland window {window_id} to front."))
+                        .with_structured(serde_json::json!({
+                            "window_id": window_id,
+                            "platform": "linux",
+                            "session": "wayland",
+                        }))
                 }
                 Ok(Err(error)) => ToolResult::error(error.to_string()),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
@@ -129,35 +105,21 @@ impl Tool for BringToFrontTool {
                     Some(w) => w.xid,
                     None => {
                         return ToolResult::error(format!(
-                            "bring_to_front: no window_id given and no windows found for pid {pid}."
-                        ));
+                        "bring_to_front: no window_id given and no windows found for pid {pid}."
+                    ))
                     }
                 }
             }
         };
-        let r = tokio::task::spawn_blocking(move || {
-            anyhow::ensure!(
-                crate::x11::window_belongs_to_pid(xid, pid),
-                "window {xid} does not belong to pid {pid}"
-            );
-            let prior = crate::x11::active_window();
-            use crate::input::foreground::{activate, ForegroundOptions};
-            activate(xid, ForegroundOptions::keyboard().for_pid(pid))?;
-            anyhow::ensure!(
-                crate::x11::window_belongs_to_pid(xid, pid),
-                "window {xid} changed owner during activation"
-            );
-            anyhow::Ok(prior)
-        })
-        .await;
+        let r =
+            tokio::task::spawn_blocking(move || crate::input::x11_activate_window_persistent(xid))
+                .await;
         match r {
             Ok(Ok(prior)) => ToolResult::text(format!(
                 "✅ Brought window {xid} to front (X11 _NET_ACTIVE_WINDOW)."
             ))
-            .with_structured(json!({
-                "pid": pid,
+            .with_structured(serde_json::json!({
                 "window_id": xid,
-                "verified": true,
                 "prior_active": prior,
                 "platform": "linux",
             })),

@@ -69,6 +69,9 @@ export CUA_E2E_DECLARATIONS_FILE="${DECLARATIONS_FILE}"
 export CUA_E2E_ENVIRONMENT_FILE="${ENVIRONMENT_FILE}"
 export CUA_E2E_RESULTS_FILE="${RESULTS_FILE}"
 export CUA_E2E_RECORDINGS_ROOT="${RECORDING_ROOT}"
+# Cells that retain their own raw evidence files (for example the Wayland
+# presentation latency rows) write them under this directory.
+export CUA_E2E_ARTIFACT_DIR="${ARTIFACT_DIR}"
 export CUA_TEST_WORKSPACE_ROOT="${RUST_ROOT}"
 export CUA_TEST_DRIVER_BIN="${RUST_ROOT}/target/release/cua-driver"
 export CUA_TEST_APPS_ROOT="${RUST_ROOT}/test-apps"
@@ -84,18 +87,29 @@ export CUA_E2E_UNRESTRICTED_GUI=1
 # This runner contract requires a real or virtual desktop. Make GUI-dependent
 # lifecycle proofs fail instead of silently returning without evidence.
 export CUA_REQUIRE_GUI=1
+# Full hosted runs split the 80-cell minimum across two action hosts.
+# Run the host-independent checks once, including on single-job diagnostics.
+RUN_SHARED_CHECKS=0
 unset CUA_E2E_EXPECTED_MIN_CELLS
-if [[ ("${SUITE}" == shared || "${SUITE}" == all) \
-  && -z "${CUA_E2E_CELL_FILTER:-}" \
-  && -z "${CUA_E2E_HARNESS_FILTER:-}" ]]; then
-  export CUA_E2E_EXPECTED_MIN_CELLS=80
+if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
+  if [[ "${CUA_E2E_SHARED_SHARD:-}" != tauri ]]; then
+    RUN_SHARED_CHECKS=1
+  fi
+  if [[ -z "${CUA_E2E_CELL_FILTER:-}" ]]; then
+    if [[ -z "${CUA_E2E_HARNESS_FILTER:-}" ]]; then
+      export CUA_E2E_EXPECTED_MIN_CELLS=80
+    elif [[ "${CUA_E2E_SHARED_SHARD:-}" == electron || "${CUA_E2E_SHARED_SHARD:-}" == tauri ]]; then
+      export CUA_E2E_EXPECTED_MIN_CELLS=40
+    fi
+  fi
 fi
 export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
 SOURCE_MARKER="${REPO_ROOT}/.cua-e2e-source-sha"
 if [[ -f "${SOURCE_MARKER}" ]]; then
   export CUA_E2E_SOURCE_MARKER="${CUA_E2E_SOURCE_MARKER:-${SOURCE_MARKER}}"
   if [[ -z "${CUA_E2E_SOURCE_SHA:-}" ]]; then
-    export CUA_E2E_SOURCE_SHA="$(tr -d '[:space:]' < "${SOURCE_MARKER}")"
+    export CUA_E2E_SOURCE_SHA
+    CUA_E2E_SOURCE_SHA="$(tr -d '[:space:]' < "${SOURCE_MARKER}")"
   fi
 fi
 if [[ -n "${CUA_E2E_SOURCE_SHA:-}" ]]; then
@@ -136,10 +150,16 @@ if [[ "${BUILD_FIXTURES}" == 1 ]]; then
     "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
     --manifest-path "${RUST_ROOT}/Cargo.toml"
   case "${SUITE}" in
-    shared) FIXTURE_TARGETS="${CUA_E2E_HARNESS_FILTER:-electron,tauri}" ;;
+    shared)
+      # Preflight and the foreground sentinel always use Electron.
+      FIXTURE_TARGETS="${CUA_E2E_HARNESS_FILTER:-electron,tauri}"
+      if [[ ",${FIXTURE_TARGETS}," != *,electron,* ]]; then
+        FIXTURE_TARGETS="electron,${FIXTURE_TARGETS}"
+      fi
+      ;;
     native)
       if [[ -n "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
-        FIXTURE_TARGETS="electron,gtk3"
+        FIXTURE_TARGETS="electron,gtk3,wayland-presentation"
       else
         FIXTURE_TARGETS="electron,gtk3,gtk4"
       fi
@@ -150,6 +170,8 @@ if [[ "${BUILD_FIXTURES}" == 1 ]]; then
       FIXTURE_TARGETS="${CUA_E2E_HARNESS_FILTER:-electron,tauri},gtk3"
       if [[ -z "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]]; then
         FIXTURE_TARGETS+=",gtk4"
+      else
+        FIXTURE_TARGETS+=",wayland-presentation"
       fi
       ;;
   esac
@@ -174,6 +196,10 @@ if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
   )
   if [[ -z "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]]; then
     required_fixtures+=("${CUA_TEST_APPS_ROOT}/harness-gtk4/CuaTestHarness.Gtk4")
+  else
+    required_fixtures+=(
+      "${CUA_TEST_APPS_ROOT}/harness-wayland-presentation/CuaTestHarness.WaylandPresentation"
+    )
   fi
 fi
 for fixture in "${required_fixtures[@]}"; do
@@ -294,7 +320,7 @@ run_computer_history_gate() {
   set -e
 }
 
-if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
+if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
   run_test protected-permission-prompt-socket \
     cargo test -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test permission_prompt_authorization_test -- --test-threads=1
@@ -322,6 +348,12 @@ if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
       --ignored --exact embedded_browser_routes_are_exact_or_refused \
       --nocapture --test-threads=1
 fi
+if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
+  run_test chromium-tree-wake \
+    cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+      --test chromium_tree_wake_linux_test -- \
+      --ignored --nocapture --test-threads=1
+fi
 
 if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
   if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
@@ -335,6 +367,67 @@ if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
         --test wayland_overlay_idle_test -- \
         --ignored --exact wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity \
         --nocapture --test-threads=1
+
+    # Native Wayland only, matching the condition under which this
+    # fixture is built and required above. The XWayland lane exports
+    # both DISPLAY and WAYLAND_DISPLAY and never stages this binary, so
+    # probing it there would exec a missing file and fail the lane.
+    if [[ -z "${DISPLAY:-}" ]]; then
+      # Presentation-timestamp latency evidence. The fixture probe commits one
+      # content update and waits for the compositor to complete its feedback, so
+      # a lane that cannot attribute a presentation records a typed limitation
+      # instead of reporting a missing measurement as a fast action. Advertising
+      # wp_presentation is not enough on its own: a headless wlroots 0.15 session
+      # advertises the protocol and completes no feedback, because no output ever
+      # reaches a real presentation. wlroots 0.17 (the hosted lane's sway 1.9)
+      # completes it in CLOCK_MONOTONIC.
+      bash "${SCRIPT_DIR}/test-wayland-presentation-probe-result.sh"
+      presentation_fixture="${CUA_TEST_APPS_ROOT}/harness-wayland-presentation/CuaTestHarness.WaylandPresentation"
+      presentation_probe="${ARTIFACT_DIR}/wayland-presentation-probe.jsonl"
+      rm -f "${presentation_probe}"
+      set +e
+      "${presentation_fixture}" --journal "${presentation_probe}" --probe \
+        > "${ARTIFACT_DIR}/wayland-presentation-probe.log" 2>&1
+      presentation_probe_status=$?
+      set -e
+      presentation_probe_result="$(bash "${SCRIPT_DIR}/wayland-presentation-probe-result.sh" \
+        "${presentation_probe_status}" "${presentation_probe}")"
+      if [[ "${presentation_probe_result}" == ready ]]; then
+        run_test wayland-presentation-latency \
+          cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+            --test wayland_presentation_latency_test -- \
+            --ignored --nocapture --test-threads=1
+      elif [[ "${presentation_probe_result}" != error ]]; then
+        case "${presentation_probe_result}" in
+          clock_mismatch)
+            limitation="Compositor presentation clock differs from the fixture's CLOCK_MONOTONIC; cross-clock latency evidence is unavailable in this lane." ;;
+          feedback_unavailable)
+            limitation="Compositor advertises wp_presentation but completed no feedback for a committed content update; presentation-timestamp latency evidence is unavailable in this lane." ;;
+          protocol_unavailable)
+            limitation="Compositor does not implement stable wp_presentation; presentation-timestamp latency evidence is unavailable in this lane." ;;
+        esac
+        jq -n \
+          --arg reason "${limitation}" \
+          --arg outcome "${presentation_probe_result}" \
+          --slurpfile probe "${presentation_probe}" \
+          '{
+            schema: "cua-e2e-limitation-v1",
+            platform: "linux",
+            display_server: "wayland",
+            harness: "wayland-presentation",
+            test: "wayland-presentation-latency",
+            status: "not_applicable",
+            outcome: $outcome,
+            reason: $reason,
+            probe: ($probe | map(select(.kind == "probe")) | last)
+          }' > "${ARTIFACT_DIR}/wayland-presentation-latency-limitation.json"
+        echo "[LIMITATION] wayland-presentation-latency: ${limitation}"
+      else
+        echo "wayland presentation fixture probe failed or returned invalid evidence (status ${presentation_probe_status})" >&2
+        cat "${ARTIFACT_DIR}/wayland-presentation-probe.log" >&2
+        FAILURE_COUNT=$((FAILURE_COUNT + 1))
+      fi
+    fi
   else
     # X11 never starts the Wayland layer-shell overlay thread, so its absence
     # there proves nothing about --no-overlay. Record the limitation instead
@@ -452,7 +545,7 @@ if [[ "${SUITE}" == s1-perception ]]; then
       --ignored --nocapture --test-threads=1
 fi
 
-if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
+if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
   run_computer_history_gate
 fi
 
@@ -471,7 +564,7 @@ done < <(find "${RECORDING_ROOT}" -type f -name recording.mp4 -print0)
 OWNED_VIDEOS="$(mktemp)"
 jq -r 'select(.evidence.video != null) | .evidence.video' "${RESULTS_FILE}" > "${OWNED_VIDEOS}"
 while IFS= read -r -d '' video; do
-  relative="${video#${ARTIFACT_DIR}/}"
+  relative="${video#"${ARTIFACT_DIR}"/}"
   if [[ "${relative}" == recordings/environment-preflight-*/recording.mp4 ]]; then
     continue
   fi

@@ -11,29 +11,29 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use crate::routes::LinuxPointer as _;
+
 use super::impl_::{
     apply_foreground_report, atspi_click_outcome_unknown, atspi_outcome_unknown,
     attach_focus_guard, capture_admission_error, checked_element_local_coords,
-    coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
-    desktop_to_window_local, element_is_menu_role, element_needs_real_click, element_screen_center,
-    emit_cursor_hook, foreground_budget, foreground_hyprland_action, foreground_hyprland_refusal,
-    foreground_structured, hyprland_foreground, input_error_result, isolated_hyprland_action,
+    coordinate_frame_schema, desktop_click_awaits_cursor_arrival, desktop_frame_requested,
+    desktop_frame_unmapped, desktop_input_space, desktop_to_window_local, element_is_menu_role,
+    element_needs_real_click, element_screen_center, emit_cursor_hook, foreground_budget,
+    foreground_hyprland_action, foreground_hyprland_refusal, foreground_structured,
+    hyprland_foreground, input_error_result, isolated_hyprland_action,
     isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
-    isolated_hyprland_task_error, named_session_cursor_key, native_element, native_window,
-    non_ax_escalation, parse_mouse_button, prepare_desktop_click_cursor, prove_token_element,
-    push_evidence, refuse_if_disabled, require_point_args, resolve_cursor_key,
-    resolve_element_local_coords, reveal_pointer_action_for, reveal_pointer_action_target_for,
-    screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
-    synthetic_pointer_is_dropped, unavailable_chromium_background,
-    unavailable_wayland_focused_input_background, window_local_to_screen,
-    window_scope_unproven_refusal, with_pixel_points, x11_pixel_click_no_focus_steal, AimedPoint,
-    CoordinateContext, PointerRoute, ToolState,
+    isolated_hyprland_task_error, named_session_cursor_key, non_ax_escalation, parse_mouse_button,
+    prepare_desktop_click_cursor, prove_token_element, push_evidence, refuse_if_disabled,
+    require_point_args, resolve_cursor_key, resolve_element_local_coords,
+    reveal_pointer_action_for, reveal_pointer_action_target_for, screenshot_scale,
+    spawn_blocking_bounded, spawn_isolated_hyprland, synthetic_pointer_is_dropped,
+    unavailable_chromium_background, unavailable_wayland_focused_input_background,
+    window_local_to_screen, window_scope_unproven_refusal, with_pixel_points,
+    x11_pixel_click_no_focus_steal, AimedPoint, CoordinateContext, PointerRoute, ToolState,
 };
 
 #[cfg(test)]
-use super::impl_::{
-    chromium_background_must_refuse, maps_indicate_gtk, stale_observed_element, token_element_for,
-};
+use super::impl_::{stale_observed_element, token_element_for};
 
 /// A snapshot frame `(x, y, w, h)` as the overlay target rect, only when it
 /// is non-empty and actually contains the glide point (a redirected press or
@@ -67,9 +67,7 @@ fn element_click_placement(
 
 #[cfg(test)]
 mod token_window_scope_tests {
-    use super::{
-        element_click_placement, prove_token_element, stale_observed_element, token_element_for,
-    };
+    use super::{element_click_placement, stale_observed_element, token_element_for};
     use crate::atspi::native::{window_element_membership, ObjectRef};
     use crate::atspi::snapshot::{cached_element, forget_window, update_snapshot, CachedElement};
     use crate::atspi::{AtspiIdentity, AtspiNode, Snapshots, TokenElement, WindowProof};
@@ -173,15 +171,6 @@ mod token_window_scope_tests {
         ));
     }
 
-    #[tokio::test]
-    async fn a_target_without_an_element_token_needs_no_membership_walk() {
-        let none = ResolvedElement::<CachedElement>::None;
-        assert!(matches!(
-            prove_token_element(1, &none, "click").await,
-            Ok(None)
-        ));
-    }
-
     #[test]
     fn a_proven_token_dispatches_to_its_own_element_while_another_window_is_retained() {
         // Both windows' snapshots are retained: in the runtime store and in the
@@ -219,15 +208,6 @@ mod token_window_scope_tests {
         assert_eq!(pid_only[0], pid_only[1]);
         forget_window(PID, WINDOW_A);
         forget_window(PID, WINDOW_B);
-    }
-
-    #[test]
-    fn only_an_unproven_session_may_re_resolve_a_token_index() {
-        let proven = TokenElement::new(INDEX, observed("/window_b/text"), WindowProof::Proven);
-        assert!(!proven.may_reresolve);
-        let unproven =
-            TokenElement::new(INDEX, observed("/window_b/text"), WindowProof::NotRequired);
-        assert!(unproven.may_reresolve);
     }
 
     #[test]
@@ -368,15 +348,19 @@ fn atspi_input_that_may_have_landed_is_reported_without_a_retry_hint() {
     ));
     for (result, route) in [
         (
-            atspi_text_outcome_unknown(DeliveryMode::Background, &sent),
+            atspi_text_outcome_unknown(DeliveryMode::BackgroundPreferred, &sent),
             "accessibility",
         ),
         (
-            atspi_click_outcome_unknown("the point (4.0, 5.0)", DeliveryMode::Background, &sent),
+            atspi_click_outcome_unknown(
+                "the point (4.0, 5.0)",
+                DeliveryMode::BackgroundPreferred,
+                &sent,
+            ),
             "accessibility",
         ),
         (
-            menu_command_outcome_unknown(DeliveryMode::Background, &sent),
+            menu_command_outcome_unknown(DeliveryMode::BackgroundPreferred, &sent),
             "accessibility",
         ),
         (element_ax_timeout(3), ""),
@@ -581,10 +565,9 @@ impl ClickTool {
                         crate::atspi::native::hit_test::PointOwnership::Mismatch { owner } => {
                             return ToolResult::error(format!(
                                 "click: element [{idx}] (pid {pid}) has a snapshot frame at \
-                                 ({sx_i}, {sy_i}), but that screen point is owned by {} rather \
-                                 than the observed element; a real pointer click there would hit \
-                                 the wrong control. Re-snapshot with get_window_state, or click by \
-                                 pixel from a screenshot.",
+                                 ({sx_i}, {sy_i}), but that screen point is owned by {}. No click was sent. \
+                                 Inspect the obstruction before retrying. Avoid guessing at another \
+                                 pixel on the covered control.",
                                 owner.describe()
                             ))
                             .with_structured(json!({
@@ -998,19 +981,6 @@ impl Tool for ClickTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        if let Some(request) = crate::input::native_element::take_native_element_click() {
-            return native_element::invoke(args, request).await;
-        }
-        if let Some(request) = crate::input::native_window::take_native_window_input() {
-            return native_window::invoke("click", args, request).await;
-        }
-        if args.get("by").and_then(Value::as_str) == Some("pixel") {
-            return ToolResult::error(
-                "unsupported: pixel-unit input is unavailable on this native adapter",
-            )
-            .with_structured(serde_json::json!({"code":"unsupported"}));
-        }
-
         let cursor_id = resolve_cursor_key(&args);
         let modifiers: Vec<String> = args.str_array("modifier");
 
@@ -1053,7 +1023,7 @@ impl Tool for ClickTool {
             let space = match desktop_input_space().await {
                 Ok(space) => space,
                 Err(error) => {
-                    return ToolResult::error(format!("desktop-scope click failed: {error}"));
+                    return ToolResult::error(format!("desktop-scope click failed: {error}"))
                 }
             };
             let (action_x, action_y) = if let Some(capture_id) = args.opt_str("capture_id") {
@@ -1079,9 +1049,12 @@ impl Tool for ClickTool {
             // The overlay draws in layout coordinates, like the input below.
             let (overlay_x, overlay_y) = space.to_layout(sx, sy);
             let arrival = prepare_desktop_click_cursor(
-                crate::wayland::is_wayland()
-                    && crate::overlay::wayland_overlay_backend()
-                        == crate::overlay::WaylandOverlayBackend::LayerShell,
+                desktop_click_awaits_cursor_arrival(
+                    crate::wayland::is_wayland()
+                        && crate::overlay::wayland_overlay_backend()
+                            == crate::overlay::WaylandOverlayBackend::LayerShell,
+                    crate::overlay::draws_cursor(&cursor_id),
+                ),
                 async {
                     self.state.cursor_registry.set_enabled(&cursor_id, true);
                     self.state.cursor_registry.update_position(
@@ -1115,24 +1088,14 @@ impl Tool for ClickTool {
                 return ToolResult::error(error.to_string());
             }
             let r = spawn_blocking_bounded("desktop click", foreground_budget(0), move || {
-                if crate::wayland::is_wayland() {
-                    if !modifiers.is_empty() {
-                        anyhow::bail!(
-                            "modified desktop clicks are unavailable on native Wayland: \
-                             the virtual-pointer route cannot carry keyboard modifier state"
-                        );
-                    }
-                    crate::wayland::click_desktop(&space, sx, sy, n as u32, button)
-                } else {
-                    let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                    crate::input::send_click_xtest_desktop_with_modifiers(
-                        sx,
-                        sy,
-                        button,
-                        n,
-                        &modifier_refs,
-                    )
+                if crate::wayland::is_wayland() && !modifiers.is_empty() {
+                    anyhow::bail!(
+                        "modified desktop clicks are unavailable on native Wayland: \
+                         the virtual-pointer route cannot carry keyboard modifier state"
+                    );
                 }
+                let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+                crate::routes::routes().click_desktop(&space, (sx, sy), n, button, &modifier_refs)
             })
             .await;
             if matches!(&r, Ok(Ok(()))) {
@@ -1449,7 +1412,7 @@ impl Tool for ClickTool {
                     _ => {
                         return foreground_hyprland_refusal(
                             "could not resolve exact element coordinates",
-                        );
+                        )
                     }
                 };
                 return foreground_hyprland_action(
@@ -1505,18 +1468,21 @@ impl Tool for ClickTool {
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                 return refusal;
             }
-            // A KWin handle is not an X11 id, and KWin has no input route bound
-            // to one window, so it gets no pointer fallback.
+            // A KWin handle is not an X11 id, so the pointer fallback below
+            // can't address it. KWin input goes only through the foreground
+            // pixel click, under the KWin input gate.
             if let Some(xid) = xid_hint {
-                let kwin =
-                    tokio::task::spawn_blocking(move || crate::wayland::refuse_kwin_input(xid));
-                if let Ok(Err(error)) = kwin.await {
+                let kwin = tokio::task::spawn_blocking(move || crate::wayland::is_kwin_window(xid));
+                if let Ok(true) = kwin.await {
                     if !delivery.is_foreground() {
                         return crate::input::delivery::background_unavailable_error(
                             crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
                         );
                     }
-                    return input_error_result(error);
+                    return input_error_result(anyhow::anyhow!(
+                        "foreground_unavailable: an element click on KWin window {xid} has no \
+                         pointer fallback; click the element's pixel with x and y instead"
+                    ));
                 }
             }
 
@@ -2087,14 +2053,14 @@ impl Tool for ClickTool {
 
 #[cfg(test)]
 mod click_button_schema_tests {
-    use super::{chromium_background_must_refuse, maps_indicate_gtk, ClickTool};
+    use super::ClickTool;
     use cua_driver_core::tool::Tool;
 
-    /// Surface 5: schema must advertise the three canonical button values and
-    /// describe the back-compat default. Linux already routed button=middle/right
-    /// pre-Surface-5; this freezes the schema shape so the contract can't drift.
+    /// Surface 5: schema must advertise the three canonical button values.
+    /// Linux already routed button=middle/right pre-Surface-5; this freezes the
+    /// schema shape so the contract can't drift.
     #[test]
-    fn schema_advertises_button_enum_and_description() {
+    fn schema_advertises_button_enum() {
         let tool = ClickTool {
             state: super::ToolState::new(),
         };
@@ -2112,36 +2078,5 @@ mod click_button_schema_tests {
         for need in ["left", "right", "middle"] {
             assert!(enum_vals.contains(&need), "missing {need} in button.enum");
         }
-        let desc = button
-            .get("description")
-            .and_then(|v| v.as_str())
-            .expect("button.description present");
-        let lc = desc.to_ascii_lowercase();
-        assert!(lc.contains("left"), "description should mention default");
-        assert!(
-            lc.contains("wayland"),
-            "description should call out wayland fallback"
-        );
-    }
-
-    #[test]
-    fn chromium_background_requires_focus_free_inject_mode() {
-        assert!(chromium_background_must_refuse(false, false, true));
-        assert!(!chromium_background_must_refuse(false, true, true));
-        assert!(!chromium_background_must_refuse(true, false, true));
-        assert!(!chromium_background_must_refuse(false, false, false));
-    }
-
-    #[test]
-    fn gtk_process_maps_are_detected_without_matching_unrelated_libraries() {
-        assert!(maps_indicate_gtk(
-            "7f00-7f01 r-xp /usr/lib/x86_64-linux-gnu/libgtk-3.so.0.2404.32"
-        ));
-        assert!(maps_indicate_gtk(
-            "7f00-7f01 r-xp /nix/store/hash-gtk4/lib/libgtk-4.so.1"
-        ));
-        assert!(!maps_indicate_gtk(
-            "7f00-7f01 r-xp /usr/lib/x86_64-linux-gnu/libgdk_pixbuf-2.0.so"
-        ));
     }
 }

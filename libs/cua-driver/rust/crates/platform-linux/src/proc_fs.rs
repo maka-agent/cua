@@ -3,8 +3,8 @@
 
 //! Linux process enumeration via the /proc filesystem.
 //!
-//! Each `/proc/<pid>/status` file contains Name:, Pid:, PPid: etc.
-//! `/proc/<pid>/cmdline` is the full command line (NUL-separated).
+//! Each /proc/<pid>/status file contains Name:, Pid:, PPid: etc.
+//! /proc/<pid>/cmdline is the full command line (NUL-separated).
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -231,7 +231,7 @@ fn is_system_owned(uid: u32, mode: u32) -> bool {
     uid == 0 && mode & 0o022 == 0
 }
 
-/// Return all running processes by reading `/proc/<pid>/status`.
+/// Return all running processes by reading /proc/<pid>/status.
 pub fn list_processes() -> Vec<ProcessInfo> {
     let mut result = Vec::new();
     let proc_dir = Path::new("/proc");

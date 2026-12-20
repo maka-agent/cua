@@ -75,12 +75,12 @@ impl Tool for KillAppTool {
         let pid_i = match args.get("pid").and_then(|v| v.as_i64()) {
             Some(p) if p > 0 && p <= i32::MAX as i64 => p as i32,
             Some(_) => {
-                return ToolResult::error("kill_app: `pid` must be a positive integer".to_string());
+                return ToolResult::error("kill_app: `pid` must be a positive integer".to_string())
             }
             None => {
                 return ToolResult::error(
                     "kill_app: missing required integer field `pid`".to_string(),
-                );
+                )
             }
         };
         // Read the instance before signaling so the confirmation below can
@@ -92,7 +92,7 @@ impl Tool for KillAppTool {
                     pid_i,
                     "process_not_found",
                     format!("kill_app: pid {pid_i} does not exist; no signal was sent."),
-                );
+                )
             }
             Err(error) => {
                 return kill_app_failure(
@@ -102,7 +102,7 @@ impl Tool for KillAppTool {
                         "kill_app: cannot read /proc/{pid_i}/stat to verify termination: \
                          {error}; no signal was sent."
                     ),
-                );
+                )
             }
         };
         // SAFETY: libc::kill is a thin syscall wrapper, no thread-safety concerns.

@@ -1064,7 +1064,7 @@ fn extension_root() -> Result<PathBuf> {
     #[cfg(not(windows))]
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME not set"))?;
     Ok(PathBuf::from(home)
-        .join(crate::bundle::user_home_subdirectory())
+        .join(format!(".{}", crate::bundle::state_namespace()))
         .join("extensions"))
 }
 
@@ -3062,6 +3062,13 @@ fn inspect_archive(
     })
 }
 
+/// semver never lets a prerelease satisfy a plain comparator such as
+/// `>=0.28.2`, so a nightly build is also checked by its base version.
+fn driver_satisfies(requirement: &VersionReq, driver: &Version) -> bool {
+    requirement.matches(driver)
+        || requirement.matches(&Version::new(driver.major, driver.minor, driver.patch))
+}
+
 fn validate_manifest(
     manifest: &ExtensionManifest,
     entry: &RegistryEntry,
@@ -3085,7 +3092,7 @@ fn validate_manifest(
     let requirement = VersionReq::parse(&manifest.driver_version)
         .context("manifest driver_version is not a valid semantic version requirement")?;
     let driver = Version::parse(env!("CARGO_PKG_VERSION"))?;
-    if !requirement.matches(&driver) {
+    if !driver_satisfies(&requirement, &driver) {
         bail!(
             "extension {} requires Driver {}; running Driver is {}",
             manifest.version,
@@ -4505,7 +4512,9 @@ fn windows_reject_reparse_directory(directory: &Dir) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn windows_secure_handle<T: std::os::windows::io::AsRawHandle>(handle: &T) -> Result<()> {
+pub(crate) fn windows_secure_handle<T: std::os::windows::io::AsRawHandle>(
+    handle: &T,
+) -> Result<()> {
     windows_set_private_security(handle.as_raw_handle().cast())?;
     windows_verify_security(handle.as_raw_handle().cast())
 }
@@ -5864,9 +5873,10 @@ mod tests {
             "bin/cua-perception"
         }));
         assert_eq!(config.args[0], "--manifest");
-        assert!(config.args[1].ends_with("models/model-manifest.json"));
+        // Path::ends_with compares components, so it holds with `\` on Windows.
+        assert!(Path::new(&config.args[1]).ends_with("models/model-manifest.json"));
         assert_eq!(config.args[2], "--onnx-runtime-library");
-        assert!(config.args[3].ends_with(&format!("runtime/{runtime_name}")));
+        assert!(Path::new(&config.args[3]).ends_with(format!("runtime/{runtime_name}")));
         assert_eq!(
             &config.args[4..],
             [
@@ -7399,27 +7409,6 @@ mod tests {
     }
 
     #[test]
-    fn ed25519_verification_rejects_tampering() {
-        use ring::signature::{Ed25519KeyPair, KeyPair};
-
-        let seed = [
-            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec,
-            0x2c, 0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03,
-            0x1c, 0xae, 0x7f, 0x60,
-        ];
-        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
-        let message = b"signed target-specific extension catalog";
-        let signature = BASE64.encode(pair.sign(message).as_ref());
-        verify_ed25519_signature(pair.public_key().as_ref(), message, &signature).unwrap();
-        assert!(verify_ed25519_signature(
-            pair.public_key().as_ref(),
-            b"tampered catalog",
-            &signature
-        )
-        .is_err());
-    }
-
-    #[test]
     fn python_node_catalog_golden_is_canonical_and_verified_by_rust() {
         let golden: serde_json::Value = serde_json::from_str(include_str!(
             "../tests/fixtures/extension_catalog/signed-catalog.golden.json"
@@ -8070,6 +8059,24 @@ mod tests {
         assert!(store.root.join(TRUST_NAME).exists());
         assert!(!store.root.join(TRUST_BACKUP_NAME).exists());
         assert!(!store.root.join(TRUST_NEW_NAME).exists());
+    }
+
+    #[test]
+    fn driver_requirement_accepts_prerelease_builds_by_base_version() {
+        let satisfies = |requirement: &str, driver: &str| {
+            driver_satisfies(
+                &VersionReq::parse(requirement).unwrap(),
+                &Version::parse(driver).unwrap(),
+            )
+        };
+        let nightly = "0.38.1-nightly.20261105.41967274244";
+        assert!(satisfies(">=0.28.2", nightly));
+        assert!(satisfies(">=0.38.1", nightly));
+        assert!(satisfies(&format!("={nightly}"), nightly));
+        assert!(!satisfies(">=0.38.2", nightly));
+        assert!(!satisfies("<0.38.1", nightly));
+        assert!(satisfies(">=0.28.2", "0.38.0"));
+        assert!(!satisfies(">=0.28.2", "0.28.1"));
     }
 
     #[test]

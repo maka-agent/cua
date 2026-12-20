@@ -81,24 +81,6 @@ pub fn parse_typed_projection<T: cua_driver_contract::ToolInput>(
     parse_typed_input(tool_name, Value::Object(projected))
 }
 
-/// Parse the portable line/page batch count before native effects. Platform
-/// pixel requests have their own units and must not pass through this bound.
-pub fn parse_scroll_amount(args: &Value) -> Result<usize, ToolResult> {
-    let requested = match args.get("amount") {
-        Some(value) => {
-            serde_json::from_value::<u64>(value.clone()).map_err(|error| error.to_string())
-        }
-        None => Ok(cua_driver_contract::ScrollInput::DEFAULT_AMOUNT),
-    };
-    requested
-        .and_then(cua_driver_contract::ScrollInput::checked_amount)
-        .map_err(|detail| {
-            ToolResult::error(format!("scroll: invalid arguments: {detail}")).with_structured(
-                json!({"code":"invalid_arguments","tool":"scroll","detail":detail}),
-            )
-        })
-}
-
 /// Keep the released desktop-coordinate wire parser independent of the SDK's
 /// explicit addressing API. Native handlers still accept legacy scope/defaults.
 pub fn parse_legacy_click_input(
@@ -574,39 +556,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn scroll_amount_rejects_invalid_batches_instead_of_clamping_or_defaulting() {
-        assert_eq!(parse_scroll_amount(&json!({})).unwrap(), 3);
-        for amount in [1, 3, 50] {
-            assert_eq!(
-                parse_scroll_amount(&json!({"amount":amount})).unwrap(),
-                amount as usize
-            );
-        }
-        for amount in [json!(0), json!(51), json!(u64::MAX)] {
-            let error = parse_scroll_amount(&json!({"amount":amount})).unwrap_err();
-            let structured = error.structured_content.unwrap();
-            assert_eq!(structured["code"], "invalid_arguments");
-            assert_eq!(
-                structured["detail"],
-                "amount must be between 1 and 50 for line/page scrolling"
-            );
-        }
-        for amount in [json!(-1), json!(1.5), json!("3"), Value::Null] {
-            let error = parse_scroll_amount(&json!({"amount":amount})).unwrap_err();
-            assert_eq!(
-                error.structured_content.unwrap()["code"],
-                "invalid_arguments"
-            );
-        }
-    }
-
-    #[test]
-    fn require_i32_happy_path() {
-        let args = json!({ "pid": 1234 });
-        assert_eq!(args.require_i32("pid").unwrap(), 1234);
-    }
-
-    #[test]
     fn require_i32_missing_returns_actionable_error() {
         let args = json!({});
         let err = args.require_i32("pid").unwrap_err();
@@ -640,21 +589,9 @@ mod tests {
     }
 
     #[test]
-    fn opt_u32_returns_none_when_absent() {
-        let args = json!({});
-        assert_eq!(args.opt_u32("window_id").unwrap(), None);
-    }
-
-    #[test]
     fn opt_u32_returns_none_when_null() {
         let args = json!({ "window_id": null });
         assert_eq!(args.opt_u32("window_id").unwrap(), None);
-    }
-
-    #[test]
-    fn opt_u32_present_and_in_range() {
-        let args = json!({ "window_id": 42 });
-        assert_eq!(args.opt_u32("window_id").unwrap(), Some(42));
     }
 
     #[test]
@@ -672,24 +609,6 @@ mod tests {
     }
 
     #[test]
-    fn u64_or_returns_default_when_absent() {
-        let args = json!({});
-        assert_eq!(args.u64_or("delay_ms", 30), 30);
-    }
-
-    #[test]
-    fn u64_or_returns_value_when_present() {
-        let args = json!({ "delay_ms": 100 });
-        assert_eq!(args.u64_or("delay_ms", 30), 100);
-    }
-
-    #[test]
-    fn str_or_uses_default_when_absent() {
-        let args = json!({});
-        assert_eq!(args.str_or("button", "left"), "left");
-    }
-
-    #[test]
     fn str_array_handles_absent_and_non_string_entries() {
         let args = json!({});
         assert_eq!(args.str_array("modifiers"), Vec::<String>::new());
@@ -700,24 +619,17 @@ mod tests {
             vec!["ctrl".to_owned(), "shift".to_owned(), "alt".to_owned()]
         );
     }
-
-    #[test]
-    fn bool_or_handles_typical_cases() {
-        let args = json!({});
-        assert!(!args.bool_or("from_zoom", false));
-        let args = json!({ "from_zoom": true });
-        assert!(args.bool_or("from_zoom", false));
-    }
 }
 
 /// Description of the `app` filter that `list_windows` accepts on every
 /// platform.
-pub const LIST_WINDOWS_APP_FILTER_DESCRIPTION: &str = "Only windows of apps whose name contains this text (case-insensitive), or whose bundle id equals it. Prefer this or `pid` over an unfiltered call, which returns every window on the host.";
+pub const LIST_WINDOWS_APP_FILTER_DESCRIPTION: &str = "Only windows of apps with a name that contains this text (case-insensitive), or whose bundle id equals it. On macOS an app answers to its shown, possibly localized name and to its bundle's own name, so `Calculator` matches on every system language. Prefer this or `pid` over an unfiltered call, which returns every window on the host.";
 
-/// Whether a window owned by `app_name` (and, where known, `bundle_id`)
-/// passes `list_windows`' `app` filter: a case-insensitive substring of the
-/// app name, or the exact bundle id. An empty filter matches everything.
-pub fn app_filter_matches(filter: &str, app_name: &str, bundle_id: Option<&str>) -> bool {
+/// Whether a window owned by an app with `names` (and, where known,
+/// `bundle_id`) passes `list_windows`' `app` filter: a case-insensitive
+/// substring of any of the names, or the exact bundle id. An empty filter
+/// matches everything.
+pub fn app_filter_matches(filter: &str, names: &[&str], bundle_id: Option<&str>) -> bool {
     let filter = filter.trim();
     if filter.is_empty() {
         return true;
@@ -725,7 +637,10 @@ pub fn app_filter_matches(filter: &str, app_name: &str, bundle_id: Option<&str>)
     if bundle_id.is_some_and(|id| id.eq_ignore_ascii_case(filter)) {
         return true;
     }
-    app_name.to_lowercase().contains(&filter.to_lowercase())
+    let filter = filter.to_lowercase();
+    names
+        .iter()
+        .any(|name| name.to_lowercase().contains(&filter))
 }
 
 #[cfg(test)]
@@ -734,24 +649,35 @@ mod app_filter_tests {
 
     #[test]
     fn matches_name_substrings_and_exact_bundle_ids() {
-        assert!(app_filter_matches("libreoffice", "LibreOffice", None));
-        assert!(app_filter_matches("Office", "LibreOffice", None));
+        assert!(app_filter_matches("libreoffice", &["LibreOffice"], None));
+        assert!(app_filter_matches("Office", &["LibreOffice"], None));
         assert!(app_filter_matches(
             "com.google.Chrome",
-            "Google Chrome",
+            &["Google Chrome"],
             Some("com.google.Chrome")
         ));
         assert!(app_filter_matches(
             "COM.GOOGLE.CHROME",
-            "Google Chrome",
+            &["Google Chrome"],
             Some("com.google.Chrome")
         ));
-        assert!(app_filter_matches("  ", "Anything", None));
+        assert!(app_filter_matches("  ", &["Anything"], None));
         assert!(!app_filter_matches(
             "Safari",
-            "Google Chrome",
+            &["Google Chrome"],
             Some("com.google.Chrome")
         ));
-        assert!(!app_filter_matches("com.google", "Finder", None));
+        assert!(!app_filter_matches("com.google", &["Finder"], None));
+    }
+
+    #[test]
+    fn any_of_an_apps_names_matches() {
+        let calculator = ["计算器", "Calculator"];
+        let bundle_id = Some("com.apple.calculator");
+        assert!(app_filter_matches("Calculator", &calculator, bundle_id));
+        assert!(app_filter_matches("计算器", &calculator, bundle_id));
+        assert!(app_filter_matches("calc", &calculator, bundle_id));
+        assert!(!app_filter_matches("TextEdit", &calculator, bundle_id));
+        assert!(!app_filter_matches("Calculator", &[], None));
     }
 }

@@ -14,8 +14,8 @@ use cua_driver_core::{
     recording::StopBy,
     session_authorization::{
         AuthenticatedActionConnection, DelegatedSessionRequest, EffectiveAuthorizationContext,
-        HostSessionRequest, SessionAuthorizationError, SessionAuthorizationRegistry,
-        SessionModeCeiling, TrustedHostLease,
+        SessionAuthorizationError, SessionAuthorizationRegistry, SessionModeCeiling,
+        TrustedHostLease,
     },
     session_manifest::SessionManifest,
     tool::ToolRegistry,
@@ -51,7 +51,6 @@ pub(crate) enum RuntimeCreateError {
 #[derive(Clone)]
 pub(crate) struct RuntimeOptions {
     pub cursor: CursorConfig,
-    pub audio_enabled: bool,
     /// Whether the importing/embedding host owns macOS permission UX. Such a
     /// runtime may inspect TCC state but must never raise Cua-owned prompts.
     pub host_owns_permission_ux: bool,
@@ -78,7 +77,6 @@ impl RuntimeOptions {
                 enabled: false,
                 ..CursorConfig::default()
             },
-            audio_enabled: false,
             host_owns_permission_ux: true,
             host_bundle_id: None,
             compatibility_mode,
@@ -108,16 +106,6 @@ impl RuntimeOptions {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CoordinateFrame {
-    Screenshot,
-    NativeWindow,
-    #[cfg(target_os = "windows")]
-    NativeWindowFrame(cua_driver_core::tool::NativeWindowFrame),
-    #[cfg(target_os = "windows")]
-    RawWindowsObservation,
-}
-
 pub(crate) struct RuntimeSession {
     runtime: Arc<DriverRuntime>,
     authorization_registry: Arc<SessionAuthorizationRegistry>,
@@ -128,202 +116,7 @@ pub(crate) struct RuntimeSession {
 }
 
 impl RuntimeSession {
-    /// Bind to the current capture while admitted, then release admission
-    /// before the host waits for that capture or reports its startup receipt.
-    pub(crate) async fn audio_completion(
-        &self,
-    ) -> Result<cua_driver_core::audio::AudioCompletion, String> {
-        let _admitted = self.runtime.lifecycle.read().await;
-        if !self.runtime.is_running() {
-            return Err("Cua Driver runtime has shut down".into());
-        }
-        let audio = self
-            .runtime
-            .audio
-            .clone()
-            .ok_or("computer audio is not enabled for this runtime")?;
-        let session = self.context.runtime_session_key(&self.public_session);
-        tokio::task::spawn_blocking(move || audio.completion(&session))
-            .await
-            .map_err(|error| format!("computer audio completion snapshot failed: {error}"))?
-            .map_err(|error| error.to_string())
-    }
-
-    /// Trusted resource cleanup for this immutable binding, not a model action
-    /// or a new audio grant. The host must serialize admission and re-check its
-    /// own approval before a later start.
-    pub(crate) async fn discard_audio(&self) -> Result<(), String> {
-        self.discard_audio_capture(None).await.map(|_| ())
-    }
-
-    pub(crate) async fn discard_audio_completion(
-        &self,
-        expected: cua_driver_core::audio::AudioCompletion,
-    ) -> Result<bool, String> {
-        self.discard_audio_capture(Some(expected)).await
-    }
-
-    pub(crate) async fn discard_audio_output(
-        &self,
-        output: std::path::PathBuf,
-    ) -> Result<bool, String> {
-        let audio = self
-            .runtime
-            .audio
-            .clone()
-            .ok_or("computer audio is not enabled for this runtime")?;
-        let session = self.context.runtime_session_key(&self.public_session);
-        let expected =
-            tokio::task::spawn_blocking(move || audio.completion_for_output(&session, &output))
-                .await
-                .map_err(|error| format!("computer audio output lookup failed: {error}"))?
-                .map_err(|error| error.to_string())?;
-        match expected {
-            Some(expected) => self.discard_audio_completion(expected).await,
-            None => Ok(false),
-        }
-    }
-
-    async fn discard_audio_capture(
-        &self,
-        expected: Option<cua_driver_core::audio::AudioCompletion>,
-    ) -> Result<bool, String> {
-        let runtime = self.runtime.clone();
-        let session = self.context.runtime_session_key(&self.public_session);
-        // One owned cleanup task reserves the existing Closed entry before
-        // waiting on unrelated input. Losing this observation cannot re-open
-        // capture or release the tombstone ahead of read-admitted late starts.
-        let cleanup = tokio::spawn(async move {
-            let Some(audio) = runtime.audio.clone() else {
-                return if expected.is_some() {
-                    Err("computer audio is not enabled for this runtime".into())
-                } else {
-                    Ok(false)
-                };
-            };
-            let reservation = match expected {
-                Some(expected) => tokio::task::spawn_blocking(move || {
-                    audio.reserve_close_completion(&session, &expected)
-                })
-                .await
-                .map_err(|error| {
-                    format!("computer audio capture comparison worker failed: {error}")
-                })?
-                .map_err(|error| error.to_string())?,
-                None => Some(audio.reserve_close_session(&session)),
-            };
-            let Some(reservation) = reservation else {
-                return Ok(false);
-            };
-            let (reservation, stopped) = tokio::task::spawn_blocking(move || {
-                let stopped = reservation.stop_native();
-                (reservation, stopped)
-            })
-            .await
-            .map_err(|error| format!("computer audio cleanup worker failed: {error}"))?;
-            let _drained = runtime.lifecycle.write().await;
-            stopped.map_err(|error| error.to_string())?;
-            reservation
-                .finish_after_drain()
-                .map_err(|error| error.to_string())?;
-            Ok(true)
-        });
-        cleanup
-            .await
-            .map_err(|error| format!("computer audio discard task failed: {error}"))?
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(crate) fn windows_interruption_binding(
-        &self,
-        turn: String,
-        sink: Arc<dyn cua_driver_core::windows_interruption::InterruptionSink>,
-    ) -> Result<Arc<cua_driver_core::windows_interruption::WindowsInputBinding>, String> {
-        if !self.runtime.is_running() {
-            return Err("Cua Driver runtime has shut down".into());
-        }
-        cua_driver_core::windows_interruption::WindowsInputBinding::new(
-            self.context.runtime_session_key(&self.public_session),
-            turn,
-            sink,
-        )
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(crate) async fn release_windows_inputs(
-        &self,
-        binding: Arc<cua_driver_core::windows_interruption::WindowsInputBinding>,
-    ) -> Result<(), String> {
-        if binding.owner() != self.context.runtime_session_key(&self.public_session) {
-            return Err("native input owner belongs to another runtime session".into());
-        }
-        let backend = self
-            .runtime
-            .registry
-            .windows_interruption_backend()
-            .ok_or("Windows native interruption backend unavailable")?;
-        tokio::task::spawn_blocking(move || backend.release_binding_inputs(&binding))
-            .await
-            .map_err(|error| format!("native owned-input release worker failed: {error}"))?
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(crate) async fn close_windows_monitor(
-        &self,
-        binding: Arc<cua_driver_core::windows_interruption::WindowsInputBinding>,
-    ) -> Result<(), String> {
-        if binding.owner() != self.context.runtime_session_key(&self.public_session) {
-            return Err("native monitor belongs to another runtime session".into());
-        }
-        let backend = self
-            .runtime
-            .registry
-            .windows_interruption_backend()
-            .ok_or("Windows native interruption backend unavailable")?;
-        // The exact observation resource can close independently of a blocked
-        // input read-admission. Acquiring the lifecycle write lock here would
-        // prevent a native-only process from ever retiring such a worker.
-        let cleanup = tokio::task::spawn_blocking(move || backend.close_binding(&binding));
-        cleanup
-            .await
-            .map_err(|error| format!("Windows native monitor close worker failed: {error}"))?
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(crate) async fn finish_windows_interruption(&self, turn: String) -> Result<(), String> {
-        let runtime = self.runtime.clone();
-        let owner = self.context.runtime_session_key(&self.public_session);
-        // Same read-admitted boundary as ordinary trusted cleanup. The owned
-        // task keeps the write-drain and native join if its observer is lost.
-        let cleanup = tokio::spawn(async move {
-            let _drained = runtime.lifecycle.write().await;
-            let backend = runtime
-                .registry
-                .windows_interruption_backend()
-                .ok_or("Windows native interruption backend unavailable")?;
-            tokio::task::spawn_blocking(move || backend.close_turn(&owner, &turn))
-                .await
-                .map_err(|error| {
-                    format!("Windows native interruption cleanup worker failed: {error}")
-                })?
-        });
-        cleanup
-            .await
-            .map_err(|error| format!("Windows native interruption cleanup task failed: {error}"))?
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn invoke(&self, name: &str, args: Value) -> Option<CoreToolResult> {
-        self.invoke_in_frame(name, args, CoordinateFrame::Screenshot)
-            .await
-    }
-
-    pub(crate) async fn invoke_in_frame(
-        &self,
-        name: &str,
-        mut args: Value,
-        frame: CoordinateFrame,
-    ) -> Option<CoreToolResult> {
+    pub(crate) async fn invoke(&self, name: &str, mut args: Value) -> Option<CoreToolResult> {
         if let Some(refusal) = self.runtime.permissions_pending_refusal() {
             return Some(refusal);
         }
@@ -347,25 +140,9 @@ impl RuntimeSession {
             "session".to_owned(),
             Value::String(self.public_session.clone()),
         );
-        let evidence = match frame {
-            CoordinateFrame::Screenshot => {
-                cua_driver_core::tool::TrustedInvocationEvidence::default()
-            }
-            CoordinateFrame::NativeWindow => {
-                cua_driver_core::tool::TrustedInvocationEvidence::native_window_pixels()
-            }
-            #[cfg(target_os = "windows")]
-            CoordinateFrame::NativeWindowFrame(frame) => {
-                cua_driver_core::tool::TrustedInvocationEvidence::native_window_frame(frame)
-            }
-            #[cfg(target_os = "windows")]
-            CoordinateFrame::RawWindowsObservation => {
-                cua_driver_core::tool::TrustedInvocationEvidence::raw_windows_observation()
-            }
-        };
         let result = self
             .runtime
-            .invoke_with_context_and_evidence(name, args, self.context.clone(), evidence)
+            .invoke_with_context(name, args, self.context.clone())
             .await;
         if name == "end_session"
             && result
@@ -384,12 +161,6 @@ impl Drop for RuntimeSession {
         self.authorization_registry
             .revoke_connection(&self.connection);
         self.authorization_registry.revoke_host(&self.host);
-        let session = self.context.runtime_session_key(&self.public_session);
-        if self.runtime.is_running() {
-            // The canonical lifecycle retains cleanup hook copies itself.
-            // Closing a handle must not extend the runtime registry lifetime.
-            cua_driver_core::session::request_session_end(&session);
-        }
     }
 }
 
@@ -418,7 +189,6 @@ const PERMISSIONS_PENDING: &str = "permissions_pending: macOS Accessibility or S
 
 pub(crate) struct DriverRuntime {
     registry: Arc<ToolRegistry>,
-    audio: Option<Arc<cua_driver_core::audio::AudioRecordings>>,
     authorization_registry: Arc<SessionAuthorizationRegistry>,
     compatibility_context: Arc<EffectiveAuthorizationContext>,
     admission: AtomicU8,
@@ -426,7 +196,7 @@ pub(crate) struct DriverRuntime {
     /// Calls hold a read guard; shutdown takes the write guard after closing
     /// admission. Therefore shutdown is idempotent and does not return while a
     /// previously admitted operation is still executing.
-    lifecycle: Arc<tokio::sync::RwLock<()>>,
+    lifecycle: tokio::sync::RwLock<()>,
     lifecycle_maintenance: Mutex<Option<LifecycleMaintenance>>,
     activity_observer: Option<Arc<dyn DriverActivityObserver>>,
 }
@@ -434,56 +204,6 @@ pub(crate) struct DriverRuntime {
 struct LifecycleMaintenance {
     shutdown: std::sync::mpsc::Sender<()>,
     thread: std::thread::JoinHandle<()>,
-}
-
-// One shutdown worker attempts the independent cleanup phases before
-// resuming its original panic. This never converts a panic to a native error.
-#[derive(Default)]
-struct ShutdownCleanup {
-    errors: Vec<String>,
-    panic: Option<Box<dyn std::any::Any + Send>>,
-}
-impl ShutdownCleanup {
-    fn record(&mut self, result: std::thread::Result<Result<(), String>>) {
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => self.errors.push(error),
-            Err(payload) => {
-                if self.panic.is_none() {
-                    self.panic = Some(payload);
-                } else {
-                    // A secondary payload may itself panic when dropped. The
-                    // original payload must survive the remaining cleanup.
-                    std::mem::forget(payload);
-                }
-            }
-        }
-    }
-    fn attempt(&mut self, cleanup: impl FnOnce() -> Result<(), String>) {
-        self.record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            cleanup,
-        )));
-    }
-    fn finish(self) -> Result<(), String> {
-        if let Some(payload) = self.panic {
-            std::panic::resume_unwind(payload);
-        }
-        if self.errors.is_empty() {
-            Ok(())
-        } else {
-            Err(self.errors.join("; "))
-        }
-    }
-}
-
-fn shutdown_task_result(
-    result: Result<Result<(), String>, tokio::task::JoinError>,
-) -> Result<(), String> {
-    match result {
-        Ok(result) => result,
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(error) => Err(format!("runtime shutdown worker was cancelled: {error}")),
-    }
 }
 
 impl DriverRuntime {
@@ -507,23 +227,18 @@ impl DriverRuntime {
                 .legacy_context()
                 .map_err(RuntimeCreateError::Authorization)?,
         };
-        let (registry, audio) = cua_driver_core::tool::with_runtime_scope(
+        let registry = Arc::new(cua_driver_core::tool::with_runtime_scope(
             compatibility_context.runtime_scope_key(),
-            || {
-                let mut registry = build_registry(&options);
-                let audio = register_audio(&mut registry, &options);
-                (Arc::new(registry), audio)
-            },
-        );
+            || build_registry(&options),
+        ));
         registry.init_self_weak();
         let runtime = Arc::new(Self {
             registry,
-            audio,
             authorization_registry,
             compatibility_context,
             admission: AtomicU8::new(Admission::Open as u8),
             last_activity: AtomicU64::new(now_unix_secs()),
-            lifecycle: Arc::new(tokio::sync::RwLock::new(())),
+            lifecycle: tokio::sync::RwLock::new(()),
             lifecycle_maintenance: Mutex::new(None),
             activity_observer: options.activity_observer.clone(),
         });
@@ -567,79 +282,35 @@ impl DriverRuntime {
         self.compatibility_context.runtime_scope_key()
     }
 
-    pub(crate) async fn shutdown(self: &Arc<Self>) -> Result<(), String> {
+    pub(crate) async fn shutdown(&self) {
         self.admission
             .store(Admission::Closed as u8, Ordering::Release);
-        let runtime = Arc::clone(self);
-        let settlement = tokio::spawn(async move {
-            let drained = Arc::clone(&runtime.lifecycle).write_owned().await;
-            // The same worker owns the drained admission and every cleanup,
-            // including a captured panic, even if its observer is dropped.
-            shutdown_task_result(
-                tokio::task::spawn_blocking(move || {
-                    let _drained = drained;
-                    runtime.shutdown_resources()
-                })
-                .await,
-            )
-        });
-        shutdown_task_result(settlement.await)
-    }
-
-    fn shutdown_resources(&self) -> Result<(), String> {
-        let mut cleanup = ShutdownCleanup::default();
-        if let Some(maintenance) = self.stop_lifecycle_maintenance() {
-            cleanup.record(maintenance.join().map(|()| Ok(())));
-        }
-        if let Some(native) = self.registry.windows_interruption_backend() {
-            cleanup.attempt(|| native.close_all());
-        }
-        if let Some(audio) = self.audio.clone() {
-            cleanup.attempt(|| audio.close_all().map_err(|error| error.to_string()));
-        }
-        cleanup.attempt(|| {
-            self.authorization_registry.revoke_all();
-            Ok(())
-        });
+        let _drained = self.lifecycle.write().await;
+        self.stop_lifecycle_maintenance();
+        self.authorization_registry.revoke_all();
         let runtime_prefix = format!(
             "__cua_runtime_{}:",
             self.compatibility_context.runtime_scope_key()
         );
-        cleanup.attempt(|| {
-            cua_driver_core::session::revoke_sessions_with_prefix(&runtime_prefix);
-            Ok(())
-        });
-        cleanup.attempt(|| {
-            cua_driver_core::session::forget_ended_sessions_with_prefix(&runtime_prefix);
-            Ok(())
-        });
-        cleanup.attempt(|| {
-            cua_driver_core::session::forget_suspended_runtime_scope(
-                &self.compatibility_context.runtime_scope_key(),
-            );
-            Ok(())
-        });
-        cleanup.attempt(|| {
-            cua_driver_core::snapshot_store::retire_runtime_scope(
-                &self.compatibility_context.runtime_scope_key(),
-            );
-            Ok(())
-        });
-        cleanup.attempt(|| {
-            self.registry
-                .recording
-                .stop(StopBy::Anyone)
-                .map(|_| ())
-                .map_err(|error| error.to_string())
-        });
-        cleanup.finish()
+        cua_driver_core::session::revoke_sessions_with_prefix(&runtime_prefix);
+        cua_driver_core::session::forget_ended_sessions_with_prefix(&runtime_prefix);
+        cua_driver_core::session::forget_suspended_runtime_scope(
+            &self.compatibility_context.runtime_scope_key(),
+        );
+        cua_driver_core::snapshot_store::retire_runtime_scope(
+            &self.compatibility_context.runtime_scope_key(),
+        );
+        let recording = self.registry.recording.clone();
+        let _ = tokio::task::spawn_blocking(move || recording.stop(StopBy::Anyone)).await;
     }
 
-    fn stop_lifecycle_maintenance(&self) -> Option<std::thread::JoinHandle<()>> {
-        let maintenance = self.lifecycle_maintenance.lock().unwrap().take()?;
-        let _ = maintenance.shutdown.send(());
-        (maintenance.thread.thread().id() != std::thread::current().id())
-            .then_some(maintenance.thread)
+    fn stop_lifecycle_maintenance(&self) {
+        if let Some(maintenance) = self.lifecycle_maintenance.lock().unwrap().take() {
+            let _ = maintenance.shutdown.send(());
+            if maintenance.thread.thread().id() != std::thread::current().id() {
+                let _ = maintenance.thread.join();
+            }
+        }
     }
 
     pub(crate) fn tools_list(&self) -> Option<Value> {
@@ -819,33 +490,6 @@ impl DriverRuntime {
             public_session,
         }))
     }
-
-    pub(crate) fn create_host_session(
-        self: &Arc<Self>,
-        request: HostSessionRequest,
-    ) -> Result<Arc<RuntimeSession>, SessionAuthorizationError> {
-        if !self.is_running() {
-            return Err(SessionAuthorizationError::RuntimeUnavailable);
-        }
-        let public_session = request.public_session.clone();
-        let transport_session = request.transport_session.clone();
-        let (host, connection) = self.authorization_registry.trusted_in_process_binding();
-        self.authorization_registry
-            .bind_host_session(&host, &connection, request)?;
-        let context = self.authorization_registry.resolve_delegated(
-            &connection,
-            &public_session,
-            &transport_session,
-        )?;
-        Ok(Arc::new(RuntimeSession {
-            runtime: self.clone(),
-            authorization_registry: self.authorization_registry.clone(),
-            host,
-            connection,
-            context,
-            public_session,
-        }))
-    }
 }
 
 fn now_unix_ms() -> u64 {
@@ -879,35 +523,21 @@ impl Drop for DriverRuntime {
             .admission
             .swap(Admission::Closed as u8, Ordering::AcqRel)
             != Admission::Closed as u8;
-        let maintenance = self.stop_lifecycle_maintenance();
+        self.stop_lifecycle_maintenance();
         self.authorization_registry.revoke_all();
         let runtime_scope = self.compatibility_context.runtime_scope_key();
         let runtime_prefix = format!("__cua_runtime_{runtime_scope}:");
-        let audio = self.audio.clone();
-        let native = self.registry.windows_interruption_backend();
-        let registry = self.registry.clone();
-        // Drop requests best-effort cleanup and cannot certify it. Explicit
-        // shutdown above awaits the same native/audio joins and returns errors.
-        let _ = std::thread::Builder::new()
-            .name("cua-runtime-cleanup".into())
-            .spawn(move || {
-                if let Some(maintenance) = maintenance {
-                    let _ = maintenance.join();
-                }
-                if let Some(native) = native {
-                    let _ = native.close_all();
-                }
-                if let Some(audio) = audio {
-                    let _ = audio.close_all();
-                }
-                cua_driver_core::session::revoke_sessions_with_prefix(&runtime_prefix);
-                cua_driver_core::session::forget_ended_sessions_with_prefix(&runtime_prefix);
-                cua_driver_core::session::forget_suspended_runtime_scope(&runtime_scope);
-                cua_driver_core::snapshot_store::retire_runtime_scope(&runtime_scope);
-                if was_running {
-                    let _ = registry.recording.stop(StopBy::Anyone);
-                }
-            });
+        cua_driver_core::session::revoke_sessions_with_prefix(&runtime_prefix);
+        cua_driver_core::session::forget_ended_sessions_with_prefix(&runtime_prefix);
+        cua_driver_core::session::forget_suspended_runtime_scope(&runtime_scope);
+        cua_driver_core::snapshot_store::retire_runtime_scope(&runtime_scope);
+        // Explicit `shutdown()` drains work and finalizes recordings. Drop is
+        // runtime-scoped and non-blocking so a retained binding cannot affect
+        // another generation.
+        if was_running {
+            let recording = self.registry.recording.clone();
+            let _ = recording.stop(StopBy::Anyone);
+        }
     }
 }
 
@@ -999,44 +629,7 @@ fn spawn_lifecycle_maintenance(runtime: &Arc<DriverRuntime>) -> LifecycleMainten
 /// Session 0). Finite CLI inspection commands use it to preserve their
 /// desktop-free compatibility contract without weakening runtime admission.
 pub(crate) fn tool_inventory(options: RuntimeOptions) -> Value {
-    let mut registry = build_registry(&options);
-    let _audio = register_audio(&mut registry, &options);
-    registry.tools_list()
-}
-
-fn register_audio(
-    registry: &mut ToolRegistry,
-    options: &RuntimeOptions,
-) -> Option<Arc<cua_driver_core::audio::AudioRecordings>> {
-    if !options.audio_enabled {
-        return None;
-    }
-    #[cfg(target_os = "macos")]
-    let factory = platform_macos::audio::LoopbackAudioBackendFactory;
-    #[cfg(target_os = "windows")]
-    let factory = platform_windows::audio::LoopbackAudioBackendFactory;
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    let factory = platform_linux::audio::LoopbackAudioBackendFactory;
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "windows",
-        all(target_os = "linux", not(target_env = "musl"))
-    ))]
-    {
-        Some(cua_driver_core::audio::register_tools(
-            registry,
-            Arc::new(factory),
-        ))
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "windows",
-        all(target_os = "linux", not(target_env = "musl"))
-    )))]
-    {
-        let _ = registry;
-        None
-    }
+    build_registry(&options).tools_list()
 }
 
 fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
@@ -1124,14 +717,6 @@ fn configure_linux_runtime(prepare_desktop_environment: bool) {
 }
 
 #[cfg(test)]
-#[path = "runtime_audio_discard_tests.rs"]
-mod audio_discard_tests;
-
-#[cfg(test)]
-#[path = "runtime_native_pixels_tests.rs"]
-mod native_pixels_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use async_trait::async_trait;
@@ -1188,41 +773,12 @@ mod tests {
             "browser_download",
             "browser_pointer",
             "start_session",
-            "escalate_session",
             "get_session",
             "list_sessions",
-            "get_session_state",
             "end_session",
         ];
         let violations = registry.input_conformance_violations(&open);
         assert!(violations.is_empty(), "{violations:#?}");
-    }
-
-    #[test]
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "windows",
-        all(target_os = "linux", not(target_env = "musl"))
-    ))]
-    fn computer_audio_requires_explicit_runtime_constructor_opt_in() {
-        let mut options = RuntimeOptions::embedded(false);
-        let disabled = tool_inventory(options.clone());
-        for name in ["start_audio_recording", "stop_audio_recording"] {
-            assert!(!disabled["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|tool| tool["name"] == name));
-        }
-        options.audio_enabled = true;
-        let enabled = tool_inventory(options);
-        for name in ["start_audio_recording", "stop_audio_recording"] {
-            assert!(enabled["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|tool| tool["name"] == name));
-        }
     }
 
     #[test]
@@ -1301,7 +857,7 @@ mod tests {
             "continuous authorized traffic must refresh the private idle clock"
         );
 
-        runtime.shutdown().await.unwrap();
+        runtime.shutdown().await;
     }
 
     #[tokio::test]
@@ -1349,7 +905,7 @@ mod tests {
             "session-end hook must finalize recording after idle eviction"
         );
 
-        runtime.shutdown().await.unwrap();
+        runtime.shutdown().await;
     }
 
     #[tokio::test]
@@ -1427,49 +983,7 @@ mod tests {
             Some("authorization_revoked")
         );
 
-        runtime.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn dropping_a_bound_session_runs_its_exact_canonical_cleanup() {
-        let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
-        let mut options = standard_options();
-        options.audio_enabled = true;
-        let runtime = DriverRuntime::create(options).unwrap();
-        let session = runtime
-            .create_trusted_session(DelegatedSessionRequest {
-                public_session: "runtime-close-resource".into(),
-                transport_session: "runtime-close-resource-transport".into(),
-                mode: PermissionMode::Standard,
-                ttl: Duration::from_secs(60),
-                idle_ttl: Duration::from_secs(30),
-                capability_manifest: None,
-            })
-            .unwrap();
-        let internal = session.context.runtime_session_key(&session.public_session);
-        let observed = internal.clone();
-        let (completed, mut completion) = tokio::sync::mpsc::unbounded_channel();
-        let _hook = cua_driver_core::session::register_scoped_fallible_session_end_hook(
-            "runtime-close-resource-test",
-            move |ended| {
-                if ended == observed {
-                    completed.send(()).unwrap();
-                }
-                Ok(())
-            },
-        );
-        let started = session
-            .invoke("start_session", serde_json::json!({}))
-            .await
-            .unwrap();
-        assert_ne!(started.is_error, Some(true));
-        drop(session);
-        tokio::time::timeout(Duration::from_secs(5), completion.recv())
-            .await
-            .expect("closing a bound SDK session must end its native resources")
-            .unwrap();
-        assert!(cua_driver_core::session::is_session_ended(&internal));
-        runtime.shutdown().await.unwrap();
+        runtime.shutdown().await;
     }
 
     #[tokio::test]
@@ -1491,7 +1005,7 @@ mod tests {
         assert!(runtime.is_running(), "awaiting is not closed");
         assert!(runtime.tools_list().is_some(), "inventory stays reachable");
 
-        runtime.shutdown().await.unwrap();
+        runtime.shutdown().await;
         runtime.set_awaiting_permissions(false);
         assert!(!runtime.is_running());
         assert!(runtime
@@ -1516,45 +1030,12 @@ mod tests {
             .shutdown
             .clone();
 
-        runtime.shutdown().await.unwrap();
+        runtime.shutdown().await;
 
         assert!(runtime.lifecycle_maintenance.lock().unwrap().is_none());
         assert!(
             probe.send(()).is_err(),
             "lifecycle maintenance is still running after shutdown"
         );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn shutdown_waits_for_maintenance_without_blocking_the_executor() {
-        let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
-        let mut options = standard_options();
-        options.audio_enabled = true;
-        let runtime = DriverRuntime::create(options).unwrap();
-        let original = runtime.stop_lifecycle_maintenance().unwrap();
-        tokio::task::spawn_blocking(move || original.join().unwrap())
-            .await
-            .unwrap();
-        let (shutdown, shutdown_rx) = std::sync::mpsc::channel();
-        let (entered, mut reached) = tokio::sync::mpsc::unbounded_channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            shutdown_rx.recv().unwrap();
-            entered.send(()).unwrap();
-            wait.recv().unwrap();
-        });
-        *runtime.lifecycle_maintenance.lock().unwrap() =
-            Some(LifecycleMaintenance { shutdown, thread });
-        let closing = runtime.clone();
-        let shutdown = tokio::spawn(async move {
-            closing.shutdown().await.unwrap();
-        });
-        reached.recv().await.unwrap();
-        // A maintenance worker can be settling native idle-session cleanup.
-        // The sole executor thread must remain usable while shutdown joins it.
-        assert!(!shutdown.is_finished());
-        release.send(()).unwrap();
-        shutdown.await.unwrap();
-        assert!(runtime.lifecycle_maintenance.lock().unwrap().is_none());
     }
 }

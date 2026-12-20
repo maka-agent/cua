@@ -173,7 +173,6 @@ impl AbiFailure {
 #[serde(default, deny_unknown_fields)]
 struct AbiDriverOptions {
     claude_code_compatibility: bool,
-    audio_enabled: bool,
     authorization: Option<AbiRuntimeAuthorizationOptions>,
 }
 
@@ -316,7 +315,7 @@ fn validate_explicit_authorization_sources(
 }
 
 fn runtime_options_from_abi(options: AbiDriverOptions) -> Result<RuntimeOptions, AbiFailure> {
-    let mut runtime = match options.authorization {
+    match options.authorization {
         Some(authorization) => {
             validate_explicit_authorization_sources(&authorization)?;
             let ceiling = SessionModeCeiling::for_trusted_sessions(
@@ -341,9 +340,7 @@ fn runtime_options_from_abi(options: AbiDriverOptions) -> Result<RuntimeOptions,
             ))
         }
         None => Ok(RuntimeOptions::embedded(options.claude_code_compatibility)),
-    }?;
-    runtime.audio_enabled = options.audio_enabled;
-    Ok(runtime)
+    }
 }
 
 fn environment_flag(name: &str) -> bool {
@@ -473,22 +470,175 @@ fn metadata_json() -> Result<String, AbiFailure> {
     .map_err(|error| AbiFailure::new(CuaDriverStatus::Internal, error.to_string()))
 }
 
-fn abi_executor() -> Result<&'static tokio::runtime::Runtime, AbiFailure> {
-    static EXECUTOR: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
-    match EXECUTOR.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("cua-driver-abi")
-            .enable_all()
-            .build()
-            .map_err(|error| error.to_string())
-    }) {
+#[derive(Debug)]
+struct AbiExecutor {
+    runtime: tokio::runtime::Runtime,
+    /// The first Per-Monitor V2 rejection reported by an executor thread.
+    #[cfg(target_os = "windows")]
+    dpi_failure: Arc<OnceLock<String>>,
+}
+
+impl AbiExecutor {
+    fn handle(&self) -> &tokio::runtime::Handle {
+        self.runtime.handle()
+    }
+
+    fn check_ready(&self) -> Result<(), AbiFailure> {
+        #[cfg(target_os = "windows")]
+        if let Some(error) = self.dpi_failure.get() {
+            return Err(AbiFailure::new(
+                CuaDriverStatus::RuntimeUnavailable,
+                error.clone(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The executor that admits new GUI work: on Windows, only while every thread
+/// it has started runs in the physical-pixel DPI context.
+fn abi_executor() -> Result<&'static AbiExecutor, AbiFailure> {
+    let executor = abi_executor_for_cleanup()?;
+    executor.check_ready()?;
+    Ok(executor)
+}
+
+/// On Windows, refuse to admit new GUI work unless the executor holds the
+/// physical-pixel DPI contract. Elsewhere there is no such contract, and the
+/// executor stays lazy: it starts on the first ABI invocation, so a host that
+/// only uses in-process calls never leaves its threads running at exit.
+fn require_physical_pixel_executor() -> Result<(), AbiFailure> {
+    #[cfg(target_os = "windows")]
+    abi_executor()?;
+    Ok(())
+}
+
+// Shutdown must still revoke sessions and finalize recordings after a DPI
+// failure. It neither admits GUI work nor reports physical-pixel results.
+fn abi_executor_for_cleanup() -> Result<&'static AbiExecutor, AbiFailure> {
+    static EXECUTOR: OnceLock<Result<AbiExecutor, String>> = OnceLock::new();
+    match EXECUTOR.get_or_init(build_abi_executor) {
         Ok(executor) => Ok(executor),
         Err(error) => Err(AbiFailure::new(
             CuaDriverStatus::RuntimeUnavailable,
             format!("create Cua Driver ABI executor: {error}"),
         )),
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn build_abi_executor() -> Result<AbiExecutor, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("cua-driver-abi")
+        .enable_all()
+        .build()
+        .map(|runtime| AbiExecutor { runtime })
+        .map_err(|error| error.to_string())
+}
+
+/// The embedded SDK runs inside a host process whose DPI awareness it does
+/// not control. Every executor thread, including blocking-pool threads added
+/// later, switches itself to Per-Monitor V2 so capture and input see physical
+/// pixels; the host's own threads keep their context.
+#[cfg(target_os = "windows")]
+fn build_abi_executor() -> Result<AbiExecutor, String> {
+    let dpi_failure = Arc::new(OnceLock::new());
+    let thread_failure = dpi_failure.clone();
+    let (thread_started, thread_ready) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("cua-driver-abi")
+        .enable_all()
+        .on_thread_start(move || {
+            if let Err(error) = platform_windows::dpi::use_per_monitor_v2_for_current_thread() {
+                let _ = thread_failure.set(format!(
+                    "initialize Windows physical-pixel context for Cua Driver ABI threads: {error}"
+                ));
+            }
+            let _ = thread_started.send(());
+        })
+        .build()
+        .map_err(|error| error.to_string())?;
+
+    // Probe both async workers and one blocking worker so an OS without
+    // Per-Monitor V2 fails creation instead of returning virtualized pixels.
+    let probe = (|| {
+        for _ in 0..2 {
+            thread_ready
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|error| format!("start Cua Driver ABI async worker: {error}"))?;
+        }
+        let (blocking_started, blocking_ready) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            let _ = blocking_started.send(());
+        });
+        blocking_ready
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("start Cua Driver ABI blocking worker: {error}"))?;
+        match dpi_failure.get() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    })();
+    if let Err(error) = probe {
+        // Creation can run inside a host's Tokio task, where dropping a
+        // runtime panics; release this one without blocking instead.
+        runtime.shutdown_background();
+        return Err(error);
+    }
+    Ok(AbiExecutor {
+        runtime,
+        dpi_failure,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum InvokeMode {
+    Regular,
+    #[cfg(target_os = "windows")]
+    TrustedAdapter,
+}
+
+async fn invoke_runtime_to_json(
+    runtime: Arc<DriverRuntime>,
+    name: String,
+    arguments: Value,
+    mode: InvokeMode,
+) -> Result<String, AbiFailure> {
+    let shutdown_message = match mode {
+        InvokeMode::Regular => "the Cua Driver SDK has been shut down",
+        #[cfg(target_os = "windows")]
+        InvokeMode::TrustedAdapter => "the owning Cua Driver runtime has been shut down",
+    };
+    let result = match mode {
+        InvokeMode::Regular => runtime.invoke(&name, arguments).await,
+        #[cfg(target_os = "windows")]
+        InvokeMode::TrustedAdapter => runtime.invoke_from_trusted_adapter(&name, arguments).await,
+    }
+    .ok_or_else(|| AbiFailure::new(CuaDriverStatus::Shutdown, shutdown_message))?;
+    serde_json::to_string(&result)
+        .map_err(|error| AbiFailure::new(CuaDriverStatus::Internal, error.to_string()))
+}
+
+// Embedded tool invocations run on the ABI-owned executor rather than the
+// caller's runtime; on Windows that includes trusted adapter calls.
+// OperationGuard preserves cancellation when a Rust caller drops its await.
+fn start_invoke_completion(
+    runtime: Arc<DriverRuntime>,
+    name: String,
+    arguments: Value,
+    mode: InvokeMode,
+    callback: CuaDriverCompletionV1,
+    context: *mut c_void,
+) -> Result<*mut CuaDriverOperation, AbiFailure> {
+    let executor = abi_executor()?.handle().clone();
+    spawn_completion(
+        executor,
+        invoke_runtime_to_json(runtime, name, arguments, mode),
+        callback,
+        context,
+    )
 }
 
 fn spawn_completion<F>(
@@ -505,6 +655,17 @@ where
         state: state.clone(),
     });
     let context = context as usize;
+    // Capture the live click veto on the caller's task, then scope it to
+    // the actual work on the native executor. Neither the ABI payload nor
+    // the completion callback carries the caller's native window identity.
+    #[cfg(target_os = "windows")]
+    let future = {
+        use platform_windows::input::mouse::ClickAnchor;
+        ClickAnchor::scope(ClickAnchor::current(), future)
+    };
+    // Task locals do not cross either spawn. Carry the caller's observation
+    // policy to the operation itself, never to its completion callback.
+    let future = cua_driver_core::window_observation::ObservationContext::current().scope(future);
     executor.spawn(async move {
         // A nested task converts a native panic into a JoinError so it cannot
         // unwind through either the callback or the exported C function.
@@ -621,6 +782,10 @@ pub unsafe extern "C" fn cua_driver_create_v1(
             })?
         };
         let runtime_options = runtime_options_from_abi(options)?;
+        // The embedded runtime promises physical-pixel capture and input on
+        // Windows. Refuse creation if its owned executor cannot establish
+        // that contract instead of returning virtualized results later.
+        require_physical_pixel_executor()?;
         let runtime = DriverRuntime::create(runtime_options).map_err(runtime_create_failure)?;
         *out_handle = Box::into_raw(Box::new(CuaDriverHandle { runtime }));
         Ok(())
@@ -656,7 +821,10 @@ pub unsafe extern "C" fn cua_driver_is_available_v1(
                 "out_available must not be null",
             )
         })?;
-        *out_available = driver.runtime.is_running();
+        // `runtime.is_running()` only describes shutdown state. An embedded
+        // Windows runtime is also unavailable once its owned executor has
+        // lost the physical-pixel DPI contract.
+        *out_available = driver.runtime.is_running() && require_physical_pixel_executor().is_ok();
         Ok(())
     })
 }
@@ -766,20 +934,11 @@ pub unsafe extern "C" fn cua_driver_invoke_v1(
                 "tool arguments must be a JSON object",
             ));
         }
-        let runtime = driver.runtime.clone();
-        let executor = abi_executor()?.handle().clone();
-        *out_operation = spawn_completion(
-            executor,
-            async move {
-                let result = runtime.invoke(&name, arguments).await.ok_or_else(|| {
-                    AbiFailure::new(
-                        CuaDriverStatus::Shutdown,
-                        "the Cua Driver SDK has been shut down",
-                    )
-                })?;
-                serde_json::to_string(&result)
-                    .map_err(|error| AbiFailure::new(CuaDriverStatus::Internal, error.to_string()))
-            },
+        *out_operation = start_invoke_completion(
+            driver.runtime.clone(),
+            name,
+            arguments,
+            InvokeMode::Regular,
             callback,
             context,
         )?;
@@ -818,6 +977,11 @@ pub unsafe extern "C" fn cua_driver_session_create_v1(
                 "public_session must not be empty",
             ));
         }
+        // Creating a trusted session is a new GUI-work admission boundary. Do
+        // not issue fresh authority after the embedded executor has lost the
+        // physical-pixel DPI contract; cleanup of existing sessions remains
+        // allowed.
+        require_physical_pixel_executor()?;
         let capability_manifest = options
             .capability_manifest_path()?
             .map(|path| {
@@ -888,262 +1052,6 @@ pub unsafe extern "C" fn cua_driver_session_invoke_v1(
     out_operation: *mut *mut CuaDriverOperation,
     out_error: *mut CuaDriverBuffer,
 ) -> CuaDriverStatus {
-    session_invoke_in_frame(
-        handle,
-        SessionInvokeRequest {
-            name,
-            name_len,
-            arguments_json,
-            arguments_len,
-        },
-        SessionInvokeCompletion {
-            callback,
-            context,
-            out_operation,
-            out_error,
-        },
-        crate::runtime::CoordinateFrame::Screenshot,
-        #[cfg(any(
-            target_os = "macos",
-            all(target_os = "linux", not(target_env = "musl"))
-        ))]
-        None,
-        #[cfg(target_os = "windows")]
-        None,
-    )
-}
-
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", not(target_env = "musl"))
-))]
-enum NativeRequest {
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    Desktop {
-        owner: Arc<platform_linux::input::native_desktop::NativeDesktop>,
-        request: platform_linux::input::native_desktop::NativeDesktopRequest,
-    },
-    #[cfg(target_os = "macos")]
-    WindowCapture(platform_macos::capture::FrozenWindowCapture),
-    #[cfg(target_os = "macos")]
-    PageScroll(platform_macos::input::page_scroll::NativePageScrollRequest),
-    #[cfg(target_os = "macos")]
-    Move(platform_macos::input::native_move::NativeMoveRequest),
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    WindowInput(platform_linux::input::native_window::NativeWindowInputRequest),
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    ElementClick(platform_linux::input::native_element::NativeElementClickRequest),
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    ElementScroll(platform_linux::input::native_element::NativeElementScrollRequest),
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    Observation {
-        request: platform_linux::atspi::native_observation::NativeObservationRequest,
-        options: crate::NativeObservationOptions,
-    },
-}
-
-#[cfg(target_os = "macos")]
-fn native_recording_f64(value: f64) -> Value {
-    serde_json::Number::from_f64(value)
-        .map(Value::Number)
-        .unwrap_or_else(|| {
-            serde_json::json!({
-                "non_finite_bits":format!("0x{:016x}", value.to_bits()),
-            })
-        })
-}
-
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", not(target_env = "musl"))
-))]
-impl NativeRequest {
-    /// Record only existing numeric target/geometry and closed enum fields.
-    /// Frame bytes, titles, text, credentials and platform objects stay out of
-    /// this diagnostic; it cannot supply native replay authority.
-    fn recording_input(&self) -> (&'static str, Value) {
-        match self {
-            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-            Self::Desktop { request, .. } => (
-                if matches!(
-                    request,
-                    platform_linux::input::native_desktop::NativeDesktopRequest::Window { .. }
-                ) {
-                    "linux_native_window"
-                } else {
-                    "linux_native_desktop"
-                },
-                request.recording_input(),
-            ),
-            #[cfg(target_os = "macos")]
-            Self::WindowCapture(prepared) => {
-                let geometry = prepared.geometry();
-                // FrozenWindowCapture's existing Serialize implementation has
-                // scalar capture configuration, never pixels. Select fields
-                // explicitly so future fields do not enter the recording.
-                let config = serde_json::to_value(prepared)
-                    .expect("frozen capture configuration contains serializable scalar metadata");
-                (
-                    "macos_native_capture",
-                    serde_json::json!({
-                        "geometry":{
-                            "pid":geometry.pid,"window_id":geometry.window_id,"layer":geometry.layer,
-                            "bounds":{
-                                "x":native_recording_f64(geometry.bounds.x),
-                                "y":native_recording_f64(geometry.bounds.y),
-                                "width":native_recording_f64(geometry.bounds.width),
-                                "height":native_recording_f64(geometry.bounds.height),
-                            },
-                            "native_scale":native_recording_f64(geometry.native_scale),
-                        },
-                        "requested_image_size":config["requested_image_size"],
-                        "output_dimensions":config["output_dimensions"],
-                        "encoding":config["encoding"],
-                    }),
-                )
-            }
-            #[cfg(target_os = "macos")]
-            Self::PageScroll(request) => {
-                use platform_macos::input::page_scroll::PageDirection;
-                let event = &request.event;
-                let direction = match event.direction {
-                    PageDirection::Up => "up",
-                    PageDirection::Down => "down",
-                    PageDirection::Left => "left",
-                    PageDirection::Right => "right",
-                };
-                (
-                    "macos_native_pages",
-                    serde_json::json!({
-                        "pid":event.pid,"window_id":event.window_id,
-                        "direction":direction,"pages":native_recording_f64(event.pages),
-                        "extent":native_recording_f64(event.extent),
-                        "native_window_pixels":[
-                            native_recording_f64(request.native_window_pixels[0]),
-                            native_recording_f64(request.native_window_pixels[1]),
-                        ],
-                        "native_window_pixels_unit":"window_local_physical_pixels",
-                        "screen_point":[
-                            native_recording_f64(event.screen_point.x),
-                            native_recording_f64(event.screen_point.y),
-                        ],
-                        "screen_point_unit":"global_logical_points",
-                        "window_bounds":[
-                            native_recording_f64(event.window_bounds.origin.x),
-                            native_recording_f64(event.window_bounds.origin.y),
-                            native_recording_f64(event.window_bounds.size.width),
-                            native_recording_f64(event.window_bounds.size.height),
-                        ],
-                        "window_uses_flipped_coordinates":event.window_uses_flipped_coordinates,
-                    }),
-                )
-            }
-            #[cfg(target_os = "macos")]
-            Self::Move(request) => (
-                "macos_native_move",
-                serde_json::json!({
-                    "pid":request.pid,"window_id":request.window_id,
-                    "native_window_pixels":[
-                        native_recording_f64(request.native_window_pixels[0]),
-                        native_recording_f64(request.native_window_pixels[1]),
-                    ],
-                    "native_window_pixels_unit":"window_local_physical_pixels",
-                    "screen_point":[
-                        native_recording_f64(request.screen_point.x),
-                        native_recording_f64(request.screen_point.y),
-                    ],
-                    "screen_point_unit":"global_logical_points",
-                    "window_bounds":[
-                        native_recording_f64(request.window_bounds.origin.x),
-                        native_recording_f64(request.window_bounds.origin.y),
-                        native_recording_f64(request.window_bounds.size.width),
-                        native_recording_f64(request.window_bounds.size.height),
-                    ],
-                    "window_uses_flipped_coordinates":request.window_uses_flipped_coordinates,
-                }),
-            ),
-            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-            Self::WindowInput(request) => (
-                "linux_native_window_input",
-                serde_json::json!({
-                    "tool":request.tool_name(),"arguments":request.arguments(),
-                    "point_unit":"window_local_physical_pixels",
-                }),
-            ),
-            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-            Self::ElementClick(request) => (
-                "linux_native_element_click",
-                serde_json::json!({
-                    "arguments":request.arguments(),
-                    "element_id_present":request.element_id.is_some(),
-                    "deadline_present":request.deadline.is_some(),
-                }),
-            ),
-            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-            Self::ElementScroll(request) => (
-                "linux_native_element_scroll",
-                serde_json::json!({
-                    "arguments":request.arguments(),
-                    "element_id_present":true,
-                    "deadline_present":request.deadline.is_some(),
-                }),
-            ),
-            #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-            Self::Observation { request, options } => (
-                "linux_native_observation",
-                serde_json::json!({
-                    "pid":request.pid,"window_id":request.window_id,
-                    "deadline_present":request.deadline.is_some(),
-                    "options":{
-                        "include_screenshot":options.include_screenshot,
-                        "max_image_dimension":options.max_image_dimension,
-                    },
-                }),
-            ),
-        }
-    }
-}
-
-struct SessionInvokeRequest {
-    name: *const u8,
-    name_len: usize,
-    arguments_json: *const u8,
-    arguments_len: usize,
-}
-
-struct SessionInvokeCompletion {
-    callback: Option<CuaDriverCompletionV1>,
-    context: *mut c_void,
-    out_operation: *mut *mut CuaDriverOperation,
-    out_error: *mut CuaDriverBuffer,
-}
-
-unsafe fn session_invoke_in_frame(
-    handle: *mut CuaDriverSessionHandle,
-    request: SessionInvokeRequest,
-    completion: SessionInvokeCompletion,
-    frame: crate::runtime::CoordinateFrame,
-    #[cfg(any(
-        target_os = "macos",
-        all(target_os = "linux", not(target_env = "musl"))
-    ))]
-    native_request: Option<NativeRequest>,
-    #[cfg(target_os = "windows")] windows_binding: Option<
-        Arc<cua_driver_core::windows_interruption::WindowsInputBinding>,
-    >,
-) -> CuaDriverStatus {
-    let SessionInvokeRequest {
-        name,
-        name_len,
-        arguments_json,
-        arguments_len,
-    } = request;
-    let SessionInvokeCompletion {
-        callback,
-        context,
-        out_operation,
-        out_error,
-    } = completion;
     with_ffi_guard(out_error, || {
         let session = required_session_handle(handle)?;
         let callback = callback.ok_or_else(|| {
@@ -1191,98 +1099,7 @@ unsafe fn session_invoke_in_frame(
         *out_operation = spawn_completion(
             executor,
             async move {
-                let invocation = session.invoke_in_frame(&name, arguments, frame);
-                #[cfg(target_os = "windows")]
-                let invocation = async move {
-                    match windows_binding {
-                        Some(binding) => {
-                            cua_driver_core::windows_interruption::with_windows_input_binding(
-                                binding, invocation,
-                            )
-                            .await
-                        }
-                        None => invocation.await,
-                    }
-                };
-                #[cfg(any(
-                    target_os = "macos",
-                    all(target_os = "linux", not(target_env = "musl"))
-                ))]
-                let result = match native_request {
-                    Some(request) => {
-                        let (profile, original_input) = request.recording_input();
-                        let invocation = async move {
-                            match request {
-                                #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-                                NativeRequest::Desktop { owner, request } => {
-                                    platform_linux::input::native_desktop::with_native_desktop(owner, request, invocation).await
-                                }
-                                #[cfg(target_os = "macos")]
-                                NativeRequest::WindowCapture(prepared) => {
-                                    platform_macos::capture::with_frozen_window_capture(
-                                        prepared, invocation,
-                                    )
-                                    .await
-                                }
-                                #[cfg(target_os = "macos")]
-                                NativeRequest::PageScroll(request) => {
-                                    platform_macos::input::page_scroll::with_native_page_scroll(
-                                        request, invocation,
-                                    )
-                                    .await
-                                }
-                                #[cfg(target_os = "macos")]
-                                NativeRequest::Move(request) => {
-                                    platform_macos::input::native_move::with_native_move(
-                                        request, invocation,
-                                    )
-                                    .await
-                                }
-                                #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-                                NativeRequest::WindowInput(request) => {
-                                    platform_linux::input::native_window::with_native_window_input(
-                                        request, invocation,
-                                    )
-                                    .await
-                                }
-                                #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-                                NativeRequest::ElementClick(request) => {
-                                    platform_linux::input::native_element::with_native_element_click(
-                                        request, invocation,
-                                    )
-                                    .await
-                                }
-                                #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-                                NativeRequest::ElementScroll(request) => {
-                                    platform_linux::input::native_element::with_native_element_scroll(
-                                        request, invocation,
-                                    )
-                                    .await
-                                }
-                                #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-                                NativeRequest::Observation { request, .. } => {
-                                    platform_linux::atspi::native_observation::with_native_observation(
-                                        request, invocation,
-                                    )
-                                    .await
-                                }
-                            }
-                        };
-                        cua_driver_core::recording::with_unreplayable_native_input(
-                            profile,
-                            original_input,
-                            invocation,
-                        )
-                        .await
-                    }
-                    None => invocation.await,
-                };
-                #[cfg(not(any(
-                    target_os = "macos",
-                    all(target_os = "linux", not(target_env = "musl"))
-                )))]
-                let result = invocation.await;
-                let result = result.ok_or_else(|| {
+                let result = session.invoke(&name, arguments).await.ok_or_else(|| {
                     AbiFailure::new(
                         CuaDriverStatus::Shutdown,
                         "the owning Cua Driver runtime has been shut down",
@@ -1323,14 +1140,11 @@ pub unsafe extern "C" fn cua_driver_shutdown_v1(
         })?;
         *out_operation = ptr::null_mut();
         let runtime = driver.runtime.clone();
-        let executor = abi_executor()?.handle().clone();
+        let executor = abi_executor_for_cleanup()?.handle().clone();
         *out_operation = spawn_completion(
             executor,
             async move {
-                runtime
-                    .shutdown()
-                    .await
-                    .map_err(|reason| AbiFailure::new(CuaDriverStatus::Internal, reason))?;
+                runtime.shutdown().await;
                 Ok("null".into())
             },
             callback,
@@ -1532,8 +1346,8 @@ impl Drop for OperationGuard {
 }
 
 /// Safe Rust owner for the versioned native handle. All public embedded SDK
-/// actions pass through the exported C ABI. Host-owned bindings are created
-/// by the in-process Rust host and cannot be minted by a public transport.
+/// operations pass through the exported C ABI even while the native core is
+/// statically linked into the same distribution.
 pub(crate) struct NativeAbiDriver {
     handle: Mutex<*mut ffi::Handle>,
     runtime_scope_key: String,
@@ -1611,6 +1425,9 @@ impl NativeAbiDriver {
     }
 
     pub(crate) fn create_for_host(options: RuntimeOptions) -> Result<Self, DriverError> {
+        require_physical_pixel_executor().map_err(|error| DriverError::Protocol {
+            reason: error.message,
+        })?;
         let runtime = DriverRuntime::create(options).map_err(map_runtime_create_error)?;
         let runtime_scope_key = runtime.runtime_scope_key();
         let handle = Box::into_raw(Box::new(CuaDriverHandle { runtime })).cast::<ffi::Handle>();
@@ -1715,61 +1532,6 @@ impl NativeAbiDriver {
         let json = self.read_json(ffi::list_tools_json, "list native tools")?;
         serde_json::from_str(&json).map_err(|error| DriverError::Protocol {
             reason: format!("invalid native tools JSON: {error}"),
-        })
-    }
-
-    pub(crate) fn create_host_session(
-        &self,
-        options: crate::HostSessionOptions,
-    ) -> Result<NativeAbiSession, DriverError> {
-        if options.public_session.trim().is_empty() {
-            return Err(DriverError::Configuration {
-                reason: "public_session must not be empty".into(),
-            });
-        }
-        let capability_manifest = options
-            .capability_manifest_path
-            .as_deref()
-            .map(|path| {
-                cua_driver_core::session_manifest::load_manifest(std::path::Path::new(path))
-                    .map(Arc::new)
-                    .map_err(|error| DriverError::Configuration {
-                        reason: error.to_string(),
-                    })
-            })
-            .transpose()?;
-        let handle = self
-            .handle
-            .lock()
-            .expect("native runtime handle lock poisoned");
-        // SAFETY: this owner allocated the handle as CuaDriverHandle. The guard
-        // and &self keep it alive through this synchronous binding creation.
-        let driver =
-            unsafe { required_handle((*handle).cast::<CuaDriverHandle>()) }.map_err(|error| {
-                DriverError::Configuration {
-                    reason: error.message,
-                }
-            })?;
-        let mode = match options.mode {
-            crate::SessionPermissionMode::Standard => PermissionMode::Standard,
-            crate::SessionPermissionMode::Bounded => PermissionMode::Bounded,
-            crate::SessionPermissionMode::Unrestricted => PermissionMode::Unrestricted,
-        };
-        let session = driver
-            .runtime
-            .create_host_session(cua_driver_core::session_authorization::HostSessionRequest {
-                public_session: options.public_session,
-                transport_session: format!("direct-{}", uuid::Uuid::new_v4()),
-                mode,
-                capability_manifest,
-            })
-            .map_err(|error| DriverError::Configuration {
-                reason: error.to_string(),
-            })?;
-        Ok(NativeAbiSession {
-            handle: Mutex::new(
-                Box::into_raw(Box::new(CuaDriverSessionHandle { session })).cast::<ffi::Session>(),
-            ),
         })
     }
 
@@ -1879,12 +1641,68 @@ impl NativeAbiDriver {
                     .clone()
             }
         };
-        let result = runtime
-            .invoke_from_trusted_adapter(name, arguments)
-            .await
-            .ok_or(DriverError::Shutdown)?;
-        serde_json::to_value(result).map_err(|error| DriverError::Protocol {
-            reason: format!("serialize {name} trusted-adapter result: {error}"),
+        // Elsewhere the caller's runtime is fine, and running there keeps the
+        // ABI executor's blocking-pool threads from outliving the host.
+        #[cfg(not(target_os = "windows"))]
+        {
+            let result = runtime
+                .invoke_from_trusted_adapter(name, arguments)
+                .await
+                .ok_or(DriverError::Shutdown)?;
+            serde_json::to_value(result).map_err(|error| DriverError::Protocol {
+                reason: format!("serialize {name} trusted-adapter result: {error}"),
+            })
+        }
+        // A trusted adapter's caller runs in the host's DPI context, so on
+        // Windows the call moves to the ABI executor's Per-Monitor V2 threads.
+        #[cfg(target_os = "windows")]
+        {
+            self.invoke_on_executor_from_trusted_adapter(runtime, name, arguments)
+                .await
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    async fn invoke_on_executor_from_trusted_adapter(
+        &self,
+        runtime: Arc<DriverRuntime>,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Value, DriverError> {
+        let (receiver, guard) = {
+            let (sender, receiver) = oneshot::channel();
+            let context = Box::into_raw(Box::new(CallbackContext { sender })).cast::<c_void>();
+            let operation = match start_invoke_completion(
+                runtime,
+                name.to_owned(),
+                arguments,
+                InvokeMode::TrustedAdapter,
+                rust_completion,
+                context,
+            ) {
+                Ok(operation) => operation,
+                Err(error) => {
+                    unsafe { drop(Box::from_raw(context.cast::<CallbackContext>())) };
+                    return Err(map_status(error.status, error.message, name));
+                }
+            };
+            (
+                receiver,
+                OperationGuard {
+                    operation: operation.cast::<ffi::Operation>(),
+                    completed: false,
+                },
+            )
+        };
+        let completed = receiver.await.map_err(|_| DriverError::Protocol {
+            reason: format!("{name} trusted-adapter completion callback was dropped"),
+        })?;
+        guard.complete();
+        if completed.status != CuaDriverStatus::Ok {
+            return Err(map_status(completed.status, completed.error, name));
+        }
+        serde_json::from_str(&completed.result).map_err(|error| DriverError::Protocol {
+            reason: format!("{name} returned invalid trusted-adapter JSON: {error}"),
         })
     }
 
@@ -1908,10 +1726,8 @@ impl NativeAbiDriver {
                     .clone()
             }
         };
-        runtime
-            .shutdown()
-            .await
-            .map_err(|reason| DriverError::Protocol { reason })
+        runtime.shutdown().await;
+        Ok(())
     }
 }
 
@@ -1926,340 +1742,12 @@ unsafe impl Send for NativeAbiSession {}
 unsafe impl Sync for NativeAbiSession {}
 
 impl NativeAbiSession {
-    #[cfg(target_os = "windows")]
-    fn windows_runtime_session(&self) -> Result<Arc<RuntimeSession>, DriverError> {
-        let handle = self.handle.lock().unwrap();
-        // SAFETY: same lock as close/invoke prevents destruction while cloning
-        // the exact immutable authorized session; no JSON can substitute it.
-        unsafe {
-            handle
-                .cast::<CuaDriverSessionHandle>()
-                .as_ref()
-                .ok_or(DriverError::Shutdown)
-                .map(|handle| handle.session.clone())
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(crate) fn create_windows_interruption(
-        &self,
-        turn: String,
-        sink: Arc<dyn cua_driver_core::windows_interruption::InterruptionSink>,
-    ) -> Result<Arc<cua_driver_core::windows_interruption::WindowsInputBinding>, DriverError> {
-        self.windows_runtime_session()?
-            .windows_interruption_binding(turn, sink)
-            .map_err(|reason| DriverError::Protocol { reason })
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(crate) async fn finish_windows_interruption(
-        &self,
-        turn: String,
-    ) -> Result<(), DriverError> {
-        self.windows_runtime_session()?
-            .finish_windows_interruption(turn)
-            .await
-            .map_err(|reason| DriverError::Protocol { reason })
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(crate) async fn release_windows_inputs(
-        &self,
-        binding: Arc<cua_driver_core::windows_interruption::WindowsInputBinding>,
-    ) -> Result<(), DriverError> {
-        self.windows_runtime_session()?
-            .release_windows_inputs(binding)
-            .await
-            .map_err(|reason| DriverError::Protocol { reason })
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(crate) async fn close_windows_monitor(
-        &self,
-        binding: Arc<cua_driver_core::windows_interruption::WindowsInputBinding>,
-    ) -> Result<(), DriverError> {
-        self.windows_runtime_session()?
-            .close_windows_monitor(binding)
-            .await
-            .map_err(|reason| DriverError::Protocol { reason })
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(crate) async fn invoke_with_windows_interruption(
-        &self,
-        name: &str,
-        arguments: Value,
-        frame: crate::runtime::CoordinateFrame,
-        binding: Arc<cua_driver_core::windows_interruption::WindowsInputBinding>,
-    ) -> Result<Value, DriverError> {
-        self.invoke_in_frame(name, arguments, frame, Some(binding))
-            .await
-    }
-
-    pub(crate) async fn audio_completion(
-        &self,
-    ) -> Result<cua_driver_core::audio::AudioCompletion, DriverError> {
-        let session = {
-            let handle = self.handle.lock().unwrap();
-            // SAFETY: this lock prevents close from destroying the handle
-            // until its immutable runtime binding has been cloned.
-            unsafe {
-                handle
-                    .cast::<CuaDriverSessionHandle>()
-                    .as_ref()
-                    .ok_or(DriverError::Shutdown)?
-                    .session
-                    .clone()
-            }
-        };
-        session
-            .audio_completion()
-            .await
-            .map_err(|reason| DriverError::Protocol { reason })
-    }
-
-    pub(crate) async fn discard_audio(&self) -> Result<(), DriverError> {
-        let session = {
-            // Retain the immutable binding while holding the same handle lock
-            // used by close/invoke. This trusted Rust-host path adds no model
-            // tool or generated-language/C-ABI operation.
-            let handle = self.handle.lock().unwrap();
-            unsafe {
-                handle
-                    .cast::<CuaDriverSessionHandle>()
-                    .as_ref()
-                    .ok_or(DriverError::Shutdown)?
-                    .session
-                    .clone()
-            }
-        };
-        session
-            .discard_audio()
-            .await
-            .map_err(|reason| DriverError::Protocol { reason })
-    }
-
-    pub(crate) async fn discard_audio_completion(
-        &self,
-        expected: cua_driver_core::audio::AudioCompletion,
-    ) -> Result<bool, DriverError> {
-        let session = {
-            let handle = self.handle.lock().unwrap();
-            // Same actual immutable session retained under its handle lock.
-            unsafe {
-                handle
-                    .cast::<CuaDriverSessionHandle>()
-                    .as_ref()
-                    .ok_or(DriverError::Shutdown)?
-                    .session
-                    .clone()
-            }
-        };
-        session
-            .discard_audio_completion(expected)
-            .await
-            .map_err(|reason| DriverError::Protocol { reason })
-    }
-
-    pub(crate) async fn discard_audio_output(
-        &self,
-        output: std::path::PathBuf,
-    ) -> Result<bool, DriverError> {
-        let session = {
-            let handle = self.handle.lock().unwrap();
-            unsafe {
-                handle
-                    .cast::<CuaDriverSessionHandle>()
-                    .as_ref()
-                    .ok_or(DriverError::Shutdown)?
-                    .session
-                    .clone()
-            }
-        };
-        session
-            .discard_audio_output(output)
-            .await
-            .map_err(|reason| DriverError::Protocol { reason })
-    }
-
     pub(crate) fn close(&self) {
         let mut handle = self.handle.lock().unwrap();
         unsafe { ffi::session_destroy(&mut *handle) };
     }
 
     pub(crate) async fn invoke(&self, name: &str, arguments: Value) -> Result<Value, DriverError> {
-        self.invoke_in_frame(
-            name,
-            arguments,
-            crate::runtime::CoordinateFrame::Screenshot,
-            #[cfg(any(
-                target_os = "macos",
-                all(target_os = "linux", not(target_env = "musl"))
-            ))]
-            None,
-            #[cfg(target_os = "windows")]
-            None,
-        )
-        .await
-    }
-
-    pub(crate) async fn invoke_with_native_window_pixels(
-        &self,
-        name: &str,
-        arguments: Value,
-    ) -> Result<Value, DriverError> {
-        self.invoke_in_frame(
-            name,
-            arguments,
-            crate::runtime::CoordinateFrame::NativeWindow,
-            #[cfg(any(
-                target_os = "macos",
-                all(target_os = "linux", not(target_env = "musl"))
-            ))]
-            None,
-            #[cfg(target_os = "windows")]
-            None,
-        )
-        .await
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) async fn invoke_prepared_window_capture(
-        &self,
-        arguments: Value,
-        prepared: platform_macos::capture::FrozenWindowCapture,
-    ) -> Result<Value, DriverError> {
-        self.invoke_in_frame(
-            "get_window_state",
-            arguments,
-            crate::runtime::CoordinateFrame::Screenshot,
-            Some(NativeRequest::WindowCapture(prepared)),
-        )
-        .await
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) async fn invoke_native_page_scroll(
-        &self,
-        arguments: Value,
-        request: platform_macos::input::page_scroll::NativePageScrollRequest,
-    ) -> Result<Value, DriverError> {
-        self.invoke_in_frame(
-            "scroll",
-            arguments,
-            crate::runtime::CoordinateFrame::NativeWindow,
-            Some(NativeRequest::PageScroll(request)),
-        )
-        .await
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) async fn invoke_native_move(
-        &self,
-        arguments: Value,
-        request: platform_macos::input::native_move::NativeMoveRequest,
-    ) -> Result<Value, DriverError> {
-        self.invoke_in_frame(
-            "move_cursor",
-            arguments,
-            crate::runtime::CoordinateFrame::NativeWindow,
-            Some(NativeRequest::Move(request)),
-        )
-        .await
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    pub(crate) async fn invoke_native_window_observation(
-        &self,
-        arguments: Value,
-        request: platform_linux::atspi::native_observation::NativeObservationRequest,
-        options: crate::NativeObservationOptions,
-    ) -> Result<Value, DriverError> {
-        if arguments != crate::native_observation_arguments(&request, options) {
-            return Err(DriverError::Protocol {
-                reason: "native Linux observation data does not match its canonical request".into(),
-            });
-        }
-        self.invoke_in_frame(
-            "get_window_state",
-            arguments,
-            crate::runtime::CoordinateFrame::Screenshot,
-            Some(NativeRequest::Observation { request, options }),
-        )
-        .await
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    pub(crate) async fn invoke_native_window_input(
-        &self,
-        arguments: Value,
-        request: platform_linux::input::native_window::NativeWindowInputRequest,
-    ) -> Result<Value, DriverError> {
-        self.invoke_in_frame(
-            request.tool_name(),
-            arguments,
-            crate::runtime::CoordinateFrame::NativeWindow,
-            Some(NativeRequest::WindowInput(request)),
-        )
-        .await
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    pub(crate) async fn invoke_native_element_click(
-        &self,
-        arguments: Value,
-        request: platform_linux::input::native_element::NativeElementClickRequest,
-    ) -> Result<Value, DriverError> {
-        if arguments != request.arguments() {
-            return Err(DriverError::Protocol {
-                reason: "native Linux element click data does not match its canonical request"
-                    .into(),
-            });
-        }
-        self.invoke_in_frame(
-            "click",
-            arguments,
-            crate::runtime::CoordinateFrame::NativeWindow,
-            Some(NativeRequest::ElementClick(request)),
-        )
-        .await
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    pub(crate) async fn invoke_native_element_scroll(
-        &self,
-        arguments: Value,
-        request: platform_linux::input::native_element::NativeElementScrollRequest,
-    ) -> Result<Value, DriverError> {
-        if arguments != request.arguments() {
-            return Err(DriverError::Protocol {
-                reason: "native Linux element scroll data does not match its canonical request"
-                    .into(),
-            });
-        }
-        self.invoke_in_frame(
-            "scroll",
-            arguments,
-            crate::runtime::CoordinateFrame::NativeWindow,
-            Some(NativeRequest::ElementScroll(request)),
-        )
-        .await
-    }
-
-    async fn invoke_in_frame(
-        &self,
-        name: &str,
-        arguments: Value,
-        frame: crate::runtime::CoordinateFrame,
-        #[cfg(any(
-            target_os = "macos",
-            all(target_os = "linux", not(target_env = "musl"))
-        ))]
-        native_request: Option<NativeRequest>,
-        #[cfg(target_os = "windows")] windows_binding: Option<
-            Arc<cua_driver_core::windows_interruption::WindowsInputBinding>,
-        >,
-    ) -> Result<Value, DriverError> {
         let arguments = serde_json::to_vec(&arguments).map_err(|error| DriverError::Protocol {
             reason: format!("serialize {name} session ABI arguments: {error}"),
         })?;
@@ -2277,54 +1765,18 @@ impl NativeAbiSession {
             let context = Box::into_raw(Box::new(CallbackContext { sender })).cast::<c_void>();
             let mut operation = ptr::null_mut();
             let mut error = CuaDriverBuffer::empty();
-            let public_entry = frame == crate::runtime::CoordinateFrame::Screenshot;
-            #[cfg(any(
-                target_os = "macos",
-                all(target_os = "linux", not(target_env = "musl"))
-            ))]
-            let public_entry = public_entry && native_request.is_none();
-            #[cfg(target_os = "windows")]
-            let public_entry = public_entry && windows_binding.is_none();
             let status = unsafe {
-                if public_entry {
-                    ffi::session_invoke(
-                        *handle,
-                        name.as_ptr(),
-                        name.len(),
-                        arguments.as_ptr(),
-                        arguments.len(),
-                        Some(rust_completion),
-                        context,
-                        &mut operation,
-                        &mut error,
-                    )
-                } else {
-                    session_invoke_in_frame(
-                        (*handle).cast(),
-                        SessionInvokeRequest {
-                            name: name.as_ptr(),
-                            name_len: name.len(),
-                            arguments_json: arguments.as_ptr(),
-                            arguments_len: arguments.len(),
-                        },
-                        SessionInvokeCompletion {
-                            callback: Some(rust_completion),
-                            context,
-                            // The private entry allocates the same opaque operation
-                            // retained and released by the unchanged OperationGuard.
-                            out_operation: (&mut operation as *mut *mut ffi::Operation).cast(),
-                            out_error: &mut error,
-                        },
-                        frame,
-                        #[cfg(any(
-                            target_os = "macos",
-                            all(target_os = "linux", not(target_env = "musl"))
-                        ))]
-                        native_request,
-                        #[cfg(target_os = "windows")]
-                        windows_binding,
-                    )
-                }
+                ffi::session_invoke(
+                    *handle,
+                    name.as_ptr(),
+                    name.len(),
+                    arguments.as_ptr(),
+                    arguments.len(),
+                    Some(rust_completion),
+                    context,
+                    &mut operation,
+                    &mut error,
+                )
             };
             if status != CuaDriverStatus::Ok {
                 unsafe { drop(Box::from_raw(context.cast::<CallbackContext>())) };
@@ -2410,309 +1862,10 @@ fn map_runtime_create_error(error: RuntimeCreateError) -> DriverError {
     }
 }
 
-#[cfg(all(target_os = "linux", not(target_env = "musl")))]
-impl NativeAbiSession {
-    pub(crate) async fn invoke_native_desktop(
-        &self,
-        arguments: Value,
-        owner: Arc<platform_linux::input::native_desktop::NativeDesktop>,
-        request: platform_linux::input::native_desktop::NativeDesktopRequest,
-    ) -> Result<Value, DriverError> {
-        if arguments != request.arguments() {
-            return Err(DriverError::Protocol {
-                reason: "native desktop arguments changed".into(),
-            });
-        }
-        let frame = if matches!(
-            request,
-            platform_linux::input::native_desktop::NativeDesktopRequest::Window { .. }
-        ) {
-            crate::runtime::CoordinateFrame::NativeWindow
-        } else {
-            crate::runtime::CoordinateFrame::Screenshot
-        };
-        self.invoke_in_frame(
-            request.tool_name(),
-            arguments,
-            frame,
-            Some(NativeRequest::Desktop { owner, request }),
-        )
-        .await
-    }
-}
-
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use std::time::Duration;
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    #[test]
-    fn native_observation_recording_keeps_only_scalar_read_configuration() {
-        for deadline in [None, Some(std::time::Instant::now())] {
-            let request = platform_linux::atspi::native_observation::NativeObservationRequest {
-                pid: 123,
-                window_id: 456,
-                deadline,
-            };
-            let options = crate::NativeObservationOptions {
-                include_screenshot: true,
-                max_image_dimension: Some(0),
-            };
-            let (profile, recorded) =
-                NativeRequest::Observation { request, options }.recording_input();
-            assert_eq!(profile, "linux_native_observation");
-            assert_eq!(
-                recorded,
-                serde_json::json!({
-                    "pid":123,"window_id":456,
-                    "deadline_present":deadline.is_some(),
-                    "options":{"include_screenshot":true,"max_image_dimension":0},
-                })
-            );
-        }
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    #[test]
-    fn native_element_recording_keeps_scalar_configuration_without_selector_or_instant() {
-        use platform_linux::input::native_element::NativeElementClickRequest;
-        use platform_linux::input::native_window::NativeClickButton;
-        let request = NativeElementClickRequest {
-            pid: 123,
-            window_id: 456,
-            element_id: Some(":1.0:/org/a11y/atspi/accessible/5".into()),
-            button: NativeClickButton::Right,
-            count: 1,
-            deadline: Some(std::time::Instant::now()),
-        };
-        let expected = serde_json::json!({
-            "arguments":request.arguments(),"element_id_present":true,"deadline_present":true,
-        });
-        let (profile, metadata) = NativeRequest::ElementClick(request).recording_input();
-        assert_eq!(profile, "linux_native_element_click");
-        assert_eq!(metadata, expected);
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    #[test]
-    fn native_element_scroll_recording_keeps_scalar_configuration_without_selector_or_instant() {
-        use platform_linux::input::native_element::NativeElementScrollRequest;
-        use platform_linux::input::native_window::NativeScrollDirection;
-
-        for (element_id, deadline) in [
-            (String::new(), None),
-            (
-                ":1.0:/org/a11y/atspi/accessible/5".into(),
-                Some(std::time::Instant::now()),
-            ),
-        ] {
-            let request = NativeElementScrollRequest {
-                pid: 123,
-                window_id: 456,
-                element_id,
-                direction: NativeScrollDirection::Down,
-                pixels: u16::MAX,
-                deadline,
-            };
-            let expected = serde_json::json!({
-                "arguments":{
-                    "pid":123,"window_id":456,"scope":"window",
-                    "direction":"down","pixels":u16::MAX,"delivery_mode":"background",
-                },
-                "element_id_present":true,"deadline_present":deadline.is_some(),
-            });
-            let (profile, metadata) = NativeRequest::ElementScroll(request).recording_input();
-            assert_eq!(profile, "linux_native_element_scroll");
-            assert_eq!(metadata, expected);
-        }
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    #[test]
-    fn native_window_recording_keeps_exact_input_without_a_replay_projection() {
-        use platform_linux::input::native_window::{
-            NativeClickButton, NativeScrollDirection, NativeWindowInput, NativeWindowInputRequest,
-        };
-        let inputs = [
-            NativeWindowInput::Click {
-                point: [i16::MIN, i16::MAX],
-                button: NativeClickButton::Right,
-                count: 0,
-            },
-            NativeWindowInput::Click {
-                point: [37, 41],
-                button: NativeClickButton::Left,
-                count: u32::MAX,
-            },
-            NativeWindowInput::Scroll {
-                x: None,
-                y: Some(41),
-                direction: NativeScrollDirection::Down,
-                pixels: 150,
-            },
-        ];
-        for input in inputs {
-            let request = NativeWindowInputRequest {
-                pid: 123,
-                window_id: 456,
-                input,
-            };
-            let (profile, original_input) = NativeRequest::WindowInput(request).recording_input();
-            assert_eq!(profile, "linux_native_window_input");
-            assert_eq!(
-                original_input,
-                serde_json::json!({
-                    "tool":request.tool_name(),"arguments":request.arguments(),
-                    "point_unit":"window_local_physical_pixels",
-                })
-            );
-            let encoded = serde_json::to_string(&original_input).unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&encoded).unwrap(),
-                original_input
-            );
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn native_recording_floats_keep_exact_invalid_bits_instead_of_null() {
-        for value in [0.12345678901234569, -0.0] {
-            assert_eq!(
-                native_recording_f64(value).as_f64().unwrap().to_bits(),
-                value.to_bits()
-            );
-        }
-        for bits in [
-            0x7ff8_0000_0000_0042,
-            f64::INFINITY.to_bits(),
-            f64::NEG_INFINITY.to_bits(),
-        ] {
-            let recorded = native_recording_f64(f64::from_bits(bits));
-            assert_eq!(
-                recorded,
-                serde_json::json!({"non_finite_bits":format!("0x{bits:016x}")})
-            );
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn native_macos_recording_keeps_the_event_recipe_and_distinct_point_frames() {
-        use platform_macos::input::{
-            native_move::NativeMoveRequest,
-            page_scroll::{NativePageScrollRequest, PageDirection, PageScrollRequest},
-        };
-
-        let mut movement = NativeMoveRequest {
-            pid: 123,
-            window_id: 456,
-            screen_point: Default::default(),
-            window_bounds: Default::default(),
-            window_uses_flipped_coordinates: true,
-            native_window_pixels: [37.5, 25.0],
-        };
-        movement.screen_point.x = -1.25;
-        movement.screen_point.y = 42.5;
-        movement.window_bounds.size.width = 640.0;
-        let (profile, recorded) = NativeRequest::Move(movement).recording_input();
-        assert_eq!(profile, "macos_native_move");
-        assert_eq!(
-            recorded["native_window_pixels"],
-            serde_json::json!([37.5, 25.0])
-        );
-        assert_eq!(recorded["screen_point"], serde_json::json!([-1.25, 42.5]));
-        assert_eq!(
-            recorded["window_bounds"],
-            serde_json::json!([0.0, 0.0, 640.0, 0.0])
-        );
-        assert_eq!(recorded["window_uses_flipped_coordinates"], true);
-
-        let (profile, recorded) = NativeRequest::PageScroll(NativePageScrollRequest {
-            event: PageScrollRequest {
-                pid: 123,
-                window_id: 456,
-                screen_point: movement.screen_point,
-                window_bounds: movement.window_bounds,
-                window_uses_flipped_coordinates: true,
-                direction: PageDirection::Left,
-                pages: 51.25,
-                extent: 400.125,
-            },
-            native_window_pixels: movement.native_window_pixels,
-        })
-        .recording_input();
-        assert_eq!(profile, "macos_native_pages");
-        assert_eq!(recorded["direction"], "left");
-        assert_eq!(recorded["pages"], 51.25);
-        assert_eq!(recorded["extent"], 400.125);
-        assert_eq!(recorded["screen_point"], serde_json::json!([-1.25, 42.5]));
-        assert_eq!(
-            recorded["native_window_pixels"],
-            serde_json::json!([37.5, 25.0])
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn prepared_capture_recording_contains_only_existing_scalar_configuration() {
-        let prepared = platform_macos::capture::FrozenWindowCapture::source_defaults(
-            platform_macos::geometry::NativeWindowGeometry {
-                pid: 123,
-                window_id: 456,
-                layer: 0,
-                bounds: platform_macos::windows::WindowBounds {
-                    x: f64::from_bits(0x7ff8_0000_0000_0042),
-                    y: 42.5,
-                    width: 640.0,
-                    height: 480.0,
-                },
-                native_scale: 2.0,
-            },
-            [320.0, 240.0],
-        )
-        .unwrap();
-        let (profile, recorded) = NativeRequest::WindowCapture(prepared).recording_input();
-        assert_eq!(profile, "macos_native_capture");
-        let keys: std::collections::BTreeSet<_> = recorded
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        let expected: std::collections::BTreeSet<_> = [
-            "geometry",
-            "requested_image_size",
-            "output_dimensions",
-            "encoding",
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(keys, expected);
-        assert_eq!(
-            recorded["geometry"]["bounds"]["x"],
-            serde_json::json!({"non_finite_bits":"0x7ff8000000000042"})
-        );
-        assert_eq!(
-            recorded["requested_image_size"],
-            serde_json::json!([320.0, 240.0])
-        );
-        assert_eq!(recorded["output_dimensions"], serde_json::json!([320, 240]));
-        assert_eq!(
-            recorded["encoding"],
-            serde_json::json!({"kind":"jpeg","quality":0.8})
-        );
-    }
-
-    pub(crate) fn own_runtime_session(session: Arc<RuntimeSession>) -> NativeAbiSession {
-        // Reuse a real fixture's immutable authorization binding. Only handle
-        // allocation belongs to this test fixture; invocation still enters the
-        // production JSON ABI, operation guard, and canonical runtime dispatch.
-        NativeAbiSession {
-            handle: Mutex::new(Box::into_raw(Box::new(CuaDriverSessionHandle { session })).cast()),
-        }
-    }
 
     #[test]
     fn abi_layout_and_status_values_are_stable() {
@@ -2724,6 +1877,46 @@ pub(crate) mod tests {
         assert!(cua_driver_abi_is_compatible_v1(1, 1));
         assert!(!cua_driver_abi_is_compatible_v1(1, 2));
         assert!(!cua_driver_abi_is_compatible_v1(2, 0));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn abi_executor_threads_use_per_monitor_v2_including_late_workers() {
+        use platform_windows::dpi::{current_thread_uses_per_monitor_v2, owned_thread};
+
+        let executor = abi_executor().unwrap();
+        // Hold a blocking worker so the next blocking task needs a thread the
+        // pool creates after startup.
+        let (occupied, ready) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let held = executor.runtime.spawn_blocking(move || {
+            occupied.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (worker, blocking, child) = executor.runtime.block_on(async {
+            let worker = executor
+                .runtime
+                .spawn(async { current_thread_uses_per_monitor_v2() })
+                .await
+                .unwrap();
+            let (blocking, child) = tokio::task::spawn_blocking(|| {
+                let child = std::thread::spawn(owned_thread(current_thread_uses_per_monitor_v2))
+                    .join()
+                    .unwrap();
+                (current_thread_uses_per_monitor_v2(), child)
+            })
+            .await
+            .unwrap();
+            (worker, blocking, child)
+        });
+        let _ = release.send(());
+        executor.runtime.block_on(held).unwrap();
+
+        assert!(worker);
+        assert!(blocking);
+        assert_eq!(child, Ok(true));
+        executor.check_ready().unwrap();
     }
 
     #[test]
@@ -2848,5 +2041,91 @@ pub(crate) mod tests {
             cua_driver_operation_release_v1(&mut operation);
         }
         assert!(operation.is_null());
+    }
+
+    #[tokio::test]
+    async fn observation_is_carried_to_only_the_watched_native_operation() {
+        use cua_driver_core::step_pacing::{self, StepPacing};
+        use cua_driver_core::window_observation::with_observer;
+        let dispatch = |expected| async move {
+            let (sender, receiver) = oneshot::channel();
+            let context = Box::into_raw(Box::new(CallbackContext { sender })).cast::<c_void>();
+            let mut operation = spawn_completion(
+                abi_executor().unwrap().handle().clone(),
+                step_pacing::scope(StepPacing::Single, async move {
+                    Ok((step_pacing::current() == expected).to_string())
+                }),
+                rust_completion,
+                context,
+            )
+            .unwrap();
+            let completed = receiver.await.unwrap();
+            unsafe { cua_driver_operation_release_v1(&mut operation) };
+            assert_eq!(completed.status, CuaDriverStatus::Ok);
+            assert_eq!(completed.result, "true");
+        };
+        tokio::join!(
+            with_observer(dispatch(StepPacing::Batched)),
+            dispatch(StepPacing::Single)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn native_executor_keeps_a_planned_click_local_to_one_operation() {
+        use platform_windows::input::mouse::ClickAnchor;
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+
+        // A hidden, test-owned window supplies the opaque identity. Neither
+        // operation performs an input action or queries the user's desktop.
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                50,
+                50,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let bounds = cua_driver_contract::WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 50.0,
+            height: 50.0,
+        };
+        let anchor =
+            ClickAnchor::bind(std::process::id(), window.0 as u64, &bounds, 50, [5, 5]).unwrap();
+        unsafe { DestroyWindow(window) }.unwrap();
+
+        let dispatch = |expected| async move {
+            let (sender, receiver) = oneshot::channel();
+            let context = Box::into_raw(Box::new(CallbackContext { sender })).cast::<c_void>();
+            let mut operation = spawn_completion(
+                abi_executor().unwrap().handle().clone(),
+                async move { Ok((ClickAnchor::current() == expected).to_string()) },
+                rust_completion,
+                context,
+            )
+            .unwrap();
+            let completed = receiver.await.unwrap();
+            unsafe { cua_driver_operation_release_v1(&mut operation) };
+            assert_eq!(completed.status, CuaDriverStatus::Ok);
+            assert_eq!(completed.result, "true");
+        };
+        tokio::join!(
+            ClickAnchor::scope(Some(anchor), dispatch(Some(anchor))),
+            dispatch(None)
+        );
     }
 }

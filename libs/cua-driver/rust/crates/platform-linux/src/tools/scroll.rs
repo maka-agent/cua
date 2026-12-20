@@ -11,17 +11,18 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use crate::routes::LinuxPointer as _;
+
 use super::impl_::{
-    checked_element_local_coords, coordinate_frame_schema, desktop_frame_requested,
-    desktop_frame_unmapped, desktop_input_space, desktop_to_window_local,
-    explicit_keyboard_cursor_target, foreground_budget, foreground_hyprland_refusal,
-    hyprland_foreground, hyprland_input_result, input_error_result, invalid_pointer_arguments,
-    is_webkitgtk_embedder, isolated_hyprland_background, isolated_hyprland_refusal,
-    isolated_hyprland_result, isolated_hyprland_task_error, keyboard_window_center,
-    named_session_cursor_key, native_scroll, native_window, pixel_scroll::PixelScroll,
-    prove_token_element, resolve_cursor_key, resolve_element_local_coords,
-    reveal_pointer_action_for, screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
-    stale_observed_element, synthetic_pointer_is_dropped, unavailable_chromium_background,
+    coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
+    desktop_to_window_local, explicit_keyboard_cursor_target, foreground_budget,
+    foreground_hyprland_refusal, hyprland_foreground, hyprland_input_result, input_error_result,
+    invalid_pointer_arguments, is_webkitgtk_embedder, isolated_hyprland_background,
+    isolated_hyprland_refusal, isolated_hyprland_result, isolated_hyprland_task_error,
+    keyboard_window_center, named_session_cursor_key, prove_token_element, resolve_cursor_key,
+    resolve_element_local_coords, reveal_pointer_action_for, screenshot_scale,
+    spawn_blocking_bounded, spawn_isolated_hyprland, stale_observed_element,
+    synthetic_pointer_is_dropped, unavailable_chromium_background,
     unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_background, window_local_to_screen, window_screen_center, ToolState,
 };
@@ -157,39 +158,6 @@ pub struct ScrollTool {
     pub(crate) state: Arc<ToolState>,
 }
 
-fn native_wheel_result(detents: usize, desktop: bool) -> ToolResult {
-    use cua_driver_core::action_record::{
-        ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
-    };
-    let text = format!("Dispatched {detents} native X11 wheel detents; effect remains unverified.");
-    let record = ActionExecutionRecord::builder(
-        ActionEffect::Unverifiable,
-        if desktop {
-            ActionTransport::LinuxXTest
-        } else {
-            ActionTransport::LinuxXSendEvent
-        },
-        if desktop {
-            RequestedDelivery::Foreground
-        } else {
-            RequestedDelivery::Background
-        },
-    )
-    .actual_delivery(if desktop {
-        ActualDelivery::Foreground
-    } else {
-        ActualDelivery::Background
-    })
-    .delivered_count(detents as u32)
-    .detail(text.clone())
-    .build()
-    .expect("completed native wheel dispatch has known transport and count");
-    let public = serde_json::to_value(record.public_result().unwrap()).unwrap();
-    ToolResult::text(text)
-        .with_structured(public)
-        .with_action_record(record)
-}
-
 fn atspi_scroll_result(progress: crate::atspi::ScrollProgress, foreground: bool) -> ToolResult {
     use cua_driver_core::action_record::{
         ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
@@ -224,11 +192,7 @@ fn atspi_scroll_result(progress: crate::atspi::ScrollProgress, foreground: bool)
             progress.acknowledged
         )
     } else {
-        format!(
-            "AT-SPI scroll stopped after {} acknowledged action(s): {}. Refresh state before another action.",
-            progress.acknowledged,
-            progress.detail.as_deref().unwrap_or("unknown outcome")
-        )
+        format!("AT-SPI scroll stopped after {} acknowledged action(s): {}. Refresh state before another action.", progress.acknowledged, progress.detail.as_deref().unwrap_or("unknown outcome"))
     };
     let record = record
         .detail(text.clone())
@@ -296,12 +260,11 @@ impl Tool for ScrollTool {
                     "direction":{"type":"string","enum":["up","down","left","right"],"description":"Scroll direction."},
                     "by":{"type":"string","enum":["line","page"],"description":"Scroll granularity. Default: line."},
                     "amount":{"type":"integer","minimum":1,"maximum":50,"description":"Number of scroll steps. Default: 3."},
-                    "pixels":{"type":"integer","minimum":1,"maximum":65535,"description":"Linux X11 native pixel distance; exclusive with by and amount. Converts to max(roundf(pixels/100),1) wheel detents."},
                     "window_id":{"type":"integer","description":"Window id from list_windows. Required with x/y; optional with element_token (the token carries it)."},
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
                     "x":{"type":"number","description":"Window-local screenshot-pixel X of the scroll target. Pass with y and without element_token."},
                     "y":{"type":"number","description":"Window-local screenshot-pixel Y of the scroll target. Pass with x and without element_token."},
-                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with x,y and no pid/window_id for get_desktop_state screen coordinates. Default \"window\"."},
+                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with x,y and no pid/window_id for get_desktop_state screen coordinates; it always uses the real pointer, so it refuses an explicit delivery_mode \"background\" (omit delivery_mode or pass \"foreground\"). Default \"window\"."},
                     "coordinate_frame": coordinate_frame_schema(),
                     "delivery_mode": crate::input::delivery::delivery_mode_schema()
                 },"additionalProperties":false
@@ -311,28 +274,7 @@ impl Tool for ScrollTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        if let Some(request) = crate::input::native_element::take_native_element_scroll() {
-            return native_scroll::invoke(args, request).await;
-        }
-        if let Some(request) = crate::input::native_window::take_native_window_input() {
-            return native_window::invoke("scroll", args, request).await;
-        }
         let cursor_id = resolve_cursor_key(&args);
-        let pixels = match PixelScroll::from_arguments(&args) {
-            Ok(pixels) => pixels,
-            Err(error) => return error,
-        };
-        let amount = match pixels {
-            Some(pixels) => pixels.detents,
-            None => match cua_driver_core::tool_args::parse_scroll_amount(&args) {
-                Ok(amount) => amount,
-                Err(error) => return error,
-            },
-        };
-        if pixels.is_some() && crate::wayland::is_wayland() {
-            return ToolResult::error("native pixel scroll requires an X11 desktop")
-                .with_structured(json!({"code":"pixel_scroll_unavailable","effect":"none"}));
-        }
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()
             && args.get("window_id").is_none()
@@ -345,6 +287,7 @@ impl Tool for ScrollTool {
             let (x, y) = (input.x, input.y);
             let x = x.round() as i32;
             let y = y.round() as i32;
+            let amount = input.amount.unwrap_or(3).clamp(1, 50) as usize;
             let ticks = wheel_ticks(
                 amount,
                 input.by.unwrap_or(cua_driver_contract::ScrollBy::Line),
@@ -372,24 +315,25 @@ impl Tool for ScrollTool {
                 "desktop scroll",
                 foreground_budget(ticks as usize),
                 move || {
-                    if wayland {
-                        crate::wayland::scroll_desktop(&space, x, y, &direction, ticks)
-                    } else {
-                        crate::input::send_scroll_xtest_desktop(x, y, &direction, amount)
-                    }
+                    crate::routes::routes().scroll_desktop(
+                        &space,
+                        (x, y),
+                        &direction,
+                        ticks,
+                        amount,
+                    )
                 },
             )
             .await;
             return match result {
-                Ok(Ok(())) if pixels.is_some() => native_wheel_result(amount, true),
                 Ok(Ok(())) => ToolResult::text(format!("Scrolled desktop {display} × {amount}."))
                     .with_structured(
                         json!({"scope":"desktop","path":path,"effect":"unverifiable"}),
                     ),
-                Ok(Err(error)) => input_error_result(error),
-                Err(error) if pixels.is_some() => input_error_result(
-                    crate::input::WheelDispatchError::worker_failed(true, error.into()).into(),
-                ),
+                Ok(Err(error)) if crate::input::foreground::error_code(&error).is_some() => {
+                    input_error_result(error)
+                }
+                Ok(Err(error)) => ToolResult::error(error.to_string()),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
         }
@@ -401,6 +345,7 @@ impl Tool for ScrollTool {
             Ok(v) => v,
             Err(e) => return e,
         };
+        let amount = args.u64_or("amount", 3).clamp(1, 50) as usize;
         let by = match serde_json::from_value::<cua_driver_contract::ScrollBy>(
             args.get("by").cloned().unwrap_or(json!("line")),
         ) {
@@ -416,7 +361,7 @@ impl Tool for ScrollTool {
             Err(e) => return e,
         };
         let token = match prove_token_element(pid, &resolved, "scroll").await {
-            Ok(token) => token.map(crate::atspi::TokenElement::without_index_fallback),
+            Ok(token) => token,
             Err(refusal) => return refusal,
         };
         let xid_opt: Option<u64> = match &resolved {
@@ -470,7 +415,7 @@ impl Tool for ScrollTool {
                     None => {
                         return ToolResult::error(format!(
                             "No windows found for pid {pid}. Provide window_id."
-                        ));
+                        ))
                     }
                 }
             }
@@ -542,62 +487,6 @@ impl Tool for ScrollTool {
             }
         }
 
-        if pixels.is_some() {
-            let point = match token {
-                Some(mut element) => {
-                    let idx = element.index;
-                    let located = tokio::task::spawn_blocking(move || {
-                        element.observed.bounds =
-                            Some(crate::atspi::native::observed_element_bounds(
-                                pid,
-                                xid,
-                                &element.observed.identity,
-                            )?);
-                        checked_element_local_coords(pid, &element, Some(xid))
-                    })
-                    .await;
-                    match located {
-                        Ok(Ok((_, x, y))) => (x, y),
-                        Ok(Err(error)) => {
-                            return stale_observed_element("scroll", idx, &error)
-                                .unwrap_or_else(|| input_error_result(error));
-                        }
-                        Err(error) => {
-                            return ToolResult::error(format!(
-                                "scroll bounds task failed: {error}"
-                            ));
-                        }
-                    }
-                }
-                None => match pixel_target {
-                    Some(point) => point,
-                    None => {
-                        return invalid_pointer_arguments(
-                            "scroll",
-                            "pixel scrolling requires coordinates or element_token",
-                        );
-                    }
-                },
-            };
-            let result = tokio::task::spawn_blocking(move || {
-                crate::input::send_scroll_window(
-                    xid,
-                    point.0.round() as i32,
-                    point.1.round() as i32,
-                    &direction,
-                    amount,
-                )
-            })
-            .await;
-            return match result {
-                Ok(Ok(())) => native_wheel_result(amount, false),
-                Ok(Err(error)) => input_error_result(error),
-                Err(error) => input_error_result(
-                    crate::input::WheelDispatchError::worker_failed(false, error.into()).into(),
-                ),
-            };
-        }
-
         if !isolated_background {
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                 return refusal;
@@ -624,7 +513,7 @@ impl Tool for ScrollTool {
                 }
                 match ax_result {
                     Ok(Ok(progress)) => {
-                        return atspi_scroll_result(progress, delivery.is_foreground());
+                        return atspi_scroll_result(progress, delivery.is_foreground())
                     }
                     Err(error) => {
                         return atspi_scroll_result(
@@ -634,7 +523,7 @@ impl Tool for ScrollTool {
                                 detail: Some(error.to_string()),
                             },
                             delivery.is_foreground(),
-                        );
+                        )
                     }
                     Ok(Err(_)) => {}
                 }
@@ -656,7 +545,7 @@ impl Tool for ScrollTool {
                     _ => {
                         return foreground_hyprland_refusal(
                             "could not resolve exact element coordinates",
-                        );
+                        )
                     }
                 }
             } else {
@@ -751,12 +640,12 @@ impl Tool for ScrollTool {
                         Ok(Err(error)) => {
                             return ToolResult::error(format!(
                                 "Could not resolve scroll element [{idx}] coordinates: {error}"
-                            ));
+                            ))
                         }
                         Err(error) => {
                             return ToolResult::error(format!(
                                 "Scroll element coordinate task failed: {error}"
-                            ));
+                            ))
                         }
                     }
                 }
@@ -825,12 +714,12 @@ impl Tool for ScrollTool {
                     Ok(Err(e)) => {
                         return ToolResult::error(format!(
                             "Could not resolve scroll element [{idx}] coordinates: {e}"
-                        ));
+                        ))
                     }
                     Err(e) => {
                         return ToolResult::error(format!(
                             "Scroll element coordinate task failed: {e}"
-                        ));
+                        ))
                     }
                 }
             }

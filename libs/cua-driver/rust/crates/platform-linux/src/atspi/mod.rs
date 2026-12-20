@@ -16,8 +16,6 @@ use self::snapshot as cache;
 use anyhow::Result;
 
 pub mod native;
-pub mod native_ax;
-pub mod native_observation;
 pub mod snapshot;
 pub use native::ensure_listener_active;
 pub use native::InputMayHaveLanded;
@@ -110,8 +108,6 @@ pub struct AtspiNode {
 pub struct AtspiTreeResult {
     pub tree_markdown: String,
     pub nodes: Vec<AtspiNode>,
-    /// Private raw observation data; never grants element or window authority.
-    pub native_ax: Option<native_ax::NativeAxSnapshot>,
     /// Display-only rows of a native walk, unfiltered by `query`. Empty for
     /// the X11 property fallback, which observes none.
     pub observations: Vec<cua_driver_contract::WindowObservation>,
@@ -143,6 +139,10 @@ pub struct AtspiTreeResult {
     /// False when the bounds phase ran out of time; some indexed elements then
     /// carry no frame even though they exist.
     pub bounds_complete: bool,
+    /// Set when the walk finished but deliberately published no frames
+    /// (compositor identity unproven, or niri client-side decoration margins).
+    /// `bounds_complete` can still be true; element_token actions still work.
+    pub frame_suppressed: Option<String>,
     /// Wall time the native snapshot took (walk + bounds), in milliseconds.
     pub elapsed_ms: u128,
 }
@@ -153,20 +153,31 @@ pub struct AtspiTreeResult {
 pub const DEFAULT_WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 impl AtspiTreeResult {
-    fn from_walked(walked: native::WalkedTree, query: Option<&str>) -> Self {
-        let md = match query {
-            Some(q) => cua_driver_core::element_query::filter_tree(&walked.markdown, q),
-            None => walked.markdown,
+    /// `max_elements` caps a `query` read's matching rows, as the walk
+    /// counted them; the filter cuts any the walk could not count in time
+    /// (an unlabelled control's "of M" total) and says the tree was cut.
+    fn from_walked(
+        walked: native::WalkedTree,
+        query: Option<&str>,
+        max_elements: Option<usize>,
+    ) -> Self {
+        let (md, cut) = match query {
+            Some(q) => cua_driver_core::element_query::filter_rows(
+                &walked.rows,
+                &cua_driver_core::element_query::Query::parse(q),
+                max_elements.unwrap_or(usize::MAX),
+            ),
+            None => (walked.markdown, false),
         };
         let (truncated, truncation_reason, nodes_visited, nodes_pending) = match &walked.truncation
         {
             Some(t) => (true, Some(t.reason.to_owned()), t.visited, t.pending),
-            None => (false, None, walked.nodes_visited, 0),
+            None if cut => (true, Some("node_budget".to_owned()), walked.nodes.len(), 0),
+            None => (false, None, walked.nodes.len(), 0),
         };
         AtspiTreeResult {
             tree_markdown: md,
             nodes: walked.nodes,
-            native_ax: walked.native_ax,
             observations: walked.observations,
             bounds: walked.bounds,
             trusted: true,
@@ -177,6 +188,7 @@ impl AtspiTreeResult {
             nodes_visited,
             nodes_pending,
             bounds_complete: walked.bounds_complete,
+            frame_suppressed: walked.bounds_suppressed,
             elapsed_ms: walked.elapsed.as_millis(),
         }
     }
@@ -199,10 +211,11 @@ pub(crate) fn walk_tree_for_recording(
     xid: u64,
     timeout: std::time::Duration,
 ) -> AtspiTreeResult {
-    if let Ok(Some(walked)) = native::walk_tree_bounded_with_timeout(pid, xid, None, None, timeout)
+    if let Ok(Some(walked)) =
+        native::walk_tree_bounded_with_timeout(pid, xid, None, None, None, timeout)
     {
         if !walked.markdown.is_empty() {
-            return AtspiTreeResult::from_walked(walked, None);
+            return AtspiTreeResult::from_walked(walked, None, None);
         }
     }
     walk_via_x11_properties(xid, None)
@@ -229,52 +242,11 @@ pub fn walk_tree_bounded(
     )
 }
 
-/// Observe one proven native window with the invocation's original node budget.
-/// This uses the native walker and its identities. A missing AT-SPI application
-/// returns real X11 window metadata without element authority; failed scope or
-/// cancellation remains an error and never enters the fallback.
-pub(crate) fn walk_tree_native_observation(
-    pid: u32,
-    xid: u64,
-    query: Option<&str>,
-    observation: native_observation::Observation,
-) -> Result<AtspiTreeResult> {
-    if crate::wayland::is_wayland() {
-        anyhow::bail!(native_observation::X11_ROUTE_REQUIRED);
-    }
-    let walked = native::walk_tree_native_observation(pid, xid, observation.clone())?;
-    if let Some(reason) = observation.stop_reason() {
-        return Err(anyhow::anyhow!(reason));
-    }
-    let result =
-        native_observation_or_metadata(walked, query, || read_x11_property_tree(xid, query, true));
-    if let Some(reason) = observation.stop_reason() {
-        return Err(anyhow::anyhow!(reason));
-    }
-    Ok(result)
-}
-
-fn native_observation_or_metadata(
-    walked: Option<native::WalkedTree>,
-    query: Option<&str>,
-    metadata: impl FnOnce() -> AtspiTreeResult,
-) -> AtspiTreeResult {
-    match walked {
-        Some(walked) => AtspiTreeResult::from_walked(walked, query),
-        None => {
-            // Original observes non-AT-SPI windows through X11 properties.
-            // Those rows describe the exact window but grant no AX authority.
-            let mut tree = metadata();
-            tree.trusted = false;
-            for node in &mut tree.nodes {
-                node.element_index = None;
-                node.actions.clear();
-                node.identity = None;
-                node.object_ref = None;
-            }
-            tree
-        }
-    }
+/// A window can expose just one button, or only static text. The indexed
+/// node count excludes display rows, including the window itself. Any row
+/// below a top-level window proves the bridge has already published children.
+fn root_only(tree: &native::WalkedTree) -> bool {
+    tree.nodes.len() <= 1 && tree.rows.iter().all(|(depth, _)| *depth == 0)
 }
 
 /// [`walk_tree_bounded`] with an explicit wall-clock budget for the WHOLE
@@ -307,20 +279,23 @@ pub fn walk_tree_bounded_within(
         if remaining.is_zero() {
             break;
         }
-        match native::walk_tree_bounded_with_timeout(pid, xid, max_elements, max_depth, remaining) {
+        match native::walk_tree_bounded_with_timeout(
+            pid,
+            xid,
+            query,
+            max_elements,
+            max_depth,
+            remaining,
+        ) {
             Ok(Some(walked)) => {
-                // `nodes.len() <= 1` == only the root window resolved: the
-                // cold-registry symptom. Accept any real tree immediately; only
-                // keep waiting on the degenerate case, and accept it anyway on the
-                // final attempt rather than discarding a (minimal) valid result.
-                // A truncated walk is never the cold-registry symptom — retrying
-                // it would only burn the budget again.
+                // Only retry a possible cold bridge. Keep partial results
+                // and honor the original budget even for a root-only walk.
                 let is_last = attempt == MAX_ATTEMPTS - 1
                     || timeout.saturating_sub(started.elapsed()) <= RETRY_BACKOFF;
                 if !walked.markdown.is_empty()
-                    && (walked.nodes.len() > 1 || walked.truncation.is_some() || is_last)
+                    && (!root_only(&walked) || walked.truncation.is_some() || is_last)
                 {
-                    return AtspiTreeResult::from_walked(walked, query);
+                    return AtspiTreeResult::from_walked(walked, query, max_elements);
                 }
                 if walked.truncation.is_some() {
                     // Out of time before the application even answered.
@@ -340,7 +315,7 @@ pub fn walk_tree_bounded_within(
     }
     if let Some(walked) = last_partial {
         if !walked.markdown.is_empty() || walked.truncation.is_some() {
-            let mut result = AtspiTreeResult::from_walked(walked, query);
+            let mut result = AtspiTreeResult::from_walked(walked, query, max_elements);
             if result.nodes.is_empty() {
                 // Nothing came back in time: the X11 property tree is the
                 // best discovery aid, but say WHY it is all we have.
@@ -599,7 +574,7 @@ pub fn perform_action_at_point_in(
                                 element.role.clone(),
                                 String::new(),
                                 object_ref.path.clone(),
-                            )));
+                            )))
                         }
                         Err(error) if input_may_have_landed(&error) => return Err(error),
                         Err(error) => tracing::debug!(
@@ -665,9 +640,9 @@ pub fn set_value(pid: u32, idx: usize, value: &str) -> Result<()> {
 /// A combo box or list without an editable value: pick the option `value`
 /// names through the element's `Selection`. `None` when it lists no
 /// selectable options (the caller keeps its no-value-route error).
-fn select_option(object_ref: &native::ObjectRef, value: &str) -> Option<Result<()>> {
+fn select_option(object_ref: &native::ObjectRef, value: &str) -> Option<Result<String>> {
     match native::select_option_ref(object_ref, value) {
-        Ok(native::OptionPick::Picked { .. }) => Some(Ok(())),
+        Ok(native::OptionPick::Picked { name }) => Some(Ok(name)),
         Ok(native::OptionPick::NoMatch { options }) => Some(Err(no_such_option(value, &options))),
         Ok(native::OptionPick::NoOptions | native::OptionPick::Unavailable) => None,
         Err(error) => Some(Err(error)),
@@ -703,6 +678,11 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
 /// (spreadsheet cell, terminal, canvas), `None` = nothing focused / unreachable.
 pub fn focused_is_editable(pid: u32) -> Result<Option<bool>> {
     native::focused_is_editable(pid)
+}
+
+/// Text of the tooltips `pid` shows right now (AT-SPI `tool tip` top-levels).
+pub fn tooltip_texts(pid: u32) -> Vec<String> {
+    native::tooltip_texts(pid)
 }
 
 /// `(role, name)` of the accessible holding the widget focus, from the
@@ -789,13 +769,6 @@ impl TokenElement {
         }
     }
 
-    /// Keep all later routes bound to the observed object, including bounds
-    /// lookup after a semantic action is unavailable.
-    pub fn without_index_fallback(mut self) -> Self {
-        self.may_reresolve = false;
-        self
-    }
-
     /// The D-Bus object every token action addresses first.
     pub fn object(&self) -> Result<&native::ObjectRef> {
         self.observed.object_ref.as_ref().ok_or_else(|| {
@@ -845,17 +818,28 @@ pub fn type_into_token(pid: u32, token: &TokenElement, text: &str) -> Result<()>
 /// [`native::NO_VALUE_ROUTE`] mean the element has no accessibility write
 /// route at all.
 pub fn set_value_token(pid: u32, token: &TokenElement, value: &str) -> Result<()> {
+    write_token_value(pid, token, value).map(drop)
+}
+
+/// Return the exact option label when a selection was made. The match
+/// can ignore case and surrounding space, but its readback must compare
+/// against the option that was actually chosen. Plain edits stay exact.
+pub(crate) fn write_token_value(
+    pid: u32,
+    token: &TokenElement,
+    value: &str,
+) -> Result<Option<String>> {
     token
         .act(
             |object| match native::set_value_ref(object, value) {
                 // A missing value route is the element's own answer, not a
                 // failure to reach it, so it is never re-resolved.
                 Err(error) if native::is_no_value_route(&error) => {
-                    Ok(select_option(object, value).unwrap_or(Err(error)))
+                    Ok(select_option(object, value).unwrap_or(Err(error)).map(Some))
                 }
-                done => done.map(Ok),
+                done => done.map(|()| Ok(None)),
             },
-            |idx| Ok(native::set_value(pid, idx, value)),
+            |idx| Ok(native::set_value(pid, idx, value).map(|()| None)),
         )
         .and_then(|done| done)
 }
@@ -899,9 +883,9 @@ pub fn token_bounds(
     )
 }
 
-/// Scroll the token's element. A fresh walk finds it by its observed identity.
-/// A gone object is stale on every platform; a different node at the old index
-/// is never a replacement scroll target.
+/// Scroll the token's element. A fresh walk finds it by its observed
+/// identity; only where `may_reresolve` allows it does a gone identity fall
+/// back to the index.
 pub fn scroll_token(
     pid: u32,
     token: &TokenElement,
@@ -910,17 +894,19 @@ pub fn scroll_token(
     by: cua_driver_contract::ScrollBy,
 ) -> Result<ScrollProgress> {
     let observed = WindowElement::Identity(token.observed.identity.clone());
-    native::scroll_element(pid, &observed, direction, amount, by)
+    match native::scroll_element(pid, &observed, direction, amount, by) {
+        Err(error) if token.may_reresolve && error.is::<native::CachedElementGone>() => {
+            let index = WindowElement::Index(token.index);
+            native::scroll_element(pid, &index, direction, amount, by)
+        }
+        result => result,
+    }
 }
 
 // ── Internal helpers ─────────────────────────────────────────────────────────
 
 /// Minimal X11 property-based tree (fallback when AT-SPI is unavailable).
 fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
-    read_x11_property_tree(xid, query, false)
-}
-
-fn read_x11_property_tree(xid: u64, query: Option<&str>, native_profile: bool) -> AtspiTreeResult {
     use x11rb::rust_connection::RustConnection;
 
     let (conn, _) = match RustConnection::connect(None) {
@@ -929,10 +915,6 @@ fn read_x11_property_tree(xid: u64, query: Option<&str>, native_profile: bool) -
             return AtspiTreeResult {
                 tree_markdown: String::new(),
                 nodes: vec![],
-                native_ax: native_profile.then(|| native_ax::NativeAxSnapshot {
-                    source: native_ax::NativeAxSource::X11,
-                    rows: vec![],
-                }),
                 observations: vec![],
                 bounds: vec![],
                 trusted: false,
@@ -943,64 +925,20 @@ fn read_x11_property_tree(xid: u64, query: Option<&str>, native_profile: bool) -
                 nodes_visited: 0,
                 nodes_pending: 0,
                 bounds_complete: true,
+                frame_suppressed: None,
                 elapsed_ms: 0,
-            };
+            }
         }
     };
 
     let window = xid as u32;
 
     // Read window title.
-    let title = get_x11_title(&conn, window);
+    let title = get_x11_title(&conn, window).unwrap_or_default();
 
     // Read WM_CLASS.
-    let wm_class = get_x11_wm_class(&conn, window);
+    let wm_class = get_x11_wm_class(&conn, window).unwrap_or_default();
 
-    let raw =
-        native_profile.then(|| native_x11_snapshot(window, title.as_deref(), wm_class.as_deref()));
-    let mut tree = x11_property_tree(
-        xid,
-        title.unwrap_or_default(),
-        wm_class
-            .unwrap_or_default()
-            .trim_end_matches('\0')
-            .replace('\0', "."),
-        query,
-    );
-    tree.native_ax = raw;
-    tree
-}
-
-fn native_x11_snapshot(
-    xid: u32,
-    title: Option<&str>,
-    wm_class: Option<&str>,
-) -> native_ax::NativeAxSnapshot {
-    use native_ax::{x11_native_id, NativeAxRow, NativeAxSnapshot, NativeAxSource};
-
-    NativeAxSnapshot {
-        source: NativeAxSource::X11,
-        rows: vec![NativeAxRow {
-            native_id: x11_native_id(xid),
-            parent: None,
-            depth: 0,
-            role: "window".to_owned(),
-            name: title.map(str::to_owned),
-            description: wm_class.map(|value| value.trim_end_matches('\0').replace('\0', " / ")),
-            value: None,
-            states: None,
-            actions: None,
-            element_index: None,
-        }],
-    }
-}
-
-fn x11_property_tree(
-    xid: u64,
-    title: String,
-    wm_class: String,
-    query: Option<&str>,
-) -> AtspiTreeResult {
     let mut md = String::new();
     let mut nodes = vec![];
 
@@ -1047,7 +985,6 @@ fn x11_property_tree(
     AtspiTreeResult {
         tree_markdown,
         nodes,
-        native_ax: None,
         observations: vec![],
         bounds: vec![],
         trusted: false,
@@ -1061,6 +998,7 @@ fn x11_property_tree(
         nodes_visited: 0,
         nodes_pending: 0,
         bounds_complete: true,
+        frame_suppressed: None,
         elapsed_ms: 0,
     }
 }
@@ -1104,7 +1042,9 @@ fn get_x11_wm_class(conn: &x11rb::rust_connection::RustConnection, window: u32) 
         .ok()?
         .reply()
         .ok()?;
-    Some(String::from_utf8_lossy(&reply.value).into_owned())
+    let s = String::from_utf8_lossy(&reply.value);
+    // WM_CLASS is two NUL-separated strings: instance_name\0class_name\0
+    Some(s.trim_end_matches('\0').replace('\0', "."))
 }
 
 #[cfg(test)]
@@ -1134,7 +1074,10 @@ mod budget_tests {
             };
         native::WalkedTree {
             markdown: "- [0] frame \"Untitled\"\n  - [1] push button \"OK\"\n".into(),
-            native_ax: None,
+            rows: vec![
+                (0, "- [0] frame \"Untitled\"".into()),
+                (1, "- [1] push button \"OK\"".into()),
+            ],
             nodes: vec![
                 node(0, "frame", "Untitled", 0, vec![]),
                 node(1, "push button", "OK", 1, vec!["click".into()]),
@@ -1144,94 +1087,62 @@ mod budget_tests {
             window_scoped: true,
             truncation,
             bounds_complete: false,
-            nodes_visited: 3,
+            bounds_suppressed: None,
             elapsed: std::time::Duration::from_millis(1234),
         }
     }
 
     #[test]
-    fn native_x11_metadata_keeps_original_id_and_class_without_element_authority() {
-        let raw = native_x11_snapshot(
-            0x00ab12,
-            Some("Owned window"),
-            Some("instance\0ClassName\0"),
-        );
-        assert_eq!(raw.source, native_ax::NativeAxSource::X11);
-        assert_eq!(raw.rows.len(), 1);
-        let row = &raw.rows[0];
-        assert_eq!(row.native_id, "x11:0xab12");
-        assert_eq!(row.description.as_deref(), Some("instance / ClassName"));
-        assert_eq!(row.name.as_deref(), Some("Owned window"));
-        assert_eq!(row.parent, None);
-        assert_eq!(row.depth, 0);
-        assert_eq!(row.element_index, None);
-        assert_eq!(row.actions, None);
-        assert_eq!(row.states, None);
-        let generic = x11_property_tree(
-            0xab12,
-            "Owned window".to_owned(),
-            "instance.ClassName".to_owned(),
-            None,
-        );
-        assert!(
-            generic.native_ax.is_none(),
-            "generic property trees do not expose the private payload"
-        );
+    fn cold_bridge_retry_uses_rendered_depth_including_display_only_rows() {
+        let mut tree = walked(None);
+        tree.nodes.remove(0); // The window is a display row, not an action.
+        assert!(!root_only(&tree));
+        tree.nodes.clear();
+        assert!(!root_only(&tree));
+        tree.rows.truncate(1);
+        assert!(root_only(&tree));
+    }
+
+    #[test]
+    fn suppressed_frames_are_reported_separately_from_incomplete_bounds() {
+        let mut tree = walked(None);
+        tree.bounds_complete = true;
+        tree.bounds_suppressed = Some("client-side decoration margins".into());
+        let result = AtspiTreeResult::from_walked(tree, None, None);
+        assert!(result.bounds_complete);
         assert_eq!(
-            generic.nodes[0].description.as_deref(),
-            Some("instance.ClassName")
+            result.frame_suppressed.as_deref(),
+            Some("client-side decoration margins")
         );
     }
 
     #[test]
-    fn missing_native_tree_keeps_window_metadata_without_ax_authority() {
-        let calls = std::cell::Cell::new(0);
-        let result = native_observation_or_metadata(None, None, || {
-            calls.set(calls.get() + 1);
-            x11_property_tree(42, "Owned window".into(), "OwnedFixture".into(), None)
-        });
-        assert_eq!(
-            calls.get(),
-            1,
-            "read properties once without a second native walk"
-        );
-        assert!(result.tree_markdown.contains("Owned window"));
-        assert!(
-            result.window_scoped,
-            "properties name this exact X11 window"
-        );
-        assert!(
-            !result.trusted,
-            "window properties cannot grant AX authority"
-        );
-        assert_eq!(result.nodes_visited, 0);
-        assert_eq!(result.nodes[0].description.as_deref(), Some("OwnedFixture"));
-        assert!(result.nodes.iter().all(|node| node.element_index.is_none()
-            && node.actions.is_empty()
-            && node.identity.is_none()
-            && node.object_ref.is_none()));
-    }
-
-    #[test]
-    fn native_observation_never_reads_property_fallback_when_tree_exists() {
-        let result = native_observation_or_metadata(Some(walked(None)), None, || {
-            panic!("a native tree must not cause a second property observation")
-        });
-        assert!(result.trusted);
-        assert_eq!(result.nodes_visited, 3);
-    }
-
-    #[test]
-    fn complete_walk_counts_passive_visits_missing_from_indexed_rows() {
-        let result = AtspiTreeResult::from_walked(walked(None), None);
+    fn complete_walk_reports_no_truncation_and_counts_nodes() {
+        let result = AtspiTreeResult::from_walked(walked(None), None, None);
         assert!(result.trusted);
         assert!(!result.truncated);
         assert_eq!(result.truncation_reason, None);
-        assert_eq!(result.nodes_visited, 3);
+        assert_eq!(result.nodes_visited, 2);
         assert_eq!(result.nodes_pending, 0);
         assert!(!result.bounds_complete);
         assert_eq!(result.elapsed_ms, 1234);
         assert_eq!(result.bounds, vec![(1, 10, 10, 50, 20)]);
+    }
+
+    /// A query read keeps at most `max_elements` matching rows, even ones
+    /// the walk could not count, and says the tree was cut (#6270).
+    #[test]
+    fn a_query_read_keeps_at_most_max_elements_matches() {
+        let result = AtspiTreeResult::from_walked(walked(None), Some("untitled|ok"), Some(1));
+        assert_eq!(result.tree_markdown, "- [0] frame \"Untitled\"\n");
+        assert!(result.truncated);
+        assert_eq!(result.truncation_reason.as_deref(), Some("node_budget"));
+        // Nodes stay the unfiltered walk, so indices stay valid.
+        assert_eq!(result.nodes.len(), 2);
+
+        let all = AtspiTreeResult::from_walked(walked(None), Some("untitled|ok"), Some(2));
+        assert!(!all.truncated);
+        assert_eq!(all.tree_markdown.lines().count(), 2);
     }
 
     #[test]
@@ -1243,6 +1154,7 @@ mod budget_tests {
                 pending: 17,
             })),
             Some("ok"),
+            None,
         );
         assert!(result.truncated);
         assert_eq!(result.truncation_reason.as_deref(), Some("timeout"));
@@ -1306,24 +1218,6 @@ mod token_dispatch_tests {
             })
             .unwrap_err();
         assert!(error.is::<native::CachedElementGone>());
-    }
-
-    #[test]
-    fn retained_scroll_routes_never_replace_a_gone_object_with_its_old_index() {
-        for proof in [WindowProof::Proven, WindowProof::NotRequired] {
-            let retained = token(proof).without_index_fallback();
-            let error = retained
-                .act(gone, |_| panic!("scroll retargeted to the old ordinal"))
-                .unwrap_err();
-            assert!(error.is::<native::CachedElementGone>());
-            let addressed = retained
-                .act(
-                    |object| Ok(object.path.clone()),
-                    |_| panic!("scroll ignored the retained object"),
-                )
-                .unwrap();
-            assert_eq!(addressed, "/window_b/text");
-        }
     }
 
     #[test]
@@ -1405,7 +1299,7 @@ mod token_dispatch_tests {
 
 #[cfg(test)]
 mod bridge_disabled_reason_tests {
-    use super::{bridge_disabled_reason, empty_walk_reason, no_windows_message};
+    use super::{bridge_disabled_reason, empty_walk_reason};
     use std::process::{Child, Command, Stdio};
 
     const REASON: &str = "atspi_bridge_disabled: the target runs with NO_AT_BRIDGE=1, which \
@@ -1469,18 +1363,6 @@ mod bridge_disabled_reason_tests {
         assert_eq!(
             empty_walk_reason(Some("no bus".to_owned()), off.0.id()).as_deref(),
             Some("atspi_walk_failed: no bus")
-        );
-    }
-
-    #[test]
-    fn no_windows_keeps_its_advice_with_or_without_a_note() {
-        assert_eq!(
-            no_windows_message(7, None),
-            "No windows found for pid 7. Provide window_id."
-        );
-        assert_eq!(
-            no_windows_message(7, Some("why".to_owned())),
-            "No windows found for pid 7. Provide window_id. why"
         );
     }
 

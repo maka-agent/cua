@@ -115,7 +115,7 @@ fn json(text: &str) -> Value {
 /// A `cua-local` the way install-local.sh and the first run leave it:
 /// executable, in `~/.local/bin`.
 fn install_cua_local(home: &Path) -> PathBuf {
-    let p = home.join(".local/bin/cua-local");
+    let p = common::native(home.join(".local/bin/cua-local"));
     #[cfg(unix)]
     common::write_executable(&p, "#!/bin/sh\n");
     #[cfg(not(unix))]
@@ -140,7 +140,7 @@ fn local_registers_cua_local_and_skills_of_its_own_and_leaves_stable_untouched()
     // Local, with the same agents and the same configs.
     let cua_local = install_cua_local(&f.home);
     let mut env = f.env(CuaChannel::Local);
-    env.path.push(f.home.join(".local/bin"));
+    env.path.push(common::native(f.home.join(".local/bin")));
     let local = AgentSetup::new(env.clone());
 
     // Stable's `cua` entry is not Local's: nothing reads as configured yet.
@@ -307,11 +307,11 @@ fn local_without_a_cua_local_on_the_path_names_the_bare_command() {
         (server.name.as_str(), server.command.as_str()),
         ("cua-local", "cua-local")
     );
-    // A Stable environment is unchanged: `cua mcp`, named `cua`.
+    // A Stable environment keeps the `cua` server name and launches `cua-spaces`.
     let server = McpServer::default_for(&f.env(CuaChannel::Stable));
     assert_eq!(
         (server.name.as_str(), server.command.as_str()),
-        ("cua", "cua")
+        ("cua", "cua-spaces")
     );
 }
 
@@ -403,14 +403,4 @@ fn local_setup_leaves_stables_legacy_cua_spaces_entry_alone() {
     let cursor = json(&f.read(".cursor/mcp.json"));
     assert!(cursor["mcpServers"]["cua-spaces"].is_object(), "{cursor}");
     assert!(cursor["mcpServers"]["cua-local"].is_null());
-
-    // Stable's setup still removes it, as before.
-    let out = f
-        .setup(CuaChannel::Stable)
-        .configure_mcp(&ids(&["cursor"]), &McpServer::new(STABLE_CUA))
-        .unwrap();
-    let removed: Vec<&Outcome> = out.iter().filter(|o| o.item == "cua-spaces").collect();
-    assert_eq!(removed.len(), 1, "{out:#?}");
-    assert_eq!(removed[0].change, Change::Removed);
-    assert!(json(&f.read(".cursor/mcp.json"))["mcpServers"]["cua-spaces"].is_null());
 }

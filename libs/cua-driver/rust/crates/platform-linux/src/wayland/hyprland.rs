@@ -724,7 +724,7 @@ fn capture_output_png(name: &str) -> Result<Vec<u8>> {
 /// Place each output's capture at its logical rectangle inside the frame. A
 /// scaled output's capture is resized to its logical size, which must be a
 /// uniform scaling of the captured image.
-fn compose_frame(
+pub(super) fn compose_frame(
     frame: &DesktopFrame,
     mut capture: impl FnMut(&FrameOutput) -> Result<image::RgbaImage>,
 ) -> Result<image::RgbaImage> {
@@ -1539,50 +1539,19 @@ mod tests {
         monitor
     }
 
-    #[derive(Clone, Copy, Debug)]
-    struct ScaledOutputCase {
-        mode: (u32, u32),
-        scale: f64,
-        expected_logical_size: (u32, u32),
-    }
-
-    // The 1.6666666 scale is the #4219 laptop.
-    const SCALED_OUTPUTS: [ScaledOutputCase; 5] = [
-        ScaledOutputCase {
-            mode: (1920, 1080),
-            scale: 1.0,
-            expected_logical_size: (1920, 1080),
-        },
-        ScaledOutputCase {
-            mode: (2560, 1600),
-            scale: 1.25,
-            expected_logical_size: (2048, 1280),
-        },
-        ScaledOutputCase {
-            mode: (2880, 1800),
-            scale: 1.5,
-            expected_logical_size: (1920, 1200),
-        },
-        ScaledOutputCase {
-            mode: (2160, 1350),
-            scale: 1.6666666,
-            expected_logical_size: (1296, 810),
-        },
-        ScaledOutputCase {
-            mode: (3840, 2160),
-            scale: 2.0,
-            expected_logical_size: (1920, 1080),
-        },
+    // (output mode, scale, logical frame). 1.6666666 is the #4219 laptop.
+    type Size = (u32, u32);
+    const SCALED_OUTPUTS: [(Size, f64, Size); 5] = [
+        ((1920, 1080), 1.0, (1920, 1080)),
+        ((2560, 1600), 1.25, (2048, 1280)),
+        ((2880, 1800), 1.5, (1920, 1200)),
+        ((2160, 1350), 1.6666666, (1296, 810)),
+        ((3840, 2160), 2.0, (1920, 1080)),
     ];
 
     #[test]
     fn display_identity_publishes_the_logical_frame_and_scale() {
-        for ScaledOutputCase {
-            mode: (width, height),
-            scale,
-            expected_logical_size: logical,
-        } in SCALED_OUTPUTS
-        {
+        for ((width, height), scale, logical) in SCALED_OUTPUTS {
             assert_eq!(
                 screen_size_from_monitors(vec![scaled_monitor(width, height, scale)]).unwrap(),
                 (logical.0, logical.1, scale),
@@ -1596,12 +1565,7 @@ mod tests {
     /// the pointer on the physical pixel the agent saw in the native capture.
     #[test]
     fn scaled_desktop_frame_and_virtual_pointer_extent_agree() {
-        for ScaledOutputCase {
-            mode: (mode_w, mode_h),
-            scale,
-            ..
-        } in SCALED_OUTPUTS
-        {
+        for ((mode_w, mode_h), scale, _) in SCALED_OUTPUTS {
             let (frame_w, frame_h, _) =
                 screen_size_from_monitors(vec![scaled_monitor(mode_w, mode_h, scale)]).unwrap();
             let layout =
@@ -1980,6 +1944,49 @@ mod tests {
             monitor.transform = transform;
             assert!(screen_size_from_monitors(vec![monitor]).is_err());
         }
+    }
+
+    #[test]
+    fn compose_frame_places_each_output_at_its_logical_rect() {
+        let frame = DesktopFrame {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 2,
+            scale: 1.0,
+            outputs: vec![
+                FrameOutput {
+                    name: "A".into(),
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                },
+                FrameOutput {
+                    name: "B".into(),
+                    x: 2,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                },
+            ],
+        };
+        let canvas = compose_frame(&frame, |output| {
+            let pixel = if output.name == "A" {
+                [255, 0, 0, 255]
+            } else {
+                [0, 255, 0, 255]
+            };
+            Ok(image::RgbaImage::from_pixel(
+                output.width,
+                output.height,
+                image::Rgba(pixel),
+            ))
+        })
+        .unwrap();
+        assert_eq!(canvas.dimensions(), (4, 2));
+        assert_eq!(canvas.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(canvas.get_pixel(3, 0).0, [0, 255, 0, 255]);
     }
 
     #[test]

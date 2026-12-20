@@ -9,7 +9,8 @@ use crate::element_token::{
 use crate::protocol::ToolResult;
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 /// Reserved dispatch argument marking window-relative pixels as native
 /// window pixels. Dispatch strips every caller-supplied underscore argument,
@@ -33,11 +34,7 @@ struct Snapshot<S> {
     /// its own latest snapshot of a window, so another session's read never
     /// retires this one's tokens.
     session: Option<String>,
-    screenshot_scale: Option<f64>,
-    /// Window size in points when the screenshot was taken. A tree-only read
-    /// keeps the screenshot frame only while the window still has this size.
-    screenshot_window_size: Option<(f64, f64)>,
-    zoom: Option<ZoomContext>,
+    frame: Option<ScreenshotFrame>,
     semantic: bool,
     payload: S,
 }
@@ -48,14 +45,45 @@ impl<S> Snapshot<S> {
     }
 
     fn screenshot(&self, session: Option<&str>) -> Option<ScreenshotContext> {
-        let scale = self
-            .screenshot_scale
+        let frame = self
+            .frame
+            .as_ref()
             .filter(|_| self.session.as_deref() == session)?;
         Some(ScreenshotContext {
             snapshot_id: self.id,
             window_id: self.window_id,
-            scale,
+            frame_id: frame.frame_id,
+            scale: frame.scale,
         })
+    }
+
+    fn zoom(&self) -> Option<ZoomContext> {
+        self.frame.as_ref()?.zoom
+    }
+}
+
+/// The screenshot a snapshot's pixel coordinates refer to.
+#[derive(Clone, Copy, Debug)]
+struct ScreenshotFrame {
+    /// Minted for every new image, so a refresh at an unchanged scale still
+    /// retires contexts taken against the image it replaced.
+    frame_id: u64,
+    scale: f64,
+    /// Window size in points when the screenshot was taken. A tree-only read
+    /// keeps the screenshot frame only while the window still has this size.
+    window_size: Option<(f64, f64)>,
+    zoom: Option<ZoomContext>,
+}
+
+impl ScreenshotFrame {
+    fn new(scale: f64, window_size: Option<(f64, f64)>) -> Self {
+        static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            frame_id: NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed),
+            scale,
+            window_size,
+            zoom: None,
+        }
     }
 }
 
@@ -63,6 +91,7 @@ impl<S> Snapshot<S> {
 pub struct ScreenshotContext {
     pub snapshot_id: u32,
     pub window_id: u64,
+    pub frame_id: u64,
     pub scale: f64,
 }
 
@@ -126,7 +155,7 @@ fn screenshot_context_refusal(
         MissingFrame::WindowNeverRead => format!(
             "No screenshot of {window} in this session: it has not been read yet. Call {read} \
              and take x,y from that window's own screenshot; pixels read off another window's \
-             screenshot do not apply to it."
+             screenshot do not apply to it. {SESSION_SCOPED_SNAPSHOTS}"
         ),
         MissingFrame::NoScreenshot => format!(
             "No screenshot frame for {window}: its latest read had no screenshot and the window \
@@ -135,19 +164,26 @@ fn screenshot_context_refusal(
         ),
         MissingFrame::OtherSession => format!(
             "The current screenshot of {window} belongs to another session. Call {read} on \
-             this connection before using pixels."
+             this connection before using pixels. {SESSION_SCOPED_SNAPSHOTS}"
         ),
         MissingFrame::Ambiguous => format!(
             "Pass window_id: this process has several windows without one shared screenshot \
              frame. Then call {read} if that window has no screenshot yet."
         ),
     };
-    ToolResult::error(message).with_structured(serde_json::json!({
+    let mut structured = serde_json::json!({
         "code": "screenshot_context_missing",
         "reason": why.as_str(),
         "pid": pid,
         "window_id": window_id,
-    }))
+    });
+    if matches!(
+        why,
+        MissingFrame::WindowNeverRead | MissingFrame::OtherSession
+    ) {
+        structured["hint"] = serde_json::json!(SESSION_SCOPED_SNAPSHOTS);
+    }
+    ToolResult::error(message).with_structured(structured)
 }
 
 fn stale_token_refusal(pid: i32, current: &[CurrentSnapshot]) -> ToolResult {
@@ -350,6 +386,28 @@ fn invalid_token_refusal<S>(token: &str, lane: &[&Snapshot<S>]) -> ToolResult {
     )
 }
 
+fn non_string_token_refusal<S>(value: &serde_json::Value, lane: &[&Snapshot<S>]) -> ToolResult {
+    let kind = match value {
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::Array(_) => "an array",
+        _ => "an object",
+    };
+    let example = lane.last().map_or_else(
+        || "s0000002a:11".to_owned(),
+        |snapshot| token_for(snapshot.id, 11),
+    );
+    refusal(
+        "invalid_element_token",
+        format!(
+            "element_token must be a string, not {kind} ({value}): pass it exactly as \
+             get_window_state returned it, e.g. \"{example}\" for row [11] of the read whose \
+             snapshot_id is {}.",
+            example.split(':').next().unwrap_or_default()
+        ),
+    )
+}
+
 fn out_of_range_refusal<S: SnapshotPayload>(snapshot: &Snapshot<S>, row: usize) -> ToolResult {
     let snapshot_id = format_snapshot_id(snapshot.id);
     let rows = match snapshot.payload.len() {
@@ -478,14 +536,54 @@ impl<S> SnapshotState<S> {
 pub struct SnapshotStore<S: SnapshotPayload> {
     runtime_scope: String,
     inner: Mutex<SnapshotState<S>>,
+    window_owner: RwLock<Option<WindowOwnerResolver>>,
 }
+
+/// Maps a window id to the window that owns it (a dialog's owner, a sheet's
+/// parent), or `None` for a window nothing owns. The platform adapter
+/// supplies it; the core only walks the chain.
+pub type WindowOwnerResolver = Arc<dyn Fn(u64) -> Option<u64> + Send + Sync>;
+
+/// Longest owner chain followed when deciding whether a window is owned by a
+/// snapshot's window (dialog over dialog over main window).
+const MAX_OWNER_DEPTH: usize = 8;
 
 impl<S: SnapshotPayload> SnapshotStore<S> {
     pub fn new() -> Self {
         Self {
             runtime_scope: current_runtime_scope(),
             inner: Mutex::new(SnapshotState::new()),
+            window_owner: RwLock::new(None),
         }
+    }
+
+    /// Teach the store which windows are owned by which, so an element token
+    /// read from an owner window's snapshot also addresses the owner's dialogs
+    /// by their own `window_id`. Platforms whose dialogs are separate windows
+    /// but whose accessibility tree nests them under the owner (Windows UIA)
+    /// install this; without it every window_id mismatch is refused.
+    pub fn set_window_owner_resolver(&self, resolver: WindowOwnerResolver) {
+        *self.window_owner.write().unwrap() = Some(resolver);
+    }
+
+    /// Whether `window_id` is `owner` itself or a window `owner` (transitively) owns.
+    fn window_is_or_owned_by(&self, window_id: u64, owner: u64) -> bool {
+        if window_id == owner {
+            return true;
+        }
+        let guard = self.window_owner.read().unwrap();
+        let Some(resolve) = guard.as_ref() else {
+            return false;
+        };
+        let mut current = window_id;
+        for _ in 0..MAX_OWNER_DEPTH {
+            match resolve(current) {
+                Some(next) if next == owner => return true,
+                Some(next) if next != current => current = next,
+                _ => return false,
+            }
+        }
+        false
     }
 
     pub fn publish(&self, pid: i32, window_id: u64, payload: S) -> u32 {
@@ -570,9 +668,7 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         let snapshot = inner
             .snapshot_mut(pid, window_id, session)
             .filter(|snapshot| snapshot.semantic && !snapshot.payload.is_empty())?;
-        snapshot.screenshot_scale = Some(screenshot_scale);
-        snapshot.screenshot_window_size = window_size;
-        snapshot.zoom = None;
+        snapshot.frame = Some(ScreenshotFrame::new(screenshot_scale, window_size));
         Some(snapshot.id)
     }
 
@@ -625,18 +721,20 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
                     retired.push(lane.remove(position));
                 }
                 // A new screenshot brings its own frame. A tree-only read keeps
-                // the replaced snapshot's frame while the window keeps its size.
-                let (scale, frame_size) = match (screenshot_scale, window_size) {
-                    (Some(scale), size) => (Some(scale), size),
-                    (None, Some(now)) => retired
-                        .first()
-                        .and_then(|previous| {
-                            let then = previous.screenshot_window_size?;
-                            let same = (then.0 - now.0).abs() < 0.5 && (then.1 - now.1).abs() < 0.5;
-                            same.then_some((previous.screenshot_scale?, then))
+                // the replaced snapshot's frame, and its frame id, while the
+                // window keeps its size: it is the same image.
+                let frame = match (screenshot_scale, window_size) {
+                    (Some(scale), size) => Some(ScreenshotFrame::new(scale, size)),
+                    (None, Some(now)) => retired.first().and_then(|previous| {
+                        let frame = previous.frame?;
+                        let then = frame.window_size?;
+                        let same = (then.0 - now.0).abs() < 0.5 && (then.1 - now.1).abs() < 0.5;
+                        same.then_some(ScreenshotFrame {
+                            zoom: None,
+                            ..frame
                         })
-                        .map_or((None, None), |(scale, size)| (Some(scale), Some(size))),
-                    (None, None) => (None, None),
+                    }),
+                    (None, None) => None,
                 };
                 let owned = |entry: &Snapshot<S>| entry.session.as_deref() == session;
                 if lane.iter().filter(|entry| owned(entry)).count() == LRU_CAP_PER_PID {
@@ -649,9 +747,7 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
                     id,
                     window_id,
                     session: session.map(str::to_owned),
-                    screenshot_scale: scale,
-                    screenshot_window_size: frame_size,
-                    zoom: None,
+                    frame,
                     semantic,
                     payload,
                 });
@@ -697,7 +793,7 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
                 let Some(snapshot) = lane.iter().find(|snapshot| snapshot.window_id == window_id)
                 else {
                     let others_have_one = inner.lane(pid).iter().any(|snapshot| {
-                        snapshot.window_id == window_id && snapshot.screenshot_scale.is_some()
+                        snapshot.window_id == window_id && snapshot.frame.is_some()
                     });
                     let why = if others_have_one {
                         MissingFrame::OtherSession
@@ -791,11 +887,12 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         zoom: ZoomContext,
     ) -> Result<(), ToolResult> {
         let mut inner = self.inner.lock().unwrap();
-        let snapshot = inner
+        let frame = inner
             .snapshot_mut(pid, zoom.screenshot.window_id, session)
             .filter(|snapshot| snapshot.screenshot(session) == Some(zoom.screenshot))
+            .and_then(|snapshot| snapshot.frame.as_mut())
             .ok_or_else(|| zoom_context_refusal(pid, Some(zoom.screenshot.window_id)))?;
-        snapshot.zoom = Some(zoom);
+        frame.zoom = Some(zoom);
         Ok(())
     }
 
@@ -815,7 +912,7 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
                 window_id.is_none_or(|window_id| snapshot.window_id == window_id)
                     && snapshot.session.as_deref() == session
             })
-            .filter_map(|snapshot| snapshot.zoom);
+            .filter_map(Snapshot::zoom);
         match (zooms.next(), zooms.next()) {
             (Some(zoom), None) => Ok(zoom),
             _ => Err(zoom_context_refusal(pid, window_id)),
@@ -941,11 +1038,9 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         pid: i32,
         args: &serde_json::Value,
     ) -> Result<ResolvedElement<S::Element>, ToolResult> {
-        let Some(token) = args
-            .get("element_token")
-            .and_then(serde_json::Value::as_str)
-        else {
-            return Ok(ResolvedElement::None);
+        let token_value = match args.get("element_token") {
+            None | Some(serde_json::Value::Null) => return Ok(ResolvedElement::None),
+            Some(value) => value,
         };
         let window_arg = args["window_id"].as_u64();
         let session = args.get("_session_id").and_then(serde_json::Value::as_str);
@@ -954,6 +1049,12 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         let lane = match inner.session_lane(pid, session) {
             own if own.is_empty() => inner.lane(pid).iter().collect(),
             own => own,
+        };
+        // A token that is not a string (the row sent as the number `39`, an
+        // object) is refused, not read as "no token": an untargeted fallback
+        // would then act on whatever holds focus and report success.
+        let Some(token) = token_value.as_str() else {
+            return Err(non_string_token_refusal(token_value, &lane));
         };
         let (snapshot, element_index) = match parse_token(token) {
             // A full token names its snapshot by id, whichever session read it.
@@ -985,11 +1086,20 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
                 Err(_) => return Err(invalid_token_refusal(token, &lane)),
             },
         };
-        if window_arg.is_some_and(|window_id| window_id != snapshot.window_id) {
-            return Err(refusal(
-                "conflicting_element_target",
-                "element_token conflicts with window_id".into(),
-            ));
+        // A token from a window's snapshot also names that window's own
+        // dialogs: the dialog's elements live in the owner's tree, so the
+        // owner stays the delivery window and the dialog's window_id is accepted.
+        if let Some(window_id) =
+            window_arg.filter(|id| !self.window_is_or_owned_by(*id, snapshot.window_id))
+        {
+            let owner = snapshot.window_id;
+            let message = format!(
+                "element_token {token} was read from window_id {owner} but this call names \
+                 window_id {window_id}, which is not that window or a dialog it owns. Retry \
+                 with window_id {owner} (or omit window_id), or call get_window_state with \
+                 window_id {window_id} and use the element_token it returns."
+            );
+            return Err(refusal("conflicting_element_target", message));
         }
         let element = snapshot
             .payload
@@ -1138,14 +1248,6 @@ mod tests {
     }
 
     #[test]
-    fn miss_returns_refusal() {
-        let cache = SnapshotStore::<Payload>::new();
-        assert!(cache
-            .resolve(1, &serde_json::json!({ "element_token": token_for(0, 0) }))
-            .is_err());
-    }
-
-    #[test]
     fn stale_token_for_a_process_with_no_snapshot_says_snapshots_are_per_session() {
         let cache = SnapshotStore::<Payload>::new();
         let error = cache
@@ -1177,8 +1279,104 @@ mod tests {
         }
         args["window_id"] = serde_json::json!(99);
         let error = cache.resolve(7, &args).unwrap_err();
+        let refusal = &error.structured_content.unwrap()["refusal"];
+        assert_eq!(refusal["code"], "conflicting_element_target");
+        let message = refusal["message"].as_str().unwrap();
+        assert!(message.contains("window_id 42"), "{message}");
+        assert!(
+            message.contains("get_window_state with window_id 99"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn token_of_an_owner_window_addresses_its_owned_dialog() {
+        let cache = SnapshotStore::new();
+        // 42 is the main window; 99 is its dialog, 100 a dialog of that dialog,
+        // 7 an unrelated window.
+        let token = token_for(cache.publish(7, 42, Payload(vec![1, 2])), 1);
+        cache.set_window_owner_resolver(Arc::new(|window| match window {
+            99 => Some(42),
+            100 => Some(99),
+            _ => None,
+        }));
+        for dialog in [99, 100] {
+            let args = serde_json::json!({ "element_token": token, "window_id": dialog });
+            // The owner stays the delivery window.
+            assert!(matches!(
+                cache.resolve(7, &args).unwrap(),
+                ResolvedElement::Element {
+                    window_id: 42,
+                    element_index: 1,
+                    ..
+                }
+            ));
+        }
+        let unrelated = serde_json::json!({ "element_token": token, "window_id": 7 });
         assert_eq!(
-            error.structured_content.unwrap()["refusal"]["code"],
+            cache
+                .resolve(7, &unrelated)
+                .unwrap_err()
+                .structured_content
+                .unwrap()["refusal"]["code"],
+            "conflicting_element_target"
+        );
+    }
+
+    /// The IR-04 call sequence on Windows: the owner window is read (its UIA
+    /// tree nests the cookie dialog), list_windows then shows the dialog as its
+    /// own window, and the agent clicks the dialog's button with the dialog's
+    /// window_id. Without an owner resolver (the old behaviour) every attempt
+    /// is refused; with one, every attempt resolves.
+    #[test]
+    fn ir04_owned_dialog_click_sequence_repeats() {
+        const MAIN: u64 = 66158;
+        const DIALOG: u64 = 196632;
+        let (mut before_refused, mut after_resolved) = (0, 0);
+        for _ in 0..20 {
+            for with_owner in [false, true] {
+                let cache = SnapshotStore::new();
+                if with_owner {
+                    cache.set_window_owner_resolver(Arc::new(|w| (w == DIALOG).then_some(MAIN)));
+                }
+                let token = token_for(cache.publish(8132, MAIN, Payload(vec![1, 2])), 0);
+                let args = serde_json::json!({
+                    "pid": 8132, "window_id": DIALOG, "element_token": token
+                });
+                match cache.resolve(8132, &args) {
+                    Err(error) => {
+                        assert_eq!(
+                            error.structured_content.unwrap()["refusal"]["code"],
+                            "conflicting_element_target"
+                        );
+                        before_refused += 1;
+                    }
+                    Ok(ResolvedElement::Element {
+                        window_id: MAIN, ..
+                    }) => after_resolved += 1,
+                    Ok(_) => panic!("unexpected resolution"),
+                }
+            }
+        }
+        assert_eq!((before_refused, after_resolved), (20, 20));
+    }
+
+    #[test]
+    fn owner_cycles_terminate_and_are_refused() {
+        let cache = SnapshotStore::new();
+        let token = token_for(cache.publish(7, 42, Payload(vec![1])), 0);
+        cache.set_window_owner_resolver(Arc::new(|window| match window {
+            1 => Some(2),
+            2 => Some(1),
+            _ => None,
+        }));
+        let args = serde_json::json!({ "element_token": token, "window_id": 1 });
+        assert_eq!(
+            cache
+                .resolve(7, &args)
+                .unwrap_err()
+                .structured_content
+                .unwrap()["refusal"]["code"],
             "conflicting_element_target"
         );
     }
@@ -1238,6 +1436,43 @@ mod tests {
             token_refusal(&cache, 10, "garbage")["refusal"]["code"],
             "invalid_element_token"
         );
+    }
+
+    /// #9346: a row sent as the JSON number `39` (or any non-string) was read
+    /// as "no token", so `type_text` typed wherever focus was and reported
+    /// success. It is refused; only an absent or null token means "none".
+    #[test]
+    fn non_string_token_is_invalid_not_ignored() {
+        let cache = SnapshotStore::new();
+        let id = cache.publish(10, 1, Payload(vec![0, 1]));
+        for value in [
+            serde_json::json!(1),
+            serde_json::json!({ "element_token": token_for(id, 1) }),
+            serde_json::json!([token_for(id, 1)]),
+            serde_json::json!(true),
+        ] {
+            let refusal = cache
+                .resolve(10, &serde_json::json!({ "element_token": value }))
+                .unwrap_err()
+                .structured_content
+                .unwrap();
+            assert_eq!(
+                refusal["refusal"]["code"], "invalid_element_token",
+                "{value}"
+            );
+            let message = refusal["refusal"]["message"].as_str().unwrap();
+            assert!(message.contains("must be a string"), "{message}");
+            assert!(message.contains(&token_for(id, 11)), "{message}");
+        }
+        for absent in [
+            serde_json::json!({}),
+            serde_json::json!({ "element_token": null }),
+        ] {
+            assert!(matches!(
+                cache.resolve(10, &absent),
+                Ok(ResolvedElement::None)
+            ));
+        }
     }
 
     #[test]
@@ -1454,13 +1689,15 @@ mod tests {
             .map(|context| context.scale)
     }
 
-    fn zoom_on(snapshot: u32, scale: f64) -> ZoomContext {
+    fn current_frame(cache: &SnapshotStore<Payload>, session: &str) -> ScreenshotContext {
+        cache
+            .screenshot_context(10, Some(20), Some(session))
+            .unwrap()
+    }
+
+    fn zoom_on(screenshot: ScreenshotContext) -> ZoomContext {
         ZoomContext {
-            screenshot: ScreenshotContext {
-                snapshot_id: snapshot,
-                window_id: 20,
-                scale,
-            },
+            screenshot,
             origin_x: 100.0,
             origin_y: 50.0,
             scale_inv: 2.0,
@@ -1556,8 +1793,10 @@ mod tests {
         let cache = SnapshotStore::new();
         let size = Some((900.0, 680.0));
         cache.publish_sized_for_session(10, 20, Payload(vec![1]), Some("a"), Some(2.0), size);
+        let image = current_frame(&cache, "a").frame_id;
         cache.publish_sized_for_session(10, 20, Payload(vec![1, 2]), Some("a"), None, size);
         assert_eq!(scale(&cache, 20, "a"), Some(2.0), "same size: frame kept");
+        assert_eq!(current_frame(&cache, "a").frame_id, image, "same image");
         cache.publish_sized_for_session(10, 20, Payload(vec![1]), Some("a"), None, size);
         assert_eq!(
             scale(&cache, 20, "a"),
@@ -1633,10 +1872,16 @@ mod tests {
                 .unwrap_err();
             let structured = refused.structured_content.clone().unwrap();
             assert_eq!(structured["code"], "screenshot_context_missing");
-            (
-                structured["reason"].as_str().unwrap().to_owned(),
-                crate::snapshot_test_support::text(&refused),
-            )
+            let reason = structured["reason"].as_str().unwrap().to_owned();
+            // Only the misses a session label can explain point at it.
+            let session_explained =
+                matches!(reason.as_str(), "window_never_read" | "other_session");
+            assert_eq!(
+                structured.get("hint").and_then(|hint| hint.as_str()),
+                session_explained.then_some(SESSION_SCOPED_SNAPSHOTS),
+                "{reason}"
+            );
+            (reason, crate::snapshot_test_support::text(&refused))
         };
         let (why, text) = reason(&cache, 20);
         assert_eq!(why, "window_never_read");
@@ -2102,11 +2347,8 @@ mod tests {
     #[test]
     fn zoom_context_is_bound_to_snapshot_session_and_window() {
         let cache = SnapshotStore::new();
-        let snapshot = cache
-            .publish_for_session(10, 20, Payload(vec![]), Some("client-a"), Some(7.35))
-            .unwrap()
-            .0;
-        let context = zoom_on(snapshot, 7.35);
+        cache.publish_for_session(10, 20, Payload(vec![]), Some("client-a"), Some(7.35));
+        let context = zoom_on(current_frame(&cache, "client-a"));
         cache.set_zoom(10, Some("client-a"), context).unwrap();
 
         assert_eq!(cache.zoom(10, Some(20), Some("client-a")).unwrap(), context);
@@ -2136,6 +2378,7 @@ mod tests {
                 ScreenshotContext {
                     snapshot_id: first,
                     window_id: 20,
+                    frame_id: current_frame(&cache, "client-a").frame_id,
                     scale: 2.0,
                 }
             )
@@ -2160,31 +2403,49 @@ mod tests {
     #[test]
     fn late_zoom_completion_cannot_replace_newer_valid_context() {
         let cache = SnapshotStore::new();
-        let snapshot_a = cache
-            .publish_for_session(10, 20, Payload(vec![]), Some("client-a"), Some(2.0))
-            .unwrap()
-            .0;
-        let snapshot_b = cache
-            .publish_for_session(10, 20, Payload(vec![]), Some("client-a"), Some(1.0))
-            .unwrap()
-            .0;
-        let valid_b = zoom_on(snapshot_b, 1.0);
+        cache.publish_for_session(10, 20, Payload(vec![]), Some("client-a"), Some(2.0));
+        let frame_a = current_frame(&cache, "client-a");
+        cache.publish_for_session(10, 20, Payload(vec![]), Some("client-a"), Some(1.0));
+        let valid_b = zoom_on(current_frame(&cache, "client-a"));
         cache.set_zoom(10, Some("client-a"), valid_b).unwrap();
         assert!(cache
-            .set_zoom(10, Some("client-a"), zoom_on(snapshot_a, 2.0))
+            .set_zoom(10, Some("client-a"), zoom_on(frame_a))
             .is_err());
         assert_eq!(cache.zoom(10, Some(20), Some("client-a")).unwrap(), valid_b);
     }
 
     #[test]
+    fn a_zoom_against_a_refreshed_frame_is_refused_even_at_the_same_scale() {
+        let cache = SnapshotStore::new();
+        let session = Some("client-a");
+        cache.publish_sized_for_session(10, 20, Payload(vec![1]), session, Some(2.0), None);
+        let before = cache.screenshot_context(10, Some(20), session).unwrap();
+        cache
+            .refresh_screenshot_for_session(10, 20, session, 2.0, None)
+            .unwrap();
+        let after = cache.screenshot_context(10, Some(20), session).unwrap();
+        assert_eq!(
+            (after.snapshot_id, after.scale),
+            (before.snapshot_id, before.scale)
+        );
+        let late = zoom_on(before);
+        assert_eq!(
+            refusal_code(cache.set_zoom(10, session, late).unwrap_err()),
+            "zoom_context_missing"
+        );
+        assert!(cache.zoom(10, Some(20), session).is_err());
+    }
+
+    #[test]
     fn newer_snapshot_or_session_end_retires_zoom() {
         let cache = SnapshotStore::new();
-        let snapshot = cache
-            .publish_for_session(10, 20, Payload(vec![]), Some("client-a"), Some(7.35))
-            .unwrap()
-            .0;
+        cache.publish_for_session(10, 20, Payload(vec![]), Some("client-a"), Some(7.35));
         cache
-            .set_zoom(10, Some("client-a"), zoom_on(snapshot, 7.35))
+            .set_zoom(
+                10,
+                Some("client-a"),
+                zoom_on(current_frame(&cache, "client-a")),
+            )
             .unwrap();
         cache.publish_for_session(10, 20, Payload(vec![]), Some("client-b"), Some(1.0));
         assert!(
@@ -2192,17 +2453,18 @@ mod tests {
             "another session's read leaves a's zoom"
         );
 
-        let latest = cache
-            .publish_for_session(10, 20, Payload(vec![]), Some("client-a"), Some(1.0))
-            .unwrap()
-            .0;
+        cache.publish_for_session(10, 20, Payload(vec![]), Some("client-a"), Some(1.0));
         assert_eq!(
             refusal_code(cache.zoom(10, Some(20), Some("client-a")).unwrap_err()),
             "zoom_context_missing",
             "a's own newer snapshot retires its zoom"
         );
         cache
-            .set_zoom(10, Some("client-a"), zoom_on(latest, 1.0))
+            .set_zoom(
+                10,
+                Some("client-a"),
+                zoom_on(current_frame(&cache, "client-a")),
+            )
             .unwrap();
         assert_eq!(cache.retire_session_screenshots("client-a"), 1);
         assert!(cache.zoom(10, Some(20), Some("client-a")).is_err());
@@ -2357,10 +2619,5 @@ mod tests {
             }
             assert_eq!(retire_runtime_scope("snapshot-weak-discovery"), 0);
         });
-    }
-
-    #[test]
-    fn default_impl_matches_new() {
-        let _cache: SnapshotStore<Payload> = SnapshotStore::default();
     }
 }

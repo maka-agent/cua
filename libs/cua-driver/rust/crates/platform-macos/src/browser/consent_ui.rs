@@ -376,9 +376,16 @@ pub async fn handle(
         }
         let candidates = distinct_elements(candidates);
         if let [element] = candidates.as_slice() {
-            let pressed = request
-                .action
-                .perform(|| unsafe { perform_action(*element as AXUIElementRef, "AXPress") });
+            // AXPress is a synchronous cross-process call that can block for
+            // seconds on a busy browser. Run it as one blocking section, with
+            // no await between the declared consent boundary and the press,
+            // so a cancelled caller cannot see "not started" and then have
+            // the press happen anyway.
+            let pressed = cua_driver_core::blocking::run_blocking_section(|| {
+                request
+                    .action
+                    .perform(|| unsafe { perform_action(*element as AXUIElementRef, "AXPress") })
+            });
             drop(trees);
             if pressed != kAXErrorSuccess {
                 return Err(BrowserRefusal::new(
@@ -441,10 +448,10 @@ mod tests {
             description: None,
             placeholder: None,
             subrole: None,
-            focused: None,
             identifier: None,
             help: None,
             actions: actions.iter().map(|value| (*value).to_owned()).collect(),
+            custom_actions: vec![],
             element_ptr: 7,
             depth,
             parent_element_index: None,
@@ -455,6 +462,7 @@ mod tests {
             max_value: None,
             enabled: None,
             selected: None,
+            url: None,
             in_web_content: false,
         }
     }
@@ -554,7 +562,7 @@ mod tests {
                 height: 800.0,
             },
             layer: 0,
-            z_index,
+            z_index: Some(z_index),
             is_on_screen: true,
             current_space_id: None,
             on_current_space: Some(true),

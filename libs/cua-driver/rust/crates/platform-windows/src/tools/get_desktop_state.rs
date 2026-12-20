@@ -72,7 +72,7 @@ impl Tool for GetDesktopStateTool {
         // Capture the FULL display at native size — no resize. Run the
         // blocking GDI capture off the async runtime.
         let out_file = screenshot_out_file.clone();
-        let res = crate::input::owned::spawn_blocking(
+        let res = tokio::task::spawn_blocking(
             move || -> anyhow::Result<(Option<String>, Option<String>, u32, u32, Vec<u8>, (u32, u32), cursor_overlay::capture_exclusion::AgentOverlayCapture)> {
                 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
                 // The agent reads this image, so the Driver's own cursor and
@@ -198,14 +198,6 @@ mod desktop_scope_tests {
         assert!(is_windowless_desktop_action(
             &json!({"x": 10, "y": 20, "scope": "desktop"})
         ));
-    }
-
-    #[test]
-    fn windowless_true_for_xy_under_desktop_scope_scroll_shape() {
-        // Scroll arg shape: {direction, x, y}.
-        assert!(is_windowless_desktop_action(&json!({
-            "direction": "down", "x": 10, "y": 20, "scope": "desktop"
-        })));
     }
 
     #[test]

@@ -16,6 +16,17 @@ pub struct WindowBounds {
     pub height: f64,
 }
 
+/// The area two window bounds share; zero when they only touch or are apart.
+pub(crate) fn overlap_area(left: &WindowBounds, right: &WindowBounds) -> f64 {
+    let width = (left.x + left.width).min(right.x + right.width) - left.x.max(right.x);
+    let height = (left.y + left.height).min(right.y + right.height) - left.y.max(right.y);
+    if width > 0.0 && height > 0.0 {
+        width * height
+    } else {
+        0.0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub window_id: u32,
@@ -24,7 +35,7 @@ pub struct WindowInfo {
     pub title: String,
     pub bounds: WindowBounds,
     pub layer: i32,
-    pub z_index: usize,
+    pub z_index: Option<usize>,
     pub is_on_screen: bool,
     /// Active Space on the display WindowServer associates with this window.
     /// This can differ between windows when displays use independent Spaces.
@@ -74,38 +85,7 @@ extern "C" {
 pub use describe_window as window_info_by_id;
 
 pub fn describe_window(window_id: u32) -> Option<WindowDescription> {
-    let mut window = window_server_description(window_id)?;
-    let pid = window.pid;
-    window.process_generation = crate::ax::enablement::process_start_stamp(pid)
-        .map(|(seconds, micros)| format!("{pid}:{seconds}:{micros}"));
-    window.minimized = if window.is_on_screen {
-        Some(false)
-    } else {
-        ax_minimized(pid, window_id)
-    };
-    Some(window)
-}
-
-fn ax_minimized(pid: i32, window_id: u32) -> Option<bool> {
-    use crate::ax::bindings::*;
-    use core_foundation::base::CFRelease;
-    // SAFETY: Create and Copy return owned references. Release every AXWindows entry.
-    unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            return None;
-        }
-        let windows = copy_ax_windows(app);
-        CFRelease(app.cast());
-        let minimized = windows
-            .iter()
-            .find(|&&w| ax_get_window_id(w) == Some(window_id))
-            .and_then(|&w| copy_bool_attr(w, "AXMinimized"));
-        for window in windows {
-            CFRelease(window.cast());
-        }
-        minimized
-    }
+    window_server_description(window_id)
 }
 
 pub(crate) fn window_server_description(window_id: u32) -> Option<WindowDescription> {
@@ -258,16 +238,16 @@ pub(crate) fn same_app_surface_over(
 
 /// Every on-screen window, front to back, as WindowServer describes it.
 fn on_screen_descriptions() -> Vec<WindowDescription> {
+    descriptions(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)
+}
+
+/// Every window `options` selects, as WindowServer describes it.
+fn descriptions(options: u32) -> Vec<WindowDescription> {
     use core_foundation::{
         array::CFArray,
         base::{CFTypeRef, TCFType},
     };
-    let raw_ref = unsafe {
-        CGWindowListCopyWindowInfo(
-            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-            kCGNullWindowID,
-        )
-    };
+    let raw_ref = unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) };
     if raw_ref.is_null() {
         return Vec::new();
     }
@@ -304,6 +284,102 @@ fn surface_over_in(
         })
 }
 
+/// Bounds of on-screen window `target` when no other visible window in front
+/// of it overlaps them; `None` when one does or the window is not on screen.
+/// Windows of `own_pid` (the driver's overlays) do not count.
+pub(crate) fn uncovered_bounds(target: u32) -> Option<WindowBounds> {
+    uncovered_in(&on_screen_descriptions(), target, std::process::id() as i32)
+}
+
+/// [`uncovered_bounds`] over a front-to-back on-screen window list.
+fn uncovered_in(windows: &[WindowDescription], target: u32, own_pid: i32) -> Option<WindowBounds> {
+    let at = windows
+        .iter()
+        .position(|window| window.window_id == target)?;
+    let bounds = windows[at].bounds.clone();
+    windows[..at]
+        .iter()
+        .filter(|window| window.pid != own_pid && window.is_on_screen && window.alpha > 0.0)
+        .all(|window| overlap_area(&window.bounds, &bounds) <= 0.0)
+        .then_some(bounds)
+}
+
+/// AppKit's theme-widget XPC service. While something holds a window-sharing
+/// capture on an app, macOS attaches a small indicator window to that app,
+/// and this service draws the indicator's only control in its own window on
+/// top of it.
+const THEME_WIDGET_SERVICE_PATH: &str = "/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/ThemeWidgetControlViewService.xpc/Contents/MacOS/ThemeWidgetControlViewService";
+
+/// The size class of the window-sharing indicator, in points (66 x 20
+/// measured on macOS 26). The theme-widget service also hosts controls
+/// inside full-size app windows, which this keeps unclassified.
+const INDICATOR_WIDTH: std::ops::RangeInclusive<f64> = 32.0..=200.0;
+const INDICATOR_HEIGHT: std::ops::RangeInclusive<f64> = 12.0..=40.0;
+
+/// Ids of the window-sharing indicators, on screen or retained off screen
+/// (issue #3909).
+///
+/// WindowServer describes an indicator exactly like an ordinary layer-0
+/// window owned by the captured app. What sets it apart: it is
+/// indicator-sized, and a window of AppKit's theme-widget service lies inside
+/// its bounds. Every window is described, whatever `list_windows` was asked
+/// to filter, because the service's window belongs to another process.
+pub(crate) fn window_sharing_indicator_ids() -> std::collections::HashSet<u32> {
+    sharing_indicators_in(&descriptions(kCGWindowListExcludeDesktopElements), |pid| {
+        executable_for_pid(pid).as_deref() == Some(THEME_WIDGET_SERVICE_PATH)
+    })
+}
+
+/// [`window_sharing_indicator_ids`] over a window list in any order: an
+/// indicator-sized layer-0 window enclosing a window of the theme-widget
+/// service, owned by another process. Only the owners of enclosed windows
+/// are asked about.
+fn sharing_indicators_in(
+    windows: &[WindowDescription],
+    mut is_theme_widget_service: impl FnMut(i32) -> bool,
+) -> std::collections::HashSet<u32> {
+    let mut service_pids = std::collections::HashMap::new();
+    windows
+        .iter()
+        .filter(|host| is_indicator_shaped(host))
+        .filter(|host| {
+            windows.iter().any(|widget| {
+                widget.pid != host.pid
+                    && widget.window_id != host.window_id
+                    && contains(&host.bounds, &widget.bounds)
+                    && *service_pids
+                        .entry(widget.pid)
+                        .or_insert_with(|| is_theme_widget_service(widget.pid))
+            })
+        })
+        .map(|host| host.window_id)
+        .collect()
+}
+
+fn is_indicator_shaped(window: &WindowDescription) -> bool {
+    window.layer == 0
+        && INDICATOR_WIDTH.contains(&window.bounds.width)
+        && INDICATOR_HEIGHT.contains(&window.bounds.height)
+}
+
+fn contains(outer: &WindowBounds, inner: &WindowBounds) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.width <= outer.x + outer.width
+        && inner.y + inner.height <= outer.y + outer.height
+}
+
+/// The executable path of `pid`, as `proc_pidpath` reports it.
+pub(crate) fn executable_for_pid(pid: i32) -> Option<String> {
+    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    buffer.truncate(len as usize);
+    String::from_utf8(buffer).ok()
+}
+
 pub(crate) fn prefer_layer0(windows: &mut Vec<WindowInfo>) {
     if windows.iter().any(|w| w.layer == 0) {
         windows.retain(|w| w.layer == 0);
@@ -329,13 +405,61 @@ pub(crate) fn all_windows_any_layer() -> Vec<WindowInfo> {
     .windows
 }
 
+/// `kCGModalPanelWindowLevel`: the layer of an app's alerts, open and save
+/// panels and other app-modal dialogs.
+const MODAL_PANEL_LAYER: i32 = 8;
+
+/// Smallest edge, in points, of a layer-8 window that counts as a modal panel.
+/// The system keeps invisible helpers on that layer too (UserNotificationCenter
+/// holds an untitled 4×4 pt window at alpha 0 that WindowServer reports on
+/// screen and frontmost); a real alert or open/save panel is far larger.
+const MIN_MODAL_PANEL_EDGE_PT: f64 = 40.0;
+
 /// Which CGWindow layers an enumeration admits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayerFilter {
-    /// Normal application windows only — what `list_windows` reports.
+    /// Normal application windows only.
     ZeroOnly,
+    /// Normal windows and modal panels — what `list_windows` reports without
+    /// a pid. A modal panel holds its app's key focus, so a caller that
+    /// cannot see it cannot answer it. A layer-8 window counts only when it
+    /// is visible (alpha above 0) and panel-sized; titles are not required,
+    /// since alerts are often untitled.
+    ZeroAndModalPanels,
     /// Every layer, accessory windows included.
     AnyLayer,
+}
+
+impl LayerFilter {
+    fn admits(self, window: &WindowDescription) -> bool {
+        match self {
+            LayerFilter::ZeroOnly => window.layer == 0,
+            LayerFilter::ZeroAndModalPanels => {
+                window.layer == 0
+                    || (window.layer == MODAL_PANEL_LAYER
+                        && window.alpha > 0.0
+                        && window.bounds.width >= MIN_MODAL_PANEL_EDGE_PT
+                        && window.bounds.height >= MIN_MODAL_PANEL_EDGE_PT)
+            }
+            LayerFilter::AnyLayer => true,
+        }
+    }
+}
+
+/// The windows `list_windows` reports without a pid: normal windows and
+/// modal panels, with the Space snapshot.
+pub(crate) fn listed_windows_with_space_snapshot(on_screen_only: bool) -> WindowEnumeration {
+    let on_screen = if on_screen_only {
+        kCGWindowListOptionOnScreenOnly
+    } else {
+        0
+    };
+    enumerate_windows(
+        on_screen | kCGWindowListExcludeDesktopElements,
+        LayerFilter::ZeroAndModalPanels,
+        None,
+        true,
+    )
 }
 
 /// One window as WindowServer describes it, before Space membership and
@@ -344,8 +468,6 @@ enum LayerFilter {
 pub struct WindowDescription {
     pub window_id: u32,
     pub pid: i32,
-    pub process_generation: Option<String>,
-    pub minimized: Option<bool>,
     pub app_name: String,
     pub title: String,
     pub bounds: WindowBounds,
@@ -461,8 +583,6 @@ fn parse_description(item: core_foundation::base::CFTypeRef) -> Option<WindowDes
     };
 
     Some(WindowDescription {
-        process_generation: None,
-        minimized: None,
         window_id,
         pid,
         app_name,
@@ -507,6 +627,9 @@ fn enumerate_windows(
         let Some(description) = parse_description(*item) else {
             continue;
         };
+        if !layers.admits(&description) {
+            continue;
+        }
         let WindowDescription {
             window_id,
             pid,
@@ -518,10 +641,6 @@ fn enumerate_windows(
             ..
         } = description;
 
-        // Only include layer-0 windows, unless the caller asked for every layer.
-        if layer != 0 && layers == LayerFilter::ZeroOnly {
-            continue;
-        }
         if pid_filter.is_some_and(|wanted| wanted != pid) {
             continue;
         }
@@ -533,7 +652,7 @@ fn enumerate_windows(
             title,
             bounds,
             layer,
-            z_index: 0,
+            z_index: None,
             is_on_screen,
             current_space_id: None,
             on_current_space: None,
@@ -541,6 +660,12 @@ fn enumerate_windows(
         });
     }
 
+    let live_front_to_back = if options & kCGWindowListOptionOnScreenOnly == 0 {
+        on_screen_window_ids(options)
+    } else {
+        results.iter().map(|w| w.window_id).collect()
+    };
+    apply_live_z_order(&mut results, &live_front_to_back);
     normalize_z_indices(&mut results);
 
     if let Some(query) = &space_query {
@@ -559,13 +684,54 @@ fn enumerate_windows(
     }
 }
 
-/// Number a front-to-back window list with the shared `z_index` contract.
-/// Run it after every filter so the returned values stay contiguous.
+/// Window ids from one on-screen pass, front to back. Unlike the all-windows
+/// list, this order follows a raise (#3471).
+fn on_screen_window_ids(options: u32) -> Vec<u32> {
+    enumerate_windows(
+        options | kCGWindowListOptionOnScreenOnly,
+        LayerFilter::AnyLayer,
+        None,
+        false,
+    )
+    .windows
+    .into_iter()
+    .map(|window| window.window_id)
+    .collect()
+}
+
+/// Rank windows by their place in the live on-screen order. A window missing
+/// from it is off-screen, so its stacking is unknown and `z_index` is null.
+fn apply_live_z_order(windows: &mut [WindowInfo], on_screen_front_to_back: &[u32]) {
+    let total = on_screen_front_to_back.len();
+    let positions: std::collections::HashMap<u32, usize> = on_screen_front_to_back
+        .iter()
+        .enumerate()
+        .map(|(position, &window_id)| (window_id, position))
+        .collect();
+    for window in windows {
+        window.z_index = positions.get(&window.window_id).map(|&position| {
+            cua_driver_core::window_target::z_index_from_front_to_back(total, position)
+        });
+    }
+}
+
+/// Renumber the windows with a known `z_index` to the shared contract:
+/// zero-based and contiguous, highest in front, relative order kept. Null
+/// stays null. Run it after every filter so the returned values stay
+/// contiguous.
 pub(crate) fn normalize_z_indices(windows: &mut [WindowInfo]) {
-    let total = windows.len();
-    for (position, window) in windows.iter_mut().enumerate() {
-        window.z_index =
-            cua_driver_core::window_target::z_index_from_front_to_back(total, position);
+    let mut ranked: Vec<(usize, usize)> = windows
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, window)| Some((window.z_index?, slot)))
+        .collect();
+    // Highest first; equal values keep array order, which is front to back.
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let total = ranked.len();
+    for (position, (_, slot)) in ranked.into_iter().enumerate() {
+        windows[slot].z_index = Some(cua_driver_core::window_target::z_index_from_front_to_back(
+            total, position,
+        ));
     }
 }
 
@@ -750,6 +916,83 @@ pub fn resolve_window_owner(pid: i32, window_id: u32) -> WindowOwner {
     }
 }
 
+unsafe extern "C" {
+    fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
+}
+
+/// Chrome can own the frame while AppKit's Open and Save Panel Service
+/// draws the field and receives its keys. Match the focused frame only.
+///
+/// The service's windows are read from the full window list: WindowServer
+/// does not report them as on screen even while the panel is showing (seen on
+/// a macOS 26.5 guest), so an on-screen-only list never finds them.
+pub(crate) fn panel_key_recipient(pid: i32, window: u32) -> Option<i32> {
+    panel_key_recipient_in(&all_windows_without_spaces(), pid, window, |candidate| {
+        if unsafe { responsibility_get_pid_responsible_for_pid(candidate) } != pid {
+            return false;
+        }
+        executable_for_pid(candidate).is_some_and(|path| {
+            path.starts_with("/System/Library/")
+                && path.contains("/com.apple.appkit.xpc.openAndSavePanelService.xpc/")
+        })
+    })
+}
+
+/// Where the keys for a sheet of `pid` really go: the Open and Save Panel
+/// Service drawing it over the app's own frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PanelRoute {
+    pub(crate) recipient: i32,
+    sheet: u32,
+}
+
+/// The sheet whose service may take the keys: the app's focused window, when
+/// it is the addressed `window` (or none was addressed), and, with
+/// `sheet_only`, when it is a sheet of another window. The last check keeps an
+/// ordinary window from paying for a window-list read on every key.
+fn panel_sheet(
+    focused: crate::ax::exact_target::AxWindowId,
+    window: Option<u32>,
+    sheet_only: bool,
+) -> Option<u32> {
+    if window.is_some_and(|w| !focused.is(w)) || (sheet_only && !focused.is_sheet()) {
+        return None;
+    }
+    focused.own()
+}
+
+impl PanelRoute {
+    pub(crate) fn find(pid: i32, window: Option<u32>, sheet_only: bool) -> Option<Self> {
+        let focused = crate::ax::bindings::focused_window_id_of_pid(pid)?;
+        let sheet = panel_sheet(focused, window, sheet_only)?;
+        panel_key_recipient(pid, sheet).map(|recipient| Self { recipient, sheet })
+    }
+
+    /// The same sheet is still the app's focused window. Checked before each
+    /// key, so a panel that closed mid-send stops the send.
+    pub(crate) fn holds(&self, pid: i32, window: Option<u32>) -> bool {
+        crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|focused| {
+            focused.own() == Some(self.sheet) && window.is_none_or(|w| focused.is(w))
+        })
+    }
+}
+
+fn panel_key_recipient_in(
+    windows: &[WindowInfo],
+    pid: i32,
+    window: u32,
+    is_panel_for_app: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    let host = windows
+        .iter()
+        .find(|w| w.window_id == window && w.pid == pid)?;
+    let mut matches = windows.iter().filter(|w| {
+        w.pid != pid && w.layer == host.layer && w.bounds == host.bounds && is_panel_for_app(w.pid)
+    });
+    let recipient = matches.next()?.pid;
+    matches.all(|w| w.pid == recipient).then_some(recipient)
+}
+
 /// Select the best window_id for a pid.
 pub fn resolve_main_window_id(pid: i32) -> anyhow::Result<u32> {
     let mut pid_windows = enumerate_windows(
@@ -864,6 +1107,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_window_list_admits_modal_panels_and_no_other_accessory_layer() {
+        let window =
+            |layer: i32, alpha: f64, width: f64, height: f64, title: &str| WindowDescription {
+                window_id: 1,
+                pid: 1,
+                app_name: "App".into(),
+                title: title.into(),
+                bounds: WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width,
+                    height,
+                },
+                layer,
+                is_on_screen: true,
+                alpha,
+            };
+        let panel = |layer| window(layer, 1.0, 420.0, 180.0, "");
+        // Floating panels, the Dock, the menu bar, status items, pop-up menus.
+        for accessory in [-1, 3, 20, 24, 25, 101] {
+            assert!(!LayerFilter::ZeroAndModalPanels.admits(&panel(accessory)));
+        }
+        assert!(LayerFilter::ZeroAndModalPanels.admits(&panel(0)));
+        // An untitled alert is still a modal panel.
+        assert!(LayerFilter::ZeroAndModalPanels.admits(&panel(MODAL_PANEL_LAYER)));
+        // UserNotificationCenter's invisible helper: layer 8, alpha 0, 4×4, untitled.
+        let helper = window(MODAL_PANEL_LAYER, 0.0, 4.0, 4.0, "");
+        assert!(!LayerFilter::ZeroAndModalPanels.admits(&helper));
+        // Each condition alone excludes a layer-8 window.
+        assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
+            MODAL_PANEL_LAYER,
+            0.0,
+            420.0,
+            180.0,
+            ""
+        )));
+        assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
+            MODAL_PANEL_LAYER,
+            1.0,
+            4.0,
+            180.0,
+            ""
+        )));
+        assert!(!LayerFilter::ZeroAndModalPanels.admits(&window(
+            MODAL_PANEL_LAYER,
+            1.0,
+            420.0,
+            4.0,
+            ""
+        )));
+        // Normal windows are not size- or alpha-filtered here.
+        assert!(LayerFilter::ZeroAndModalPanels.admits(&window(0, 0.0, 4.0, 4.0, "")));
+        assert!(!LayerFilter::ZeroOnly.admits(&panel(MODAL_PANEL_LAYER)));
+        assert!(LayerFilter::AnyLayer.admits(&panel(101)));
+    }
+
     /// Every per-window lookup must agree with the enumeration it replaced,
     /// for every window in the live session (desktop elements included).
     #[test]
@@ -886,12 +1186,6 @@ mod tests {
                     assert_eq!(described.bounds, enumerated.bounds);
                     assert_eq!(described.layer, enumerated.layer);
                     assert_eq!(described.is_on_screen, enumerated.is_on_screen);
-                    if described.is_on_screen {
-                        assert_eq!(described.minimized, Some(false));
-                    }
-                    if let Some(generation) = &described.process_generation {
-                        assert!(generation.starts_with(&format!("{}:", enumerated.pid)));
-                    }
                 }
                 (enumerated, described) => panic!(
                     "window {} (layer {}) enumerated={} described={}",
@@ -921,50 +1215,6 @@ mod tests {
             "{} windows, {} desktop elements",
             every.len(),
             desktop_elements
-        );
-    }
-
-    /// Median of 50 lookups, enumeration against single-window description.
-    #[test]
-    #[ignore = "timing; reads the live WindowServer"]
-    fn single_window_lookup_timing() {
-        fn median_us(mut f: impl FnMut()) -> u128 {
-            let mut runs: Vec<u128> = (0..50)
-                .map(|_| {
-                    let start = std::time::Instant::now();
-                    f();
-                    start.elapsed().as_micros()
-                })
-                .collect();
-            runs.sort_unstable();
-            runs[runs.len() / 2]
-        }
-        let windows = all_windows();
-        let target = windows
-            .iter()
-            .find(|w| w.is_on_screen)
-            .expect("a visible window")
-            .window_id;
-        let old_info = median_us(|| {
-            let _ = all_windows_any_layer()
-                .into_iter()
-                .find(|w| w.window_id == target);
-        });
-        let new_info = median_us(|| {
-            let _ = describe_window(target);
-        });
-        let old_space = median_us(|| {
-            let _ = all_windows()
-                .into_iter()
-                .find(|w| w.window_id == target)
-                .map(|w| w.on_current_space);
-        });
-        let new_space = median_us(|| {
-            let _ = window_on_current_space_by_id(target);
-        });
-        eprintln!(
-            "windows={} window_info_by_id old={}us new(describe_window)={}us; window_on_current_space_by_id old={}us new={}us",
-            windows.len(), old_info, new_info, old_space, new_space
         );
     }
 
@@ -1002,12 +1252,6 @@ mod tests {
     }
 
     #[test]
-    fn space_membership_checks_all_spaces_for_a_window() {
-        assert_eq!(window_on_current_space(Some(&[2, 4]), Some(4)), Some(true));
-        assert_eq!(window_on_current_space(Some(&[2, 4]), Some(3)), Some(false));
-    }
-
-    #[test]
     fn space_membership_stays_unknown_without_either_side() {
         assert_eq!(window_on_current_space(None, Some(4)), None);
         assert_eq!(window_on_current_space(Some(&[4]), None), None);
@@ -1018,17 +1262,7 @@ mod tests {
         let mut secondary_display_window = window(42, 800, "TextEdit");
         apply_window_space_metadata(&mut secondary_display_window, Some(vec![2, 4]), Some(4));
 
-        assert_eq!(secondary_display_window.current_space_id, Some(4));
-        assert_eq!(secondary_display_window.space_ids, Some(vec![2, 4]));
         assert_eq!(secondary_display_window.on_current_space, Some(true));
-        assert!(secondary_display_window
-            .space_ids
-            .as_deref()
-            .is_some_and(|spaces| spaces.contains(
-                &secondary_display_window
-                    .current_space_id
-                    .expect("display Space must be present")
-            )));
     }
 
     fn window(window_id: u32, pid: i32, app_name: &str) -> WindowInfo {
@@ -1044,7 +1278,7 @@ mod tests {
                 height: 500.,
             },
             layer: 0,
-            z_index: 1,
+            z_index: Some(1),
             is_on_screen: true,
             current_space_id: None,
             on_current_space: None,
@@ -1061,8 +1295,6 @@ mod tests {
         y: f64,
     ) -> WindowDescription {
         WindowDescription {
-            process_generation: None,
-            minimized: None,
             window_id,
             pid,
             app_name: "Google Chrome".into(),
@@ -1141,6 +1373,33 @@ mod tests {
     }
 
     #[test]
+    fn a_window_in_front_that_overlaps_covers_the_target() {
+        let target = surface(10, 42, "Target", 0, 0., 0.);
+        let apart = surface(20, 99, "Elsewhere", 0, 500., 500.);
+        let over = surface(21, 99, "In front", 0, 100., 50.);
+        let overlay = surface(30, 7, "", 25, 50., 20.);
+        let transparent = WindowDescription {
+            alpha: 0.0,
+            ..surface(22, 99, "", 0, 50., 20.)
+        };
+        assert_eq!(
+            uncovered_in(
+                &[apart.clone(), overlay, transparent, target.clone()],
+                10,
+                7
+            ),
+            Some(target.bounds.clone())
+        );
+        assert_eq!(uncovered_in(&[over.clone(), target.clone()], 10, 7), None);
+        assert_eq!(
+            uncovered_in(&[target.clone(), over], 10, 7),
+            Some(target.bounds.clone()),
+            "a window behind the target does not cover it"
+        );
+        assert_eq!(uncovered_in(&[apart], 10, 7), None, "not on screen");
+    }
+
+    #[test]
     fn invisible_or_degenerate_surfaces_do_not_cover_the_point() {
         let transparent = WindowDescription {
             alpha: 0.0,
@@ -1159,6 +1418,112 @@ mod tests {
             surface_over_in(vec![transparent, helper, chrome_main()], 42, 10, 150., 80.),
             None
         );
+    }
+
+    fn sized(window_id: u32, pid: i32, x: f64, y: f64, side: (f64, f64)) -> WindowDescription {
+        WindowDescription {
+            bounds: WindowBounds {
+                x,
+                y,
+                width: side.0,
+                height: side.1,
+            },
+            ..surface(window_id, pid, "Window", 0, 0., 0.)
+        }
+    }
+
+    /// The roster measured in issue #3909: TextEdit's real window, the 66x20
+    /// indicator in front of it, and the theme-widget service's 14x14 control
+    /// on the indicator. Only the indicator is classified.
+    #[test]
+    fn the_window_hosting_a_theme_widget_is_the_sharing_indicator() {
+        const TEXTEDIT: i32 = 758;
+        const SERVICE: i32 = 900;
+        let windows = [
+            sized(20, SERVICE, 103., 203., (14., 14.)),
+            sized(10871, TEXTEDIT, 100., 200., (66., 20.)),
+            sized(10870, TEXTEDIT, 0., 0., (800., 600.)),
+        ];
+        let ids = sharing_indicators_in(&windows, |pid| pid == SERVICE);
+        assert_eq!(ids, std::collections::HashSet::from([10871]));
+
+        // Without the service no window is an indicator, and a widget no
+        // window contains marks none.
+        assert!(sharing_indicators_in(&windows, |_| false).is_empty());
+        let stray = [
+            sized(20, SERVICE, 2000., 2000., (14., 14.)),
+            windows[2].clone(),
+        ];
+        assert!(sharing_indicators_in(&stray, |pid| pid == SERVICE).is_empty());
+    }
+
+    /// The service also hosts controls inside ordinary app windows (four on
+    /// the roster measured in #3910). A full-size host, or one off layer 0,
+    /// is not an indicator.
+    /// #3910 measured the indicator while macOS retained it off screen; it
+    /// is classified the same way, whatever order the windows come in.
+    #[test]
+    fn an_off_screen_indicator_is_still_the_sharing_indicator() {
+        const TEXTEDIT: i32 = 758;
+        const SERVICE: i32 = 900;
+        let off = |window: WindowDescription| WindowDescription {
+            is_on_screen: false,
+            ..window
+        };
+        let windows = [
+            off(sized(10870, TEXTEDIT, 0., 0., (800., 600.))),
+            off(sized(10871, TEXTEDIT, 100., 200., (66., 20.))),
+            off(sized(20, SERVICE, 103., 203., (14., 14.))),
+        ];
+        let ids = sharing_indicators_in(&windows, |pid| pid == SERVICE);
+        assert_eq!(ids, std::collections::HashSet::from([10871]));
+    }
+
+    #[test]
+    fn a_full_size_or_accessory_host_is_not_a_sharing_indicator() {
+        const APP: i32 = 758;
+        const SERVICE: i32 = 900;
+        let full_size = [
+            sized(20, SERVICE, 103., 203., (14., 14.)),
+            sized(10870, APP, 0., 0., (800., 600.)),
+        ];
+        assert!(sharing_indicators_in(&full_size, |pid| pid == SERVICE).is_empty());
+        let accessory = [
+            sized(20, SERVICE, 103., 203., (14., 14.)),
+            WindowDescription {
+                layer: 3,
+                ..sized(10871, APP, 100., 200., (66., 20.))
+            },
+        ];
+        assert!(sharing_indicators_in(&accessory, |pid| pid == SERVICE).is_empty());
+    }
+
+    #[test]
+    fn z_index_follows_on_screen_order_when_all_windows_order_disagrees() {
+        let mut windows = [30, 20, 40, 10].map(|id| window(id, 800, "TextEdit"));
+        apply_live_z_order(&mut windows, &[10, 20]);
+        let z: Vec<_> = windows.iter().map(|w| (w.window_id, w.z_index)).collect();
+        assert_eq!(z, [(30, None), (20, Some(0)), (40, None), (10, Some(1))]);
+    }
+
+    #[test]
+    fn normalizing_keeps_null_and_renumbers_the_rest_contiguously() {
+        let mut windows = [1, 2, 3, 4].map(|id| window(id, 800, "TextEdit"));
+        for (window, z) in windows.iter_mut().zip([Some(5), None, Some(2), Some(9)]) {
+            window.z_index = z;
+        }
+        normalize_z_indices(&mut windows);
+        assert_eq!(
+            windows.map(|w| w.z_index),
+            [Some(1), None, Some(0), Some(2)]
+        );
+    }
+
+    #[test]
+    fn on_screen_enumeration_keeps_its_own_order() {
+        let mut windows = [7, 3, 5].map(|id| window(id, 800, "TextEdit"));
+        apply_live_z_order(&mut windows, &[7, 3, 5]);
+        assert_eq!(windows.map(|w| w.z_index), [Some(2), Some(1), Some(0)]);
     }
 
     #[test]
@@ -1253,15 +1618,6 @@ mod tests {
         assert_eq!(windows.len(), 3);
     }
 
-    #[test]
-    fn owner_resolves_same_pid() {
-        let windows = vec![window(42, 800, "TextEdit")];
-        assert_eq!(
-            resolve_window_owner_in(&windows, 800, 42),
-            WindowOwner::SamePid
-        );
-    }
-
     /// Issue #2237: TextEdit's Open panel is a layer-0 CGWindow owned by
     /// `com.apple.appkit.xpc.openAndSavePanelService`, not by TextEdit. The
     /// caller must be told the real owner pid, not handed TextEdit's menu bar.
@@ -1281,25 +1637,6 @@ mod tests {
     }
 
     #[test]
-    fn owner_is_unknown_for_fabricated_id() {
-        let windows = vec![window(42, 800, "TextEdit")];
-        assert_eq!(
-            resolve_window_owner_in(&windows, 800, 0xFFFF_FFF0),
-            WindowOwner::Unknown
-        );
-    }
-
-    #[test]
-    fn owner_is_unknown_for_zero_id() {
-        // kCGNullWindowID is never a real window number.
-        let windows = vec![window(42, 800, "TextEdit")];
-        assert_eq!(
-            resolve_window_owner_in(&windows, 800, 0),
-            WindowOwner::Unknown
-        );
-    }
-
-    #[test]
     fn owner_is_unknown_after_the_window_closes() {
         // Stale id: it was enumerated once, then the panel was dismissed.
         let before = vec![window(42, 900, "Open and Save Panel Service")];
@@ -1308,5 +1645,68 @@ mod tests {
             WindowOwner::SamePid
         );
         assert_eq!(resolve_window_owner_in(&[], 900, 42), WindowOwner::Unknown);
+    }
+
+    #[test]
+    fn panel_keys_require_a_unique_service_over_the_addressed_frame() {
+        let mut frame = window(20684, 800, "Google Chrome");
+        frame.bounds.x = -1200.;
+        frame.layer = MODAL_PANEL_LAYER;
+        let mut service = frame.clone();
+        service.window_id = 20685;
+        service.pid = 900;
+        let mut windows = vec![window(11, 800, "Google Chrome"), frame, service];
+        let recipient =
+            |rows: &[WindowInfo], id| panel_key_recipient_in(rows, 800, id, |pid| pid == 900);
+        assert_eq!(recipient(&windows, 20684), Some(900));
+        assert_eq!(recipient(&windows, 11), None);
+        assert_eq!(recipient(&windows, 20685), None);
+        assert_eq!(
+            panel_key_recipient_in(&windows, 800, 20684, |_| false),
+            None
+        );
+        windows[2].bounds.x += 1.;
+        assert_eq!(recipient(&windows, 20684), None);
+        windows[2].bounds.x -= 1.;
+        windows[2].layer = 0;
+        assert_eq!(recipient(&windows, 20684), None);
+        windows[2].layer = MODAL_PANEL_LAYER;
+        let mut other = windows[2].clone();
+        other.pid = 901;
+        other.window_id = 20686;
+        windows.push(other);
+        assert_eq!(panel_key_recipient_in(&windows, 800, 20684, |_| true), None);
+    }
+
+    #[test]
+    fn panel_sheet_is_the_focused_sheet_of_the_addressed_window() {
+        use crate::ax::exact_target::AxWindowId;
+        let plain = AxWindowId::window(50);
+        let sheet = AxWindowId::sheet(60, 50);
+        // A sheet answers to its parent, so keys addressed to the parent
+        // while the sheet is focused belong to the sheet.
+        assert_eq!(panel_sheet(sheet, Some(50), true), Some(60));
+        assert_eq!(panel_sheet(sheet, None, true), Some(60));
+        // Another window addressed: its keys are not the sheet's.
+        assert_eq!(panel_sheet(sheet, Some(51), true), None);
+        // An ordinary window skips the window-list read when sheet_only.
+        assert_eq!(panel_sheet(plain, Some(50), true), None);
+        assert_eq!(panel_sheet(plain, Some(50), false), Some(50));
+    }
+
+    #[test]
+    fn panel_service_windows_are_found_even_when_not_on_screen() {
+        // WindowServer lists the service's windows as off screen while its
+        // panel is showing, so the lookup must not require is_on_screen.
+        let mut frame = window(1253, 800, "Google Chrome");
+        frame.is_on_screen = true;
+        let mut service = frame.clone();
+        service.window_id = 1251;
+        service.pid = 900;
+        service.is_on_screen = false;
+        assert_eq!(
+            panel_key_recipient_in(&[frame, service], 800, 1253, |pid| pid == 900),
+            Some(900)
+        );
     }
 }

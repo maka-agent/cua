@@ -12,23 +12,17 @@
 //! when the owning snapshot, session, or runtime generation is retired.
 //!
 //! The registry grants no screenshot or action permission. Callers must pass
-//! already-authorized image bytes and must independently authorize every action.
+//! already-authorized PNG bytes and must independently authorize every action.
 //! In particular, this foundation is not wired into platform adapters, action
 //! dispatch, session hooks, or permission checks. That P1 integration remains
 //! required before a capture ID can authorize or drive any production action.
 //! Target-specific bounds and coordinate semantics must be revalidated there.
 //!
-//! Ordinary captures are consumed once and expire by TTL. Explicit window
-//! observations instead remain reusable until snapshot replacement, real frame
-//! invalidation, owner retirement or bounded storage eviction. They require a
-//! trusted current full window frame at every action admission.
-//!
 //! TTL cleanup is bounded and lazy: [`CaptureService::prune_expired`] scans at
-//! most `max_captures` entries and drops expired image references. An eventual
+//! most `max_captures` entries and drops expired PNG references. An eventual
 //! runtime owner must call it from its maintenance/metrics path if no store or
 //! lookup traffic is occurring.
 
-use crate::tool::NativeWindowFrame;
 use image::{ImageDecoder, Limits};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -42,22 +36,6 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub(crate) const DEFAULT_MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
-
-/// The producer's actual encoded image format, independent of facade labels.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ScreenshotCodec {
-    Png,
-    Jpeg,
-}
-
-impl ScreenshotCodec {
-    pub fn mime_type(self) -> &'static str {
-        match self {
-            Self::Png => "image/png",
-            Self::Jpeg => "image/jpeg",
-        }
-    }
-}
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct CaptureId {
@@ -207,12 +185,10 @@ impl NativeActionDimensions {
     }
 }
 
-/// Mapping from screenshot pixels to action coordinates.
+/// Continuous affine mapping from screenshot pixels to action coordinates.
 ///
-/// [`Self::new`] preserves continuous affine behavior:
+/// For a screenshot point `(x, y)`, the action point is:
 /// `((m11*x) + (m12*y) + tx, (m21*x) + (m22*y) + ty)`.
-/// [`Self::from_dimensions`] additionally preserves its explicit integer
-/// rectangle mapping for integral points within the encoded image.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenshotToActionTransform {
     m11: f64,
@@ -221,37 +197,6 @@ pub struct ScreenshotToActionTransform {
     m22: f64,
     tx: f64,
     ty: f64,
-    rectangle: Option<RectangleRatio>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RectangleRatio {
-    offset: [i32; 2],
-    encoded: EncodedScreenshotDimensions,
-    native: NativeActionDimensions,
-}
-
-impl RectangleRatio {
-    fn apply_integral(self, x: f64, y: f64) -> Option<(f64, f64)> {
-        let bounded_integer = |value: f64, extent: u32| {
-            value.is_finite() && value.fract() == 0.0 && value >= 0.0 && value < f64::from(extent)
-        };
-        if !bounded_integer(x, self.encoded.width) || !bounded_integer(y, self.encoded.height) {
-            return None;
-        }
-        // Each factor fits u32, so the u64 product and resulting integer are
-        // exact. Checked operations keep that boundary explicit.
-        let scale = |point: f64, native: u32, encoded: u32| {
-            (point as u64)
-                .checked_mul(u64::from(native))?
-                .checked_div(u64::from(encoded))
-                .map(|mapped| mapped as f64)
-        };
-        Some((
-            scale(x, self.native.width, self.encoded.width)? + f64::from(self.offset[0]),
-            scale(y, self.native.height, self.encoded.height)? + f64::from(self.offset[1]),
-        ))
-    }
 }
 
 impl ScreenshotToActionTransform {
@@ -278,53 +223,7 @@ impl ScreenshotToActionTransform {
             m22,
             tx,
             ty,
-            rectangle: None,
         })
-    }
-
-    /// Construct a zero-origin rectangle mapping from actual image extents.
-    ///
-    /// Both dimension types already require nonzero extents. Integral points
-    /// inside the image use exact integer multiplication/division, truncated
-    /// toward zero. If either coordinate is fractional or outside the image,
-    /// `apply` retains the continuous ratio mapping; this constructor grants no
-    /// action admission. Arbitrary affine coefficients are never recognized as
-    /// rectangle provenance by inspection.
-    pub fn from_dimensions(
-        encoded: EncodedScreenshotDimensions,
-        native: NativeActionDimensions,
-    ) -> Self {
-        Self {
-            m11: f64::from(native.width) / f64::from(encoded.width),
-            m12: 0.0,
-            m21: 0.0,
-            m22: f64::from(native.height) / f64::from(encoded.height),
-            tx: 0.0,
-            ty: 0.0,
-            rectangle: Some(RectangleRatio {
-                encoded,
-                native,
-                offset: [0, 0],
-            }),
-        }
-    }
-
-    /// Map a real cropped native image into its full window frame. Integer
-    /// image points retain rectangle-ratio truncation before the crop offset.
-    pub fn from_cropped_dimensions(
-        encoded: EncodedScreenshotDimensions,
-        image: NativeActionDimensions,
-        offset: [i32; 2],
-    ) -> Self {
-        let mut transform = Self::from_dimensions(encoded, image);
-        transform.tx = f64::from(offset[0]);
-        transform.ty = f64::from(offset[1]);
-        transform.rectangle = Some(RectangleRatio {
-            encoded,
-            native: image,
-            offset,
-        });
-        transform
     }
 
     pub fn identity() -> Self {
@@ -335,14 +234,10 @@ impl ScreenshotToActionTransform {
             m22: 1.0,
             tx: 0.0,
             ty: 0.0,
-            rectangle: None,
         }
     }
 
     pub fn apply(self, x: f64, y: f64) -> (f64, f64) {
-        if let Some(mapped) = self.rectangle.and_then(|ratio| ratio.apply_integral(x, y)) {
-            return mapped;
-        }
         (
             self.m11.mul_add(x, self.m12.mul_add(y, self.tx)),
             self.m21.mul_add(x, self.m22.mul_add(y, self.ty)),
@@ -368,11 +263,7 @@ impl ScreenshotToActionTransform {
         Ok(())
     }
 
-    /// Compose affine coefficients, applying `self` first and `next` second.
-    ///
-    /// The result is a continuous affine transform. Explicit rectangle
-    /// provenance and its native integer quantization are not inferred through
-    /// arbitrary affine composition.
+    /// Compose two mappings, applying `self` first and `next` second.
     pub fn then(self, next: Self) -> Result<Self, CaptureStoreError> {
         Self::new(
             next.m11.mul_add(self.m11, next.m12 * self.m21),
@@ -510,7 +401,7 @@ pub enum CaptureStoreError {
     InvalidBinding,
     #[error("capture target is invalid")]
     InvalidTarget,
-    #[error("encoded screenshot dimensions are invalid or do not match the image")]
+    #[error("encoded screenshot dimensions are invalid or do not match the PNG")]
     InvalidEncodedDimensions,
     #[error("native action dimensions are invalid")]
     InvalidNativeActionDimensions,
@@ -518,10 +409,10 @@ pub enum CaptureStoreError {
     InvalidTransform,
     #[error("screenshot-to-action transform is not finite across the encoded image extent")]
     InvalidTransformExtent,
-    #[error("capture bytes are not a valid image in the declared codec")]
-    InvalidEncodedImage,
-    #[error("image dimensions or decoded allocation exceed registry limits")]
-    DecodeLimitExceeded,
+    #[error("capture bytes are not a valid PNG")]
+    InvalidPng,
+    #[error("PNG dimensions or decoded allocation exceed registry limits")]
+    PngDecodeLimitExceeded,
     #[error("capture exceeds the registry byte limit")]
     CaptureTooLarge,
     #[error("capture id space is exhausted")]
@@ -540,8 +431,6 @@ pub enum CaptureLookupError {
     GenerationMismatch,
     #[error("capture belongs to another target")]
     TargetMismatch,
-    #[error("window observation requires the trusted current native window frame")]
-    WindowFrameRequired,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -551,8 +440,7 @@ pub struct PruneOutcome {
 }
 
 struct CaptureRegistration {
-    encoded_bytes: Vec<u8>,
-    codec: ScreenshotCodec,
+    png_bytes: Vec<u8>,
     target: CaptureTarget,
     encoded_dimensions: EncodedScreenshotDimensions,
     native_action_dimensions: NativeActionDimensions,
@@ -561,8 +449,7 @@ struct CaptureRegistration {
 }
 
 pub struct CapturePublication {
-    pub encoded_bytes: Vec<u8>,
-    pub codec: ScreenshotCodec,
+    pub png_bytes: Vec<u8>,
     pub target: CaptureTarget,
     pub encoded_dimensions: EncodedScreenshotDimensions,
     pub native_action_dimensions: NativeActionDimensions,
@@ -592,28 +479,6 @@ pub struct CaptureActionAdmission {
     pub digest: ContentDigest,
 }
 
-/// Two endpoints admitted together against one immutable capture.
-///
-/// The `from` request supplies the shared capture, binding, target and live
-/// frame. Both screenshot points must pass before admission. Ordinary captures
-/// are consumed once; window observations remain reusable with an exact frame.
-pub struct CaptureDragRequest {
-    pub from: CaptureActionRequest,
-    pub to_x: f64,
-    pub to_y: f64,
-}
-
-#[derive(Debug)]
-pub struct CaptureDragAdmission {
-    pub from: CaptureActionAdmission,
-    /// Actual delivered-image extents from the same admitted capture.
-    /// Adapters with a proven axis-aligned rectangle mapping may use these
-    /// integer extents without inferring a rectangle from arbitrary affine data.
-    pub encoded_dimensions: EncodedScreenshotDimensions,
-    pub action_to_x: f64,
-    pub action_to_y: f64,
-}
-
 #[derive(Clone, Copy, Debug, Error, PartialEq)]
 pub enum CaptureActionError {
     #[error(transparent)]
@@ -624,8 +489,6 @@ pub enum CaptureActionError {
     InvalidMappedPoint,
     #[error("capture native action frame no longer matches the live target")]
     NativeActionFrameMismatch,
-    #[error("capture producer did not report a native image origin")]
-    NativeActionMappingUnavailable,
 }
 
 /// Wire code for a capture ID that does not parse.
@@ -649,12 +512,38 @@ impl CaptureLookupError {
             Self::Expired => "capture_expired",
             Self::GenerationMismatch => "capture_generation_mismatch",
             Self::TargetMismatch => "capture_target_mismatch",
-            Self::WindowFrameRequired => "capture_frame_required",
+        }
+    }
+}
+
+/// Recovery hint for a capture the caller's session cannot see. Captures
+/// belong to the session that took them, an unnamed one-shot CLI call's
+/// session ends with that call, and an admitted action spends its capture.
+pub const CAPTURE_SESSION_HINT: &str =
+    "Captures belong to the session that took them, and an unnamed one-shot CLI call's \
+     session ends with that call, so pass the same \"session\" label to the capture read and \
+     to this call. If both already share a label, take a fresh capture in that session.";
+
+impl CaptureLookupError {
+    /// Session recovery hint for misses a missing or mismatched `session`
+    /// label explains; `None` when the session cannot be the cause.
+    pub const fn session_hint(&self) -> Option<&'static str> {
+        match self {
+            Self::Unknown | Self::GenerationMismatch => Some(CAPTURE_SESSION_HINT),
+            Self::Expired | Self::TargetMismatch => None,
         }
     }
 }
 
 impl CaptureActionError {
+    /// Session recovery hint, when the refusal is a session-explained miss.
+    pub const fn session_hint(&self) -> Option<&'static str> {
+        match self {
+            Self::Lookup(lookup) => lookup.session_hint(),
+            _ => None,
+        }
+    }
+
     /// Stable structured `code` reported by every platform adapter when
     /// capture-bound action admission refuses. Adapters must not remap it.
     pub const fn wire_code(&self) -> &'static str {
@@ -662,7 +551,6 @@ impl CaptureActionError {
             Self::Lookup(lookup) => lookup.wire_code(),
             Self::InvalidScreenshotPoint | Self::InvalidMappedPoint => "capture_coordinate_invalid",
             Self::NativeActionFrameMismatch => "capture_frame_mismatch",
-            Self::NativeActionMappingUnavailable => CAPTURE_ACTION_REFUSED_CODE,
         }
     }
 }
@@ -679,36 +567,25 @@ pub fn admission_error_code(error: &anyhow::Error) -> &'static str {
         .map_or(CAPTURE_ACTION_REFUSED_CODE, CaptureActionError::wire_code)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CaptureLifetime {
-    OneShot,
-    WindowObservation(NativeWindowFrame),
-    UnmappedWindowObservation(NativeWindowFrame),
-}
-
-impl CaptureLifetime {
-    fn is_window_observation(self) -> bool {
-        matches!(
-            self,
-            Self::WindowObservation(_) | Self::UnmappedWindowObservation(_)
-        )
-    }
+/// Session recovery hint for an adapter's admission failure, if any.
+pub fn admission_session_hint(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .downcast_ref::<CaptureActionError>()
+        .and_then(CaptureActionError::session_hint)
 }
 
 #[derive(Clone)]
 struct StoredCapture {
     id: CaptureId,
-    encoded_bytes: Arc<[u8]>,
-    codec: ScreenshotCodec,
+    png_bytes: Arc<[u8]>,
     digest: ContentDigest,
     target: CaptureTarget,
     encoded_dimensions: EncodedScreenshotDimensions,
     native_action_dimensions: NativeActionDimensions,
-    screenshot_to_action: Option<ScreenshotToActionTransform>,
+    screenshot_to_action: ScreenshotToActionTransform,
     binding: CaptureBinding,
-    lifetime: CaptureLifetime,
     created_at: Duration,
-    expires_at: Option<Duration>,
+    expires_at: Duration,
 }
 
 impl fmt::Debug for StoredCapture {
@@ -716,15 +593,13 @@ impl fmt::Debug for StoredCapture {
         formatter
             .debug_struct("StoredCapture")
             .field("id", &self.id)
-            .field("byte_len", &self.encoded_bytes.len())
-            .field("codec", &self.codec)
+            .field("byte_len", &self.png_bytes.len())
             .field("digest", &self.digest)
             .field("target", &self.target)
             .field("encoded_dimensions", &self.encoded_dimensions)
             .field("native_action_dimensions", &self.native_action_dimensions)
             .field("screenshot_to_action", &self.screenshot_to_action)
             .field("binding", &self.binding)
-            .field("lifetime", &self.lifetime)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .finish()
@@ -739,12 +614,8 @@ impl PerceptionCapture {
         self.0.id
     }
 
-    pub fn encoded_bytes(&self) -> Arc<[u8]> {
-        self.0.encoded_bytes.clone()
-    }
-
-    pub fn codec(&self) -> ScreenshotCodec {
-        self.0.codec
+    pub fn png_bytes(&self) -> Arc<[u8]> {
+        self.0.png_bytes.clone()
     }
 
     pub fn digest(&self) -> ContentDigest {
@@ -759,17 +630,7 @@ impl PerceptionCapture {
         self.0.encoded_dimensions
     }
 
-    /// Inert full-frame metadata of a retained window observation. This is not
-    /// an action admission or proof that the frame still describes a live window.
-    pub fn window_observation_frame(&self) -> Option<NativeWindowFrame> {
-        match self.0.lifetime {
-            CaptureLifetime::OneShot => None,
-            CaptureLifetime::WindowObservation(frame)
-            | CaptureLifetime::UnmappedWindowObservation(frame) => Some(frame),
-        }
-    }
-
-    pub(crate) fn screenshot_to_action(&self) -> Option<ScreenshotToActionTransform> {
+    pub(crate) fn screenshot_to_action(&self) -> ScreenshotToActionTransform {
         self.0.screenshot_to_action
     }
 
@@ -777,8 +638,7 @@ impl PerceptionCapture {
         self.0.created_at
     }
 
-    /// Ordinary captures have a TTL; window observations have no time expiry.
-    pub fn expires_at(&self) -> Option<Duration> {
+    pub fn expires_at(&self) -> Duration {
         self.0.expires_at
     }
 }
@@ -821,70 +681,42 @@ impl CaptureRegistry {
     }
 
     fn store(&self, registration: CaptureRegistration) -> Result<CaptureId, CaptureStoreError> {
-        self.store_with_lifetime(registration, CaptureLifetime::OneShot)
-    }
-
-    fn store_window_observation(
-        &self,
-        registration: CaptureRegistration,
-        frame: NativeWindowFrame,
-    ) -> Result<CaptureId, CaptureStoreError> {
-        if registration.target
-            != (CaptureTarget::Window {
-                pid: frame.pid(),
-                window_id: frame.window_id(),
-            })
-        {
-            return Err(CaptureStoreError::InvalidTarget);
-        }
-        self.store_with_lifetime(registration, CaptureLifetime::WindowObservation(frame))
-    }
-
-    fn store_with_lifetime(
-        &self,
-        registration: CaptureRegistration,
-        lifetime: CaptureLifetime,
-    ) -> Result<CaptureId, CaptureStoreError> {
         registration.target.validate()?;
-        if registration.encoded_bytes.len() > self.config.max_total_bytes {
+        if registration.png_bytes.len() > self.config.max_total_bytes {
             return Err(CaptureStoreError::CaptureTooLarge);
         }
         let mut limits = Limits::default();
         limits.max_image_width = Some(self.config.max_encoded_width);
         limits.max_image_height = Some(self.config.max_encoded_height);
         limits.max_alloc = Some(self.config.max_decoded_bytes);
-        match registration.codec {
-            ScreenshotCodec::Png => {
-                let decoder = image::codecs::png::PngDecoder::with_limits(
-                    Cursor::new(&registration.encoded_bytes),
-                    limits,
-                )
-                .map_err(map_image_admission_error)?;
-                validate_capture_decoder(decoder, &registration, self.config.max_decoded_bytes)?;
-            }
-            ScreenshotCodec::Jpeg => {
-                let mut decoder =
-                    image::codecs::jpeg::JpegDecoder::new(Cursor::new(&registration.encoded_bytes))
-                        .map_err(map_image_admission_error)?;
-                decoder
-                    .set_limits(limits)
-                    .map_err(map_image_admission_error)?;
-                validate_capture_decoder(decoder, &registration, self.config.max_decoded_bytes)?;
-            }
+        let decoder = image::codecs::png::PngDecoder::with_limits(
+            Cursor::new(&registration.png_bytes),
+            limits,
+        )
+        .map_err(map_png_admission_error)?;
+        let decoded_dimensions = decoder.dimensions();
+        if decoded_dimensions
+            != (
+                registration.encoded_dimensions.width,
+                registration.encoded_dimensions.height,
+            )
+        {
+            return Err(CaptureStoreError::InvalidEncodedDimensions);
         }
-        let encoded_bytes: Arc<[u8]> = registration.encoded_bytes.into();
-        let byte_len = encoded_bytes.len();
-        let digest = ContentDigest(Sha256::digest(&encoded_bytes).into());
+        if decoder.total_bytes() > self.config.max_decoded_bytes {
+            return Err(CaptureStoreError::PngDecodeLimitExceeded);
+        }
+        registration
+            .screenshot_to_action
+            .validate_extent(registration.encoded_dimensions)?;
+        image::DynamicImage::from_decoder(decoder).map_err(map_png_admission_error)?;
+        let png_bytes: Arc<[u8]> = registration.png_bytes.into();
+        let byte_len = png_bytes.len();
+        let digest = ContentDigest(Sha256::digest(&png_bytes).into());
         let created_at = self.clock.now();
-        let expires_at = match lifetime {
-            CaptureLifetime::OneShot => Some(
-                created_at
-                    .checked_add(self.config.ttl)
-                    .ok_or(CaptureStoreError::ExpiryOverflow)?,
-            ),
-            CaptureLifetime::WindowObservation(_)
-            | CaptureLifetime::UnmappedWindowObservation(_) => None,
-        };
+        let expires_at = created_at
+            .checked_add(self.config.ttl)
+            .ok_or(CaptureStoreError::ExpiryOverflow)?;
 
         let mut inner = self
             .inner
@@ -893,13 +725,6 @@ impl CaptureRegistry {
         self.prune_expired_locked(&mut inner, created_at);
         if inner.next_sequence == u64::MAX {
             return Err(CaptureStoreError::IdExhausted);
-        }
-        // All fallible image/target admission and ID allocation checks precede
-        // snapshot replacement. A failed publication retains the previous set.
-        if lifetime.is_window_observation() {
-            self.retire_matching_locked(&mut inner, |capture| {
-                capture.binding == registration.binding && capture.lifetime.is_window_observation()
-            });
         }
         while inner.captures.len() >= self.config.max_captures
             || inner.total_bytes.saturating_add(byte_len) > self.config.max_total_bytes
@@ -914,18 +739,13 @@ impl CaptureRegistry {
         };
         let capture = StoredCapture {
             id,
-            encoded_bytes,
-            codec: registration.codec,
+            png_bytes,
             digest,
             target: registration.target,
             encoded_dimensions: registration.encoded_dimensions,
             native_action_dimensions: registration.native_action_dimensions,
-            screenshot_to_action: match lifetime {
-                CaptureLifetime::UnmappedWindowObservation(_) => None,
-                _ => Some(registration.screenshot_to_action),
-            },
+            screenshot_to_action: registration.screenshot_to_action,
             binding: registration.binding,
-            lifetime,
             created_at,
             expires_at,
         };
@@ -951,112 +771,58 @@ impl CaptureRegistry {
         &self,
         request: CaptureActionRequest,
     ) -> Result<CaptureActionAdmission, CaptureActionError> {
-        self.admit_action_in_frame(request, None, true)
+        self.admit_action_with(request, true)
     }
 
-    fn admit_action_in_frame(
+    /// Admission without spending the capture: the same checks and mapping,
+    /// but the capture stays usable if the action is then refused.
+    fn preview_action(
         &self,
         request: CaptureActionRequest,
-        current_frame: Option<NativeWindowFrame>,
+    ) -> Result<CaptureActionAdmission, CaptureActionError> {
+        self.admit_action_with(request, false)
+    }
+
+    fn admit_action_with(
+        &self,
+        request: CaptureActionRequest,
         consume: bool,
     ) -> Result<CaptureActionAdmission, CaptureActionError> {
-        // A one-point action is the same transaction with coincident endpoints.
-        // Keep its public result and validation semantics unchanged.
-        let to_x = request.screenshot_x;
-        let to_y = request.screenshot_y;
-        self.admit_drag_in_frame(
-            CaptureDragRequest {
-                from: request,
-                to_x,
-                to_y,
-            },
-            current_frame,
-            consume,
-        )
-        .map(|admission| admission.from)
-    }
-
-    fn admit_drag(
-        &self,
-        drag: CaptureDragRequest,
-    ) -> Result<CaptureDragAdmission, CaptureActionError> {
-        self.admit_drag_in_frame(drag, None, true)
-    }
-
-    fn admit_drag_in_frame(
-        &self,
-        drag: CaptureDragRequest,
-        current_frame: Option<NativeWindowFrame>,
-        consume: bool,
-    ) -> Result<CaptureDragAdmission, CaptureActionError> {
-        let CaptureDragRequest {
-            from: request,
-            to_x,
-            to_y,
-        } = drag;
         let now = self.clock.now();
         let mut inner = self.lock_inner();
         let capture = self.resolve_locked(&mut inner, request.capture_id, &request.binding, now)?;
         if capture.target != request.target {
             return Err(CaptureLookupError::TargetMismatch.into());
         }
-        if matches!(
-            capture.lifetime,
-            CaptureLifetime::UnmappedWindowObservation(_)
-        ) {
-            return Err(CaptureActionError::NativeActionMappingUnavailable);
-        }
-        if let CaptureLifetime::WindowObservation(recorded_frame) = capture.lifetime {
-            let current_frame = current_frame.ok_or(CaptureLookupError::WindowFrameRequired)?;
-            if recorded_frame != current_frame {
-                return Err(CaptureActionError::NativeActionFrameMismatch);
-            }
-        }
-        if let Some(frame) = current_frame {
-            if capture.target
-                != (CaptureTarget::Window {
-                    pid: frame.pid(),
-                    window_id: frame.window_id(),
-                })
-            {
-                return Err(CaptureActionError::NativeActionFrameMismatch);
-            }
-        }
         if capture.native_action_dimensions != request.current_native_action_dimensions {
             return Err(CaptureActionError::NativeActionFrameMismatch);
         }
         let max_x = f64::from(capture.encoded_dimensions.width);
         let max_y = f64::from(capture.encoded_dimensions.height);
-        let map_point = |x: f64, y: f64| {
-            if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x >= max_x || y >= max_y {
-                return Err(CaptureActionError::InvalidScreenshotPoint);
-            }
-            let transform = capture
-                .screenshot_to_action
-                .ok_or(CaptureActionError::NativeActionMappingUnavailable)?;
-            let (action_x, action_y) = transform.apply(x, y);
-            if !action_x.is_finite() || !action_y.is_finite() {
-                return Err(CaptureActionError::InvalidMappedPoint);
-            }
-            Ok((action_x, action_y))
+        if !request.screenshot_x.is_finite()
+            || !request.screenshot_y.is_finite()
+            || request.screenshot_x < 0.0
+            || request.screenshot_y < 0.0
+            || request.screenshot_x >= max_x
+            || request.screenshot_y >= max_y
+        {
+            return Err(CaptureActionError::InvalidScreenshotPoint);
+        }
+        let (action_x, action_y) = capture
+            .screenshot_to_action
+            .apply(request.screenshot_x, request.screenshot_y);
+        if !action_x.is_finite() || !action_y.is_finite() {
+            return Err(CaptureActionError::InvalidMappedPoint);
+        }
+        let admission = CaptureActionAdmission {
+            capture_id: capture.id,
+            target: capture.target.clone(),
+            action_x,
+            action_y,
+            native_action_dimensions: capture.native_action_dimensions,
+            digest: capture.digest,
         };
-        let (action_x, action_y) = map_point(request.screenshot_x, request.screenshot_y)?;
-        let (action_to_x, action_to_y) = map_point(to_x, to_y)?;
-        let admission = CaptureDragAdmission {
-            from: CaptureActionAdmission {
-                capture_id: capture.id,
-                target: capture.target.clone(),
-                action_x,
-                action_y,
-                native_action_dimensions: capture.native_action_dimensions,
-                digest: capture.digest,
-            },
-            encoded_dimensions: capture.encoded_dimensions,
-            action_to_x,
-            action_to_y,
-        };
-        // No endpoint can be admitted separately or consume on validation failure.
-        if consume && capture.lifetime == CaptureLifetime::OneShot {
+        if consume {
             self.remove_capture(&mut inner, request.capture_id);
         }
         Ok(admission)
@@ -1084,7 +850,7 @@ impl CaptureRegistry {
         if inner
             .captures
             .get(&id)
-            .is_some_and(|capture| capture.expires_at.is_some_and(|expiry| expiry <= now))
+            .is_some_and(|capture| capture.expires_at <= now)
         {
             self.remove_capture(inner, id);
             self.remember_expired(inner, id);
@@ -1117,26 +883,6 @@ impl CaptureRegistry {
         self.retire_matching(|capture| capture.binding.runtime_generation == runtime_generation)
     }
 
-    fn retire_window_observations(&self, binding: &CaptureBinding) -> usize {
-        self.retire_matching(|capture| {
-            capture.binding == *binding && capture.lifetime.is_window_observation()
-        })
-    }
-
-    fn refresh_window_observation(
-        &self,
-        binding: &CaptureBinding,
-        current_frame: NativeWindowFrame,
-    ) -> usize {
-        self.retire_matching(|capture| {
-            capture.binding == *binding
-                && matches!(
-                    capture.lifetime,
-                    CaptureLifetime::WindowObservation(recorded) | CaptureLifetime::UnmappedWindowObservation(recorded) if recorded != current_frame
-                )
-        })
-    }
-
     /// Drop all registry-owned references whose TTL has elapsed.
     ///
     /// Work is bounded by `max_captures`. The returned byte count is the sum of
@@ -1153,14 +899,6 @@ impl CaptureRegistry {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.retire_matching_locked(&mut inner, matches)
-    }
-
-    fn retire_matching_locked(
-        &self,
-        inner: &mut RegistryInner,
-        matches: impl Fn(&StoredCapture) -> bool,
-    ) -> usize {
         let ids = inner
             .insertion_order
             .iter()
@@ -1168,7 +906,7 @@ impl CaptureRegistry {
             .filter(|id| inner.captures.get(id).is_some_and(&matches))
             .collect::<Vec<_>>();
         for id in &ids {
-            self.remove_capture(inner, *id);
+            self.remove_capture(&mut inner, *id);
         }
         ids.len()
     }
@@ -1182,7 +920,7 @@ impl CaptureRegistry {
                 inner
                     .captures
                     .get(id)
-                    .is_some_and(|capture| capture.expires_at.is_some_and(|expiry| expiry <= now))
+                    .is_some_and(|capture| capture.expires_at <= now)
             })
             .collect::<Vec<_>>();
         let mut outcome = PruneOutcome::default();
@@ -1203,7 +941,7 @@ impl CaptureRegistry {
     fn remove_capture(&self, inner: &mut RegistryInner, id: CaptureId) -> usize {
         let mut removed_bytes = 0;
         if let Some(capture) = inner.captures.remove(&id) {
-            removed_bytes = capture.encoded_bytes.len();
+            removed_bytes = capture.png_bytes.len();
             inner.total_bytes = inner.total_bytes.saturating_sub(removed_bytes);
         }
         if let Some(index) = inner
@@ -1231,7 +969,7 @@ impl CaptureRegistry {
 static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Runtime-owned facade for immutable capture publication, perception reads,
-/// and admission under each capture's explicit lifetime.
+/// and one-shot action admission.
 pub struct CaptureService {
     runtime_generation: u64,
     registry: CaptureRegistry,
@@ -1248,7 +986,7 @@ impl CaptureService {
         clock: Arc<dyn MonotonicClock>,
     ) -> Result<Self, CaptureStoreError> {
         let runtime_generation = NEXT_RUNTIME_GENERATION
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 (current != 0 && current != u64::MAX).then_some(current + 1)
             })
             .map_err(|_| CaptureStoreError::IdExhausted)?;
@@ -1306,82 +1044,13 @@ impl CaptureService {
     pub fn publish(&self, publication: CapturePublication) -> Result<CaptureId, CaptureStoreError> {
         let binding = self.binding(publication.session_id, publication.session_generation)?;
         self.registry.store(CaptureRegistration {
-            encoded_bytes: publication.encoded_bytes,
-            codec: publication.codec,
+            png_bytes: publication.png_bytes,
             target: publication.target,
             encoded_dimensions: publication.encoded_dimensions,
             native_action_dimensions: publication.native_action_dimensions,
             screenshot_to_action: publication.screenshot_to_action,
             binding,
         })
-    }
-
-    /// Commit a reusable window observation, replacing prior window
-    /// observations of this exact runtime/session binding in one transaction.
-    /// Ordinary captures and other bindings retain their usual lifecycle and
-    /// all entries remain subject to the existing storage limits.
-    ///
-    /// The caller supplies an already-authorized image and a trusted native
-    /// frame from that observation. This method grants no Host permission and
-    /// does not infer full-window geometry from cropped action dimensions.
-    ///
-    /// # Errors
-    /// Rejects a target that differs from the supplied frame or any invalid
-    /// image, transform, binding or exhausted ID. Failure leaves prior window
-    /// observations in place.
-    pub fn publish_window_observation(
-        &self,
-        publication: CapturePublication,
-        frame: NativeWindowFrame,
-    ) -> Result<CaptureId, CaptureStoreError> {
-        let binding = self.binding(publication.session_id, publication.session_generation)?;
-        self.registry.store_window_observation(
-            CaptureRegistration {
-                encoded_bytes: publication.encoded_bytes,
-                codec: publication.codec,
-                target: publication.target,
-                encoded_dimensions: publication.encoded_dimensions,
-                native_action_dimensions: publication.native_action_dimensions,
-                screenshot_to_action: publication.screenshot_to_action,
-                binding,
-            },
-            frame,
-        )
-    }
-
-    /// Retain image bytes whose native pixel origin was not reported by the
-    /// producer. No action transform is stored or inferred from image size.
-    /// The publication's image-local scale is ignored for action admission.
-    ///
-    /// # Errors
-    /// Rejects a foreign target, invalid image or binding, and exhausted storage
-    /// before replacing any previous window observation.
-    pub fn publish_window_observation_without_origin(
-        &self,
-        publication: CapturePublication,
-        frame: NativeWindowFrame,
-    ) -> Result<CaptureId, CaptureStoreError> {
-        if publication.target
-            != (CaptureTarget::Window {
-                pid: frame.pid(),
-                window_id: frame.window_id(),
-            })
-        {
-            return Err(CaptureStoreError::InvalidTarget);
-        }
-        let binding = self.binding(publication.session_id, publication.session_generation)?;
-        self.registry.store_with_lifetime(
-            CaptureRegistration {
-                encoded_bytes: publication.encoded_bytes,
-                codec: publication.codec,
-                target: publication.target,
-                encoded_dimensions: publication.encoded_dimensions,
-                native_action_dimensions: publication.native_action_dimensions,
-                screenshot_to_action: publication.screenshot_to_action,
-                binding,
-            },
-            CaptureLifetime::UnmappedWindowObservation(frame),
-        )
     }
 
     pub fn parse_capture_id(&self, value: &str) -> Result<CaptureId, CaptureIdParseError> {
@@ -1403,69 +1072,6 @@ impl CaptureService {
         self.registry.admit_action(request)
     }
 
-    /// Validate both drag endpoints and consume their capture in one transaction.
-    ///
-    /// # Errors
-    /// Rejects stale/foreign captures, a changed live frame, or either invalid
-    /// point. A point or frame refusal leaves a live capture unconsumed.
-    pub fn admit_drag(
-        &self,
-        request: CaptureDragRequest,
-    ) -> Result<CaptureDragAdmission, CaptureActionError> {
-        self.registry.admit_drag(request)
-    }
-
-    /// Admit a window action against an independently observed current frame.
-    /// Window observations remain reusable; ordinary captures consume once.
-    /// Native adapters must still revalidate the frame immediately before
-    /// input. This admission does not execute input or grant permission.
-    ///
-    /// # Errors
-    /// Rejects an unknown, expired or foreign capture, changed full window
-    /// frame or action dimensions, or an invalid screenshot point.
-    pub fn admit_window_action(
-        &self,
-        request: CaptureActionRequest,
-        current_frame: NativeWindowFrame,
-    ) -> Result<CaptureActionAdmission, CaptureActionError> {
-        self.registry
-            .admit_action_in_frame(request, Some(current_frame), true)
-    }
-
-    /// Validate both endpoints together against one current full window frame.
-    /// Window observations remain reusable; ordinary captures consume once.
-    ///
-    /// # Errors
-    /// Rejects the same stale/foreign/frame conditions as
-    /// [`Self::admit_window_action`], or either invalid endpoint. Refusal never
-    /// consumes a live capture or admits either endpoint separately.
-    pub fn admit_window_drag(
-        &self,
-        request: CaptureDragRequest,
-        current_frame: NativeWindowFrame,
-    ) -> Result<CaptureDragAdmission, CaptureActionError> {
-        self.registry
-            .admit_drag_in_frame(request, Some(current_frame), true)
-    }
-
-    /// Retire only window observations of this exact binding, for example when
-    /// a state observation deliberately omits screenshots. No grant is changed.
-    pub fn retire_window_observations(&self, binding: &CaptureBinding) -> usize {
-        self.registry.retire_window_observations(binding)
-    }
-
-    /// Invalidate retained observations of this binding whose exact target or
-    /// full native rectangle differs from the supplied trusted current frame.
-    /// Matching observations, ordinary captures and other bindings are kept.
-    pub fn refresh_window_observation(
-        &self,
-        binding: &CaptureBinding,
-        current_frame: NativeWindowFrame,
-    ) -> usize {
-        self.registry
-            .refresh_window_observation(binding, current_frame)
-    }
-
     /// [`Self::admit_action`] that leaves the capture unspent. For an action
     /// that may still be refused after its point is mapped (a background click
     /// that finds no accessible control): the caller spends the capture with
@@ -1474,7 +1080,7 @@ impl CaptureService {
         &self,
         request: CaptureActionRequest,
     ) -> Result<CaptureActionAdmission, CaptureActionError> {
-        self.registry.admit_action_in_frame(request, None, false)
+        self.registry.preview_action(request)
     }
 
     /// Predict, without consuming anything, whether a capture-bound action
@@ -1558,34 +1164,11 @@ impl Drop for CaptureService {
     }
 }
 
-fn validate_capture_decoder<D: ImageDecoder>(
-    decoder: D,
-    registration: &CaptureRegistration,
-    max_decoded_bytes: u64,
-) -> Result<(), CaptureStoreError> {
-    if decoder.dimensions()
-        != (
-            registration.encoded_dimensions.width,
-            registration.encoded_dimensions.height,
-        )
-    {
-        return Err(CaptureStoreError::InvalidEncodedDimensions);
-    }
-    if decoder.total_bytes() > max_decoded_bytes {
-        return Err(CaptureStoreError::DecodeLimitExceeded);
-    }
-    registration
-        .screenshot_to_action
-        .validate_extent(registration.encoded_dimensions)?;
-    image::DynamicImage::from_decoder(decoder).map_err(map_image_admission_error)?;
-    Ok(())
-}
-
-fn map_image_admission_error(error: image::ImageError) -> CaptureStoreError {
+fn map_png_admission_error(error: image::ImageError) -> CaptureStoreError {
     if matches!(error, image::ImageError::Limits(_)) {
-        CaptureStoreError::DecodeLimitExceeded
+        CaptureStoreError::PngDecodeLimitExceeded
     } else {
-        CaptureStoreError::InvalidEncodedImage
+        CaptureStoreError::InvalidPng
     }
 }
 
@@ -1645,24 +1228,15 @@ mod tests {
         .unwrap()
     }
 
-    fn encoded(codec: ScreenshotCodec, width: u32, height: u32, value: u8) -> Vec<u8> {
-        let bytes = png(width, height, value);
-        match codec {
-            ScreenshotCodec::Png => bytes,
-            ScreenshotCodec::Jpeg => crate::image_utils::png_bytes_to_jpeg(&bytes, 80).unwrap(),
-        }
-    }
-
     /// A 2x2 identity-mapped capture published for `session` at `generation`.
     fn publication(
-        encoded_bytes: Vec<u8>,
+        png_bytes: Vec<u8>,
         target: CaptureTarget,
         session: &str,
         generation: u64,
     ) -> CapturePublication {
         CapturePublication {
-            encoded_bytes,
-            codec: ScreenshotCodec::Png,
+            png_bytes,
             target,
             encoded_dimensions: EncodedScreenshotDimensions::new(2, 2).unwrap(),
             native_action_dimensions: NativeActionDimensions::new(2, 2).unwrap(),
@@ -1675,13 +1249,12 @@ mod tests {
     /// Registry-level registration, used only where a test needs captures
     /// owned by a runtime generation other than the service's own.
     fn registration(
-        encoded_bytes: Vec<u8>,
+        png_bytes: Vec<u8>,
         target: CaptureTarget,
         binding: CaptureBinding,
     ) -> CaptureRegistration {
         CaptureRegistration {
-            encoded_bytes,
-            codec: ScreenshotCodec::Png,
+            png_bytes,
             target,
             encoded_dimensions: EncodedScreenshotDimensions::new(2, 2).unwrap(),
             native_action_dimensions: NativeActionDimensions::new(2, 2).unwrap(),
@@ -1715,40 +1288,32 @@ mod tests {
     }
 
     #[test]
-    fn stores_immutable_image_metadata_and_never_reuses_ids() {
-        for codec in [ScreenshotCodec::Png, ScreenshotCodec::Jpeg] {
-            let service = CaptureService::new(config(2, 10_000)).unwrap();
-            let owner = service.binding("session-a", 1).unwrap();
-            let target = CaptureTarget::Window {
-                pid: 7,
-                window_id: 9,
-            };
-            let bytes = encoded(codec, 2, 2, 42);
-            let expected_digest = Sha256::digest(&bytes);
-            let first = service
-                .publish(CapturePublication {
-                    codec,
-                    ..publication(bytes.clone(), target.clone(), "session-a", 1)
-                })
-                .unwrap();
-            let capture = service.read_for_perception(first, &owner).unwrap();
-            assert_eq!(capture.encoded_bytes().as_ref(), bytes.as_slice());
-            assert_eq!(capture.codec(), codec);
-            assert_eq!(capture.digest().as_bytes(), expected_digest.as_slice());
-            assert_eq!(capture.target(), &target);
-            assert_eq!(
-                capture.encoded_dimensions(),
-                EncodedScreenshotDimensions::new(2, 2).unwrap()
-            );
-            service.retire_capture(first, &owner).unwrap();
-            let second = service
-                .publish(CapturePublication {
-                    codec,
-                    ..publication(bytes, target, "session-a", 1)
-                })
-                .unwrap();
-            assert_ne!(first, second);
-        }
+    fn stores_immutable_png_metadata_and_never_reuses_ids() {
+        let service = CaptureService::new(config(2, 10_000)).unwrap();
+        let owner = service.binding("session-a", 1).unwrap();
+        let target = CaptureTarget::Window {
+            pid: 7,
+            window_id: 9,
+        };
+        let bytes = png(2, 2, 42);
+        let expected_digest = Sha256::digest(&bytes);
+        let first = service
+            .publish(publication(bytes.clone(), target.clone(), "session-a", 1))
+            .unwrap();
+        let capture = service.read_for_perception(first, &owner).unwrap();
+        assert_eq!(capture.png_bytes().as_ref(), bytes.as_slice());
+        assert_eq!(capture.digest().as_bytes(), expected_digest.as_slice());
+        assert_eq!(capture.target(), &target);
+        assert_eq!(
+            capture.encoded_dimensions(),
+            EncodedScreenshotDimensions::new(2, 2).unwrap()
+        );
+
+        service.retire_capture(first, &owner).unwrap();
+        let second = service
+            .publish(publication(bytes, target, "session-a", 1))
+            .unwrap();
+        assert_ne!(first, second);
     }
 
     #[test]
@@ -1762,7 +1327,7 @@ mod tests {
                 "session-a",
                 1
             )),
-            Err(CaptureStoreError::InvalidEncodedImage)
+            Err(CaptureStoreError::InvalidPng)
         );
         assert_eq!(
             service.publish(publication(png(3, 2, 1), target, "session-a", 1)),
@@ -1788,55 +1353,25 @@ mod tests {
     }
 
     #[test]
-    fn declared_codec_must_match_valid_supported_image_bytes() {
-        let service = CaptureService::new(config(4, 10_000)).unwrap();
+    fn rejects_pngs_before_decode_when_dimensions_or_allocation_exceed_limits() {
+        let bytes = png(2, 2, 1);
         let target = CaptureTarget::PrimaryDesktop;
-        for (codec, bytes) in [
-            (
-                ScreenshotCodec::Png,
-                encoded(ScreenshotCodec::Jpeg, 2, 2, 1),
-            ),
-            (
-                ScreenshotCodec::Jpeg,
-                encoded(ScreenshotCodec::Png, 2, 2, 1),
-            ),
-            (ScreenshotCodec::Png, b"GIF89a unsupported format".to_vec()),
-            (ScreenshotCodec::Jpeg, b"not an image".to_vec()),
-        ] {
-            let mut input = publication(bytes, target.clone(), "session-a", 1);
-            input.codec = codec;
-            assert_eq!(
-                service.publish(input),
-                Err(CaptureStoreError::InvalidEncodedImage)
-            );
-            assert_eq!(service.retire_runtime(), 0);
-        }
-    }
 
-    #[test]
-    fn rejects_images_before_decode_when_dimensions_or_allocation_exceed_limits() {
-        for codec in [ScreenshotCodec::Png, ScreenshotCodec::Jpeg] {
-            let bytes = encoded(codec, 2, 2, 1);
-            let target = CaptureTarget::PrimaryDesktop;
-            let input = |bytes, target| CapturePublication {
-                codec,
-                ..publication(bytes, target, "session-a", 1)
-            };
-            let mut dimension_config = config(2, 10_000);
-            dimension_config.max_encoded_width = 1;
-            let service = CaptureService::new(dimension_config).unwrap();
-            assert_eq!(
-                service.publish(input(bytes.clone(), target.clone())),
-                Err(CaptureStoreError::DecodeLimitExceeded)
-            );
-            let mut allocation_config = config(2, 10_000);
-            allocation_config.max_decoded_bytes = 8;
-            let service = CaptureService::new(allocation_config).unwrap();
-            assert_eq!(
-                service.publish(input(bytes, target)),
-                Err(CaptureStoreError::DecodeLimitExceeded)
-            );
-        }
+        let mut dimension_config = config(2, 10_000);
+        dimension_config.max_encoded_width = 1;
+        let service = CaptureService::new(dimension_config).unwrap();
+        assert_eq!(
+            service.publish(publication(bytes.clone(), target.clone(), "session-a", 1)),
+            Err(CaptureStoreError::PngDecodeLimitExceeded)
+        );
+
+        let mut allocation_config = config(2, 10_000);
+        allocation_config.max_decoded_bytes = 8;
+        let service = CaptureService::new(allocation_config).unwrap();
+        assert_eq!(
+            service.publish(publication(bytes, target, "session-a", 1)),
+            Err(CaptureStoreError::PngDecodeLimitExceeded)
+        );
     }
 
     #[test]
@@ -1855,42 +1390,36 @@ mod tests {
 
     #[test]
     fn downscaled_capture_keeps_encoded_and_native_action_dimensions_distinct() {
-        for codec in [ScreenshotCodec::Png, ScreenshotCodec::Jpeg] {
-            let service = CaptureService::new(config(2, 10_000)).unwrap();
-            let owner = service.binding("session-a", 1).unwrap();
-            let target = CaptureTarget::PrimaryDesktop;
-            let id = service
-                .publish(CapturePublication {
-                    encoded_bytes: encoded(codec, 2, 2, 1),
-                    codec,
-                    target: target.clone(),
-                    encoded_dimensions: EncodedScreenshotDimensions::new(2, 2).unwrap(),
-                    native_action_dimensions: NativeActionDimensions::new(4, 6).unwrap(),
-                    screenshot_to_action: ScreenshotToActionTransform::new(
-                        2.0, 0.0, 0.0, 3.0, 0.0, 0.0,
-                    )
-                    .unwrap(),
-                    session_id: Arc::from("session-a"),
-                    session_generation: 1,
-                })
-                .unwrap();
-            let capture = service.read_for_perception(id, &owner).unwrap();
-            assert_eq!(capture.codec(), codec);
-            assert_eq!(capture.encoded_bytes().as_ref(), encoded(codec, 2, 2, 1));
-            assert_eq!(
-                capture.encoded_dimensions(),
-                EncodedScreenshotDimensions::new(2, 2).unwrap()
-            );
-            let mut request = action_request(id, owner, target, (4, 6));
-            request.screenshot_x = 1.0;
-            request.screenshot_y = 1.0;
-            let admission = service.admit_action(request).unwrap();
-            assert_eq!((admission.action_x, admission.action_y), (2.0, 3.0));
-            assert_eq!(
-                admission.native_action_dimensions,
-                NativeActionDimensions::new(4, 6).unwrap()
-            );
-        }
+        let service = CaptureService::new(config(2, 10_000)).unwrap();
+        let owner = service.binding("session-a", 1).unwrap();
+        let target = CaptureTarget::PrimaryDesktop;
+        let id = service
+            .publish(CapturePublication {
+                native_action_dimensions: NativeActionDimensions::new(4, 6).unwrap(),
+                screenshot_to_action: ScreenshotToActionTransform::new(
+                    2.0, 0.0, 0.0, 3.0, 0.0, 0.0,
+                )
+                .unwrap(),
+                ..publication(png(2, 2, 1), target.clone(), "session-a", 1)
+            })
+            .unwrap();
+
+        assert_eq!(
+            service
+                .read_for_perception(id, &owner)
+                .unwrap()
+                .encoded_dimensions(),
+            EncodedScreenshotDimensions::new(2, 2).unwrap()
+        );
+        let mut request = action_request(id, owner, target, (4, 6));
+        request.screenshot_x = 1.0;
+        request.screenshot_y = 1.0;
+        let admission = service.admit_action(request).unwrap();
+        assert_eq!((admission.action_x, admission.action_y), (2.0, 3.0));
+        assert_eq!(
+            admission.native_action_dimensions,
+            NativeActionDimensions::new(4, 6).unwrap()
+        );
     }
 
     #[test]
@@ -2272,10 +1801,7 @@ mod tests {
                 1,
             ))
             .unwrap();
-        let bytes = service
-            .read_for_perception(id, &owner)
-            .unwrap()
-            .encoded_bytes();
+        let bytes = service.read_for_perception(id, &owner).unwrap().png_bytes();
         let weak_bytes = Arc::downgrade(&bytes);
         let byte_len = bytes.len();
         drop(bytes);
@@ -2393,61 +1919,53 @@ mod tests {
 
     #[test]
     fn service_round_trips_ids_and_applies_full_affine_once() {
-        for codec in [ScreenshotCodec::Png, ScreenshotCodec::Jpeg] {
-            let service = CaptureService::new(config(4, 10_000)).unwrap();
-            let target = CaptureTarget::Window {
-                pid: 42,
-                window_id: 7,
-            };
-            let transform =
-                ScreenshotToActionTransform::new(2.0, 0.5, -0.25, 3.0, 11.0, -4.0).unwrap();
-            let id = service
-                .publish(CapturePublication {
-                    encoded_bytes: encoded(codec, 4, 3, 9),
-                    codec,
-                    target: target.clone(),
-                    encoded_dimensions: EncodedScreenshotDimensions::new(4, 3).unwrap(),
-                    native_action_dimensions: NativeActionDimensions::new(40, 30).unwrap(),
-                    screenshot_to_action: transform,
-                    session_id: Arc::from("session-a"),
-                    session_generation: 2,
-                })
-                .unwrap();
-            assert_eq!(service.parse_capture_id(&id.to_string()).unwrap(), id);
-            let binding = service.binding("session-a", 2).unwrap();
-            let capture = service.read_for_perception(id, &binding).unwrap();
-            assert_eq!(capture.codec(), codec);
-            assert_eq!(capture.encoded_bytes().as_ref(), encoded(codec, 4, 3, 9));
-            let admission = service
+        let service = CaptureService::new(config(4, 10_000)).unwrap();
+        let target = CaptureTarget::Window {
+            pid: 42,
+            window_id: 7,
+        };
+        let transform = ScreenshotToActionTransform::new(2.0, 0.5, -0.25, 3.0, 11.0, -4.0).unwrap();
+        let id = service
+            .publish(CapturePublication {
+                png_bytes: png(4, 3, 9),
+                target: target.clone(),
+                encoded_dimensions: EncodedScreenshotDimensions::new(4, 3).unwrap(),
+                native_action_dimensions: NativeActionDimensions::new(40, 30).unwrap(),
+                screenshot_to_action: transform,
+                session_id: Arc::from("session-a"),
+                session_generation: 2,
+            })
+            .unwrap();
+        assert_eq!(service.parse_capture_id(&id.to_string()).unwrap(), id);
+        let binding = service.binding("session-a", 2).unwrap();
+        let admission = service
+            .admit_action(CaptureActionRequest {
+                capture_id: id,
+                binding: binding.clone(),
+                target: target.clone(),
+                current_native_action_dimensions: NativeActionDimensions::new(40, 30).unwrap(),
+                screenshot_x: 2.5,
+                screenshot_y: 1.5,
+            })
+            .unwrap();
+        assert_eq!((admission.action_x, admission.action_y), (16.75, -0.125));
+        assert_eq!(admission.target, target);
+        assert_eq!(
+            service
                 .admit_action(CaptureActionRequest {
                     capture_id: id,
-                    binding: binding.clone(),
-                    target: target.clone(),
+                    binding,
+                    target: CaptureTarget::Window {
+                        pid: 42,
+                        window_id: 7,
+                    },
                     current_native_action_dimensions: NativeActionDimensions::new(40, 30).unwrap(),
                     screenshot_x: 2.5,
                     screenshot_y: 1.5,
                 })
-                .unwrap();
-            assert_eq!((admission.action_x, admission.action_y), (16.75, -0.125));
-            assert_eq!(admission.target, target);
-            assert_eq!(
-                service
-                    .admit_action(CaptureActionRequest {
-                        capture_id: id,
-                        binding,
-                        target: CaptureTarget::Window {
-                            pid: 42,
-                            window_id: 7,
-                        },
-                        current_native_action_dimensions: NativeActionDimensions::new(40, 30)
-                            .unwrap(),
-                        screenshot_x: 2.5,
-                        screenshot_y: 1.5,
-                    })
-                    .unwrap_err(),
-                CaptureActionError::Lookup(CaptureLookupError::Unknown)
-            );
-        }
+                .unwrap_err(),
+            CaptureActionError::Lookup(CaptureLookupError::Unknown)
+        );
     }
 
     #[test]
@@ -2456,8 +1974,7 @@ mod tests {
         let target = CaptureTarget::PrimaryDesktop;
         let id = service
             .publish(CapturePublication {
-                encoded_bytes: png(2, 2, 5),
-                codec: ScreenshotCodec::Png,
+                png_bytes: png(2, 2, 5),
                 target: target.clone(),
                 encoded_dimensions: EncodedScreenshotDimensions::new(2, 2).unwrap(),
                 native_action_dimensions: NativeActionDimensions::new(2, 2).unwrap(),
@@ -2501,157 +2018,6 @@ mod tests {
                 CaptureIdParseError::InvalidFormat
             );
         }
-    }
-
-    fn observation_frame() -> NativeWindowFrame {
-        NativeWindowFrame::try_new(7, 9, [-40, 12, 122, 70]).unwrap()
-    }
-
-    fn observation_publication(
-        binding: &CaptureBinding,
-        frame: NativeWindowFrame,
-        value: u8,
-    ) -> CapturePublication {
-        let encoded_dimensions = EncodedScreenshotDimensions::new(2, 2).unwrap();
-        // This deliberately represents a cropped action frame. A real full
-        // window is independent metadata, not guessed from these dimensions.
-        let native_action_dimensions = NativeActionDimensions::new(6, 4).unwrap();
-        CapturePublication {
-            encoded_bytes: png(2, 2, value),
-            codec: ScreenshotCodec::Png,
-            target: CaptureTarget::Window {
-                pid: frame.pid(),
-                window_id: frame.window_id(),
-            },
-            encoded_dimensions,
-            native_action_dimensions,
-            screenshot_to_action: ScreenshotToActionTransform::from_dimensions(
-                encoded_dimensions,
-                native_action_dimensions,
-            ),
-            session_id: Arc::from(binding.session_id()),
-            session_generation: binding.session_generation(),
-        }
-    }
-
-    fn observation_request(
-        id: CaptureId,
-        binding: &CaptureBinding,
-        frame: NativeWindowFrame,
-    ) -> CaptureActionRequest {
-        let mut request = action_request(
-            id,
-            binding.clone(),
-            CaptureTarget::Window {
-                pid: frame.pid(),
-                window_id: frame.window_id(),
-            },
-            (6, 4),
-        );
-        request.screenshot_x = 1.0;
-        request.screenshot_y = 1.0;
-        request
-    }
-
-    #[test]
-    fn window_observation_id_repeats_on_the_same_native_frame() {
-        let service = CaptureService::new(config(8, 100_000)).unwrap();
-        let owner = service.current_binding("raw-owner").unwrap();
-        let frame = observation_frame();
-        let id = service
-            .publish_window_observation(observation_publication(&owner, frame, 31), frame)
-            .unwrap();
-        for _ in 0..2 {
-            let admitted = service
-                .admit_window_action(observation_request(id, &owner, frame), frame)
-                .unwrap();
-            assert_eq!(admitted.capture_id, id);
-            assert_eq!((admitted.action_x, admitted.action_y), (3.0, 2.0));
-            let drag = service
-                .admit_window_drag(
-                    CaptureDragRequest {
-                        from: observation_request(id, &owner, frame),
-                        to_x: 0.0,
-                        to_y: 0.0,
-                    },
-                    frame,
-                )
-                .unwrap();
-            assert_eq!(drag.from.capture_id, id);
-            assert_eq!((drag.from.action_x, drag.from.action_y), (3.0, 2.0));
-            assert_eq!((drag.action_to_x, drag.action_to_y), (0.0, 0.0));
-        }
-    }
-
-    #[test]
-    fn window_observation_refuses_a_changed_native_frame_without_consuming_id() {
-        let service = CaptureService::new(config(8, 100_000)).unwrap();
-        let owner = service.current_binding("raw-owner").unwrap();
-        let frame = observation_frame();
-        let id = service
-            .publish_window_observation(observation_publication(&owner, frame, 32), frame)
-            .unwrap();
-        let moved = NativeWindowFrame::try_new(7, 9, [-39, 12, 122, 70]).unwrap();
-        assert_eq!(
-            service
-                .admit_window_action(observation_request(id, &owner, frame), moved)
-                .unwrap_err(),
-            CaptureActionError::NativeActionFrameMismatch
-        );
-        assert_eq!(
-            service
-                .admit_window_action(observation_request(id, &owner, frame), frame)
-                .unwrap()
-                .capture_id,
-            id
-        );
-    }
-
-    #[test]
-    fn drag_admits_both_endpoints_only_after_the_second_point_is_valid() {
-        let service = CaptureService::new(config(4, 100_000)).unwrap();
-        let target = CaptureTarget::Window {
-            pid: 42,
-            window_id: 7,
-        };
-        let owner = service.binding("drag-owner", 1).unwrap();
-        let id = service
-            .publish(CapturePublication {
-                encoded_bytes: png(2, 2, 5),
-                codec: ScreenshotCodec::Png,
-                target: target.clone(),
-                encoded_dimensions: EncodedScreenshotDimensions::new(2, 2).unwrap(),
-                native_action_dimensions: NativeActionDimensions::new(6, 4).unwrap(),
-                screenshot_to_action: ScreenshotToActionTransform::from_dimensions(
-                    EncodedScreenshotDimensions::new(2, 2).unwrap(),
-                    NativeActionDimensions::new(6, 4).unwrap(),
-                ),
-                session_id: Arc::from("drag-owner"),
-                session_generation: 1,
-            })
-            .unwrap();
-        let request = || CaptureDragRequest {
-            from: action_request(id, owner.clone(), target.clone(), (6, 4)),
-            to_x: 2.0,
-            to_y: 0.0,
-        };
-        assert_eq!(
-            service.admit_drag(request()).unwrap_err(),
-            CaptureActionError::InvalidScreenshotPoint
-        );
-        let mut valid = request();
-        valid.to_x = 1.0;
-        valid.to_y = 1.0;
-        let admitted = service.admit_drag(valid).unwrap();
-        assert_eq!(admitted.from.capture_id, id);
-        assert_eq!((admitted.from.action_x, admitted.from.action_y), (1.5, 1.0));
-        assert_eq!((admitted.action_to_x, admitted.action_to_y), (3.0, 2.0));
-        assert_eq!(
-            service
-                .admit_action(action_request(id, owner, target, (6, 4)))
-                .unwrap_err(),
-            CaptureActionError::Lookup(CaptureLookupError::Unknown)
-        );
     }
 
     #[test]
@@ -2714,6 +2080,33 @@ mod tests {
     }
 
     #[test]
+    fn session_explained_capture_misses_carry_the_session_hint() {
+        for (error, hinted) in [
+            (CaptureLookupError::Unknown, true),
+            (CaptureLookupError::GenerationMismatch, true),
+            (CaptureLookupError::Expired, false),
+            (CaptureLookupError::TargetMismatch, false),
+        ] {
+            let expected = hinted.then_some(CAPTURE_SESSION_HINT);
+            assert_eq!(error.session_hint(), expected);
+            assert_eq!(
+                admission_session_hint(&anyhow::Error::new(CaptureActionError::Lookup(error))),
+                expected
+            );
+        }
+        assert_eq!(
+            admission_session_hint(&anyhow::Error::new(
+                CaptureActionError::InvalidScreenshotPoint
+            )),
+            None
+        );
+        assert_eq!(
+            admission_session_hint(&anyhow::Error::new(CaptureIdParseError::InvalidFormat)),
+            None
+        );
+    }
+
+    #[test]
     fn capture_refusals_have_one_wire_code_table() {
         for (error, code) in [
             (
@@ -2731,10 +2124,6 @@ mod tests {
             (
                 CaptureActionError::Lookup(CaptureLookupError::TargetMismatch),
                 "capture_target_mismatch",
-            ),
-            (
-                CaptureActionError::Lookup(CaptureLookupError::WindowFrameRequired),
-                "capture_frame_required",
             ),
             (
                 CaptureActionError::InvalidScreenshotPoint,
@@ -2771,8 +2160,7 @@ mod tests {
         let publish = || {
             service
                 .publish(CapturePublication {
-                    encoded_bytes: png(2, 2, 1),
-                    codec: ScreenshotCodec::Png,
+                    png_bytes: png(2, 2, 1),
                     target: CaptureTarget::PrimaryDesktop,
                     encoded_dimensions: EncodedScreenshotDimensions::new(2, 2).unwrap(),
                     native_action_dimensions: NativeActionDimensions::new(2, 2).unwrap(),

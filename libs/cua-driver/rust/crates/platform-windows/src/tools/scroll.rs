@@ -11,10 +11,7 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use super::impl_::{
-    bitmap_to_screen, capture_admission_refusal, exact_window_ownership_result,
-    is_windowless_desktop_action, ToolState,
-};
+use super::impl_::{bitmap_to_screen, is_windowless_desktop_action, ToolState};
 
 // ── scroll ────────────────────────────────────────────────────────────────────
 
@@ -22,248 +19,6 @@ pub struct ScrollTool {
     pub(crate) state: Arc<ToolState>,
 }
 static SCROLL_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn pixel_wheel_dispatch_result(
-    dispatch: crate::input::mouse::PixelWheelDispatch,
-    delta_x: i32,
-    delta_y: i32,
-) -> ToolResult {
-    use cua_driver_core::action_record::{
-        ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
-    };
-    let complete = dispatch.inserted == dispatch.requested;
-    let mut details = json!({
-        "path":"SendInput", "verified":false,
-        "effect":if complete {"unverifiable"} else {"partial"},
-        "delivery_mode":"foreground",
-        "wheel_events_requested":dispatch.requested,
-        "wheel_events_inserted":dispatch.inserted,
-        "wheel_delta_x":delta_x.clamp(-32768,32767),
-        "wheel_delta_y":delta_y.clamp(-32768,32767)
-    });
-    let result = if complete {
-        ToolResult::text("Submitted native coordinate wheel input.").with_structured(details)
-    } else {
-        details["code"] = json!("input_outcome_unknown");
-        ToolResult::error(format!(
-            "SendInput inserted {} of {} wheel events after moving the pointer; inspect the target before retrying",
-            dispatch.inserted, dispatch.requested
-        )).with_structured(details)
-    };
-    match ActionExecutionRecord::builder(
-        if complete { ActionEffect::Unverifiable } else { ActionEffect::Partial },
-        ActionTransport::WindowsSendInput,
-        RequestedDelivery::Foreground,
-    )
-    .actual_delivery(ActualDelivery::Foreground)
-    .delivered_count(dispatch.inserted)
-    .detail(format!("SendInput inserted {} of {} native wheel events", dispatch.inserted, dispatch.requested))
-    .build() {
-        Ok(record) => result.with_action_record(record),
-        Err(error) => ToolResult::error(format!("Native wheel outcome record failed: {error:?}"))
-            .with_structured(json!({
-                "code":"input_outcome_unknown", "effect":"unverifiable", "path":"SendInput",
-                "wheel_events_requested":dispatch.requested, "wheel_events_inserted":dispatch.inserted
-            })),
-    }
-}
-
-impl ScrollTool {
-    async fn invoke_pixels(&self, args: &Value) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
-
-        let refused = |message: &str| {
-            ToolResult::error(message).with_structured(json!({
-                "code":"invalid_arguments", "effect":"refused"
-            }))
-        };
-        if args.get("by").is_some() || args.get("amount").is_some() {
-            return refused("scroll: pixels is exclusive with by and amount");
-        }
-        if args
-            .get("element_token")
-            .is_some_and(|value| !value.is_null())
-        {
-            return refused("scroll: native pixels require a coordinate point, not element_token");
-        }
-        if !crate::input::delivery::DeliveryMode::from_args(args).is_foreground() {
-            return refused("scroll: native pixels require delivery_mode=\"foreground\"");
-        }
-        let deltas = if args.get("scroll_x").is_some() || args.get("scroll_y").is_some() {
-            if args.get("pixels").is_some() || args.get("direction").is_some() {
-                return refused("scroll: signed axes are exclusive with direction and pixels");
-            }
-            let (Some(x), Some(y)) = (
-                args.get("scroll_x").and_then(Value::as_f64),
-                args.get("scroll_y").and_then(Value::as_f64),
-            ) else {
-                return refused("scroll: signed axes require finite scroll_x and scroll_y");
-            };
-            crate::scroll_pixels::signed_deltas(x, y)
-        } else {
-            let Some(pixels) = args.get("pixels").and_then(Value::as_f64) else {
-                return refused("scroll: pixels must be a finite number");
-            };
-            let direction = args.get("direction").and_then(Value::as_str).unwrap_or("");
-            crate::scroll_pixels::directional_deltas(direction, pixels)
-        };
-        let (delta_x, delta_y) = match deltas {
-            Ok(deltas) => deltas,
-            Err(message) => return refused(message),
-        };
-        let point = ["x", "y"].map(|axis| {
-            args.get(axis)
-                .and_then(Value::as_f64)
-                .ok_or("scroll: native pixels require finite x and y")
-                .and_then(crate::scroll_pixels::js_round_i32)
-        });
-        let (x, y) = match point {
-            [Ok(x), Ok(y)] => (x, y),
-            [Err(message), _] | [_, Err(message)] => return refused(message),
-        };
-        let has_pid = args.get("pid").is_some_and(|value| !value.is_null());
-        let has_window = args.get("window_id").is_some_and(|value| !value.is_null());
-        let (x, y, window) = if !has_pid && !has_window {
-            if args.get("capture_id").is_some() {
-                return refused("scroll: capture_id requires an exact pid and window_id");
-            }
-            if !is_windowless_desktop_action(args) {
-                return refused(
-                    "scroll: coordinates without pid/window_id require scope=\"desktop\"",
-                );
-            }
-            (x, y, None)
-        } else {
-            let pid = match args.require_u32("pid") {
-                Ok(pid) if pid > 0 => pid,
-                _ => return refused("scroll: native pixels require a positive pid"),
-            };
-            let hwnd = match args.require_u64("window_id") {
-                Ok(hwnd) if hwnd > 0 => hwnd,
-                _ => return refused("scroll: native pixels require an exact window_id"),
-            };
-            let native_frame = match super::window_coordinates::admit(args, pid, hwnd) {
-                Ok(frame) => frame,
-                Err(error) => return error,
-            };
-            let capture_frame = if args.get("capture_id").is_some() {
-                let Some(bridge) = &self.state.capture_bridge else {
-                    return capture_admission_refusal(anyhow::anyhow!(
-                        "capture service is unavailable"
-                    ));
-                };
-                match bridge.action_frame(
-                    args,
-                    crate::capture_admission::WindowsCaptureTarget::Window {
-                        pid,
-                        window_id: hwnd,
-                    },
-                ) {
-                    Ok(frame) => frame,
-                    Err(error) => return capture_admission_refusal(error),
-                }
-            } else {
-                None
-            };
-            let input_frame = native_frame.or(capture_frame);
-            if let (Some(frame), Some(bridge)) = (native_frame, self.state.capture_bridge.as_ref())
-            {
-                if let Err(error) = bridge.refresh_window_observation(args, frame) {
-                    return capture_admission_refusal(error);
-                }
-            }
-            let (x, y) = if native_frame.is_some() {
-                (x, y)
-            } else if args.get("capture_id").is_some() {
-                let Some(bridge) = &self.state.capture_bridge else {
-                    return capture_admission_refusal(anyhow::anyhow!(
-                        "capture service is unavailable"
-                    ));
-                };
-                match bridge.admit_click(
-                    args,
-                    crate::capture_admission::WindowsCaptureTarget::Window {
-                        pid,
-                        window_id: hwnd,
-                    },
-                    f64::from(x),
-                    f64::from(y),
-                ) {
-                    // The native raw resolver truncates the positive rational
-                    // screenshot-to-action mapping at its integer boundary.
-                    Ok(Some((x, y)))
-                        if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x.trunc())
-                            && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&y.trunc()) =>
-                    {
-                        (x as i32, y as i32)
-                    }
-                    Ok(Some(_)) => {
-                        return refused("scroll: capture point is outside the Windows pixel range")
-                    }
-                    Ok(None) => return refused("scroll: capture_id must be a string"),
-                    Err(error) => return capture_admission_refusal(error),
-                }
-            } else {
-                match super::scroll_coordinates::window_bitmap_point(
-                    &self.state.snapshots,
-                    args,
-                    pid,
-                    hwnd,
-                    f64::from(x),
-                    f64::from(y),
-                ) {
-                    Ok(point) => point,
-                    Err(refusal) => return refusal,
-                }
-            };
-            (x, y, Some((pid, hwnd, native_frame, input_frame)))
-        };
-        let result = crate::input::owned::spawn_blocking(move || {
-            let (sx, sy) = if let Some((pid, hwnd, native_frame, input_frame)) = window {
-                exact_window_ownership_result(pid, hwnd, crate::win32::window_owner_pid(hwnd))?;
-                if let Some(frame) = input_frame {
-                    super::window_coordinates::revalidate(frame)
-                        .map_err(|refusal| refusal.result())?;
-                }
-                let point = match input_frame {
-                    Some(frame) if native_frame.is_none() => {
-                        crate::capture_admission::capture_screen_point(frame, x, y)
-                            .map_err(capture_admission_refusal)?
-                    }
-                    Some(frame) => {
-                        super::window_coordinates::screen_point(frame, f64::from(x), f64::from(y))?
-                    }
-                    None => bitmap_to_screen(hwnd, x, y),
-                };
-                exact_window_ownership_result(pid, hwnd, crate::win32::window_owner_pid(hwnd))?;
-                point
-            } else {
-                (x, y)
-            };
-            crate::input::mouse::send_pixel_wheel_synthesized(sx, sy, delta_x, delta_y).map_err(
-                |error| {
-                    ToolResult::error(error.to_string()).with_structured(json!({
-                        "path":"SendInput", "code":"input_outcome_unknown",
-                        "effect":"unverifiable", "verified":false,
-                        "wheel_events_inserted":0,
-                        "detail":"pointer positioning failed before wheel submission"
-                    }))
-                },
-            )
-        })
-        .await;
-        match result {
-            Ok(Ok(dispatch)) => pixel_wheel_dispatch_result(dispatch, delta_x, delta_y),
-            Ok(Err(result)) => result,
-            Err(error) => ToolResult::error(format!("Native wheel task failed: {error}"))
-                .with_structured(json!({
-                    "path":"SendInput", "code":"input_outcome_unknown",
-                    "effect":"unverifiable", "verified":false,
-                    "detail":"input task outcome is unknown; inspect the target before retrying"
-                })),
-        }
-    }
-}
 
 #[async_trait]
 impl Tool for ScrollTool {
@@ -280,32 +35,21 @@ impl Tool for ScrollTool {
                 approaches reach backgrounded windows.\n\n\
                 Mapping: `by: \"page\"` → SB_PAGEDOWN/UP/LEFT/RIGHT × amount; \
                 `by: \"line\"` → SB_LINEDOWN/UP/LEFT/RIGHT × amount.\n\n\
-                Native coordinate scrolling: supply `pixels` with x,y and delivery_mode:\"foreground\" \
-                instead of by/amount. Values are signed by direction and rounded with JavaScript \
-                Math.round semantics, then sent as native wheel deltas. This route leaves the pointer \
-                at the target and does not convert pixels into detents. The rounded signed 32-bit \
-                domain is supported; original parser behavior outside it remains unverified.\n\n\
-                An `element_token` selects the retained UIA scroll surface for line/page input. \
-                Native pixels require a coordinate point and reject element_token.".into(),
+                Note: `element_token` is accepted for cross-platform parity but currently \
+                no-op on Windows (UIA SetFocus not wired up yet — same caveat as `press_key`).".into(),
             input_schema: json!({
-                "type":"object",
-                "anyOf":[{"required":["direction"]},{"required":["scroll_x","scroll_y"]}],
-                "properties":{
+                "type":"object","required":["direction"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
                     "pid":{"type":"integer","description":"Target process ID for window scope. Optional with element_token (the token carries the pid). Omit with scope=desktop for screen-absolute coordinates from get_desktop_state."},
                     "direction":{"type":"string","enum":["up","down","left","right"],"description":"Scroll direction."},
                     "by":{"type":"string","enum":["line","page"],"description":"Scroll granularity. Default: line."},
                     "amount":{"type":"integer","minimum":1,"maximum":50,
                         "description":"Number of scroll ticks. Default 3."},
-                    "pixels":{"type":"number","description":"Native coordinate wheel distance, exclusive with by/amount. Requires x,y, foreground delivery and no element_token. Direction signs this finite value before rounding; each native axis is bounded to [-32768,32767]. OS/application displacement is not a pixel guarantee."},
-                    "scroll_x":{"type":"number","description":"Signed Windows raw wheel X, paired with scroll_y and exclusive with direction/pixels/by/amount. Both axes are submitted in one vertical-then-horizontal batch; no detent multiplier."},
-                    "scroll_y":{"type":"number","description":"Signed Windows raw wheel Y, positive downward before Win32 sign conversion. Requires scroll_x, x,y and foreground delivery. Rounded signed 32-bit values are supported; native packets clamp each axis to [-32768,32767]."},
-                    "capture_id":{"type":"string","description":"Exact current window capture for native coordinate wheel input. Requires pid/window_id and x,y; target, session, geometry and point are checked before input."},
                     "x":{"type":"number","description":"With pid/window_id: window-local screenshot X used to target a nested scroll surface in foreground mode. Without pid/window_id: screen-absolute X for desktop scope. Must be paired with y."},
                     "y":{"type":"number","description":"With pid/window_id: window-local screenshot Y used to target a nested scroll surface in foreground mode. Without pid/window_id: screen-absolute Y for desktop scope. Must be paired with x."},
-                    "window_id":{"type":"integer","description":"Exact HWND of the target window. Omit when element_token supplies its retained window, or let pid-only target resolution select an eligible window."},
+                    "window_id":{"type":"integer","description":"HWND of the target window. Omit when element_token is supplied; otherwise auto-resolves the pid's first visible window."},
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with x,y and no pid/window_id for screen-absolute coordinates from get_desktop_state. Default \"window\"."},
+                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with x,y and no pid/window_id for screen-absolute coordinates from get_desktop_state; it always uses the real pointer, so it refuses an explicit delivery_mode \"background\" (omit delivery_mode or pass \"foreground\"). Default \"window\"."},
                     "delivery_mode": crate::input::delivery::delivery_mode_schema()
                 },"additionalProperties":false
             }),
@@ -314,29 +58,6 @@ impl Tool for ScrollTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
-        if args.get("pixels").is_some()
-            || args.get("scroll_x").is_some()
-            || args.get("scroll_y").is_some()
-        {
-            return self.invoke_pixels(&args).await;
-        }
-        if args.get("capture_id").is_some() {
-            return ToolResult::error(
-                "scroll: capture_id requires native coordinate wheel input, not line/page scrolling",
-            )
-            .with_structured(json!({"code":"invalid_arguments", "effect":"refused"}));
-        }
-        if args.get("by").and_then(Value::as_str) == Some("pixel") {
-            return ToolResult::error(
-                "scroll: use the native pixels field instead of by=\"pixel\"",
-            )
-            .with_structured(serde_json::json!({"code":"unsupported"}));
-        }
-        let amount = match cua_driver_core::tool_args::parse_scroll_amount(&args) {
-            Ok(amount) => amount as u32,
-            Err(error) => return error,
-        };
-
         use crate::input::delivery::{DeliveryMode, EventKind};
         use cua_driver_core::tool_args::ArgsExt;
         // ── Window-less screen-absolute branch (desktop target) ───────────────
@@ -366,6 +87,7 @@ impl Tool for ScrollTool {
             let sx = input.x as i32;
             let sy = input.y as i32;
             let direction = input.direction;
+            let amount = input.amount.unwrap_or(3) as u32;
             // Direction → (horizontal?, sign). Positive ticks = up / right.
             let (horizontal, sign) = match direction {
                 ScrollDirection::Up => (false, 1),
@@ -375,7 +97,7 @@ impl Tool for ScrollTool {
             };
             let ticks = sign * amount as i32;
             let dir_disp = direction.as_str();
-            let result = crate::input::owned::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(move || {
                 crate::input::send_wheel_synthesized(sx, sy, ticks, horizontal)
             })
             .await;
@@ -393,6 +115,7 @@ impl Tool for ScrollTool {
             Some(d) => d.to_owned(),
             None => return ToolResult::error("Missing required string field direction."),
         };
+        let amount = args.u64_or("amount", 3).clamp(1, 50) as u32;
 
         // Swift error wording 1:1.
         let raw_pid = match args.get("pid").and_then(|v| v.as_i64()) {
@@ -414,7 +137,7 @@ impl Tool for ScrollTool {
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
-                let windows = crate::input::owned::spawn_blocking({
+                let windows = tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -436,32 +159,48 @@ impl Tool for ScrollTool {
 
         // WebView2/Tauri hosts can expose the indexed scroll container through
         // UIA while their top-level HWND ignores WM_VSCROLL. Prefer the
-        // accessibility channel for an indexed target. Whole-window scrolling
-        // below is only authorized when no indexed target was requested.
-        if delivery == DeliveryMode::Background && crate::input::is_chromium_target_window(hwnd) {
-            return crate::input::delivery::background_unavailable_error(
-                hwnd,
-                EventKind::MouseScroll,
-            );
-        }
+        // accessibility channel for an indexed target; the message path below
+        // remains the fallback for native Win32 scrollbars. A Chromium top
+        // level is refused only after this route fails (see the
+        // `would_be_silently_dropped` check below), never before it.
         if let Some(idx) = elem_idx {
-            let prev_fg_addr = if delivery == DeliveryMode::Background {
+            let prev_fg_addr = if delivery.is_background() {
                 Some(unsafe {
                     windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize
                 })
             } else {
                 None
             };
-            let _noact = if delivery == DeliveryMode::Background {
-                Some(crate::input::NoActivateGuard::arm(
-                    windows::Win32::Foundation::HWND(hwnd as *mut _),
-                ))
-            } else {
-                None
-            };
+            let _noact =
+                match super::impl_::background_guard(Some(hwnd), delivery.is_background()).await {
+                    Ok(guard) => guard,
+                    Err(refusal) => return refusal,
+                };
             let direction_for_uia = direction.clone();
-            let by_for_uia = by.clone();
-            let uia_result = crate::input::owned::spawn_blocking({
+            // Shield the host from self-activating while the scroll is handled
+            // (same mechanism as the UIA Invoke path). Skipped when the target
+            // already is the foreground window: nothing can be stolen then, and
+            // disabling the window the user is in would swallow their input.
+            let shield_hwnd = match prev_fg_addr {
+                Some(previous) => {
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+                    let target_root = unsafe { GetAncestor(HWND(hwnd as *mut _), GA_ROOT) };
+                    let previous_root = unsafe { GetAncestor(HWND(previous as *mut _), GA_ROOT) };
+                    if target_root.0.is_null() || target_root == previous_root {
+                        0
+                    } else {
+                        hwnd as isize
+                    }
+                }
+                None => 0,
+            };
+            let settle = if delivery.is_background() {
+                std::time::Duration::from_millis(50)
+            } else {
+                std::time::Duration::ZERO
+            };
+            let uia_result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -472,21 +211,22 @@ impl Tool for ScrollTool {
                         anyhow::bail!("element [{idx}] is not a UIA scroll element");
                     }
                     unsafe {
-                        crate::uia::scroll::scroll_element_by(
+                        crate::uia::scroll::scroll_element(
                             retained.as_ptr(),
                             &direction_for_uia,
                             amount,
-                            &by_for_uia,
+                            shield_hwnd,
+                            settle,
                         )
                     }
                 }
             })
             .await;
             if matches!(uia_result, Ok(Ok(()))) {
-                if delivery == DeliveryMode::Background {
-                    // Keep WS_EX_NOACTIVATE armed through any WebView handler
-                    // queued by the UIA operation.
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if delivery.is_background() {
+                    // The shield and WS_EX_NOACTIVATE stayed armed through the
+                    // settle inside the UIA call; this only repairs a host that
+                    // still got activated (never expected, kept as a fail-safe).
                     if let Some(previous_addr) = prev_fg_addr {
                         use windows::Win32::Foundation::HWND;
                         use windows::Win32::UI::WindowsAndMessaging::{
@@ -510,25 +250,17 @@ impl Tool for ScrollTool {
                     }
                 }
                 return ToolResult::text(format!(
-                    "Scrolled {direction} {amount} {by} units via UIA."
+                    "Scrolled {direction} {amount} ticks via UIA (delivery_mode:background)."
                 ))
                 .with_structured(serde_json::json!({
                     "path": "uia",
-                    "effect": "unverifiable",
                     "verified": false,
-                    "delivery_mode": if delivery.is_foreground() { "foreground" } else { "background" }
+                    "delivery_mode": "background"
                 }));
             }
-            // An indexed target never falls through to the whole-window wheel:
-            // UIA failure does not authorize scrolling a different region.
-            return match uia_result {
-                Ok(Err(error)) => ToolResult::error(error.to_string()),
-                Err(error) => ToolResult::error(format!("UIA scroll task failed: {error}")),
-                Ok(Ok(())) => unreachable!(),
-            };
         }
 
-        if delivery == DeliveryMode::Background
+        if delivery.is_background()
             && args.get("x").is_some_and(serde_json::Value::is_number)
             && args.get("y").is_some_and(serde_json::Value::is_number)
         {
@@ -544,7 +276,7 @@ impl Tool for ScrollTool {
         // delivery_mode:"foreground") is now a real recovery because scroll's
         // foreground path is implemented below (SendInput wheel reaches the
         // Chromium/GTK targets PostMessage can't).
-        if delivery == DeliveryMode::Background
+        if delivery.is_background()
             && crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::MouseScroll)
         {
             return crate::input::delivery::background_unavailable_error(
@@ -594,7 +326,7 @@ impl Tool for ScrollTool {
                 };
                 Some(bitmap_to_screen(hwnd, x, y))
             } else {
-                crate::input::owned::spawn_blocking({
+                tokio::task::spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -620,7 +352,7 @@ impl Tool for ScrollTool {
             };
             let dir_disp = direction.clone();
             let tick_disp = ticks.abs();
-            let result = crate::input::owned::spawn_blocking({
+            let result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -638,7 +370,7 @@ impl Tool for ScrollTool {
             };
         }
 
-        let result = crate::input::owned::spawn_blocking({
+        let result = tokio::task::spawn_blocking({
             let admitted = admitted.clone();
             move || -> anyhow::Result<()> {
                 let _admission = &admitted;
@@ -663,7 +395,7 @@ impl Tool for ScrollTool {
                 };
                 for _ in 0..amount {
                     unsafe {
-                        PostMessageW(hwnd_win, msg, WPARAM(code.0 as usize), LPARAM(0))?;
+                        PostMessageW(Some(hwnd_win), msg, WPARAM(code.0 as usize), LPARAM(0))?;
                     }
                 }
                 Ok(())
@@ -696,7 +428,3 @@ impl Tool for ScrollTool {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "impl_/pixel_scroll_tests.rs"]
-mod pixel_scroll_tests;

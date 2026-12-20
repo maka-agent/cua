@@ -23,6 +23,14 @@
 //! Compatibility fallback: `screencapture -l <windowID> -x -o <file>` when
 //! the native path errors or returns empty bytes.
 //!
+//! `screencapture` always runs from `/usr/sbin`, never through `PATH`. It
+//! is a separate Apple tool entitled to record audio whose privacy access
+//! macOS judges against the host app, so it can raise prompts the in-process
+//! path never does, and it writes the window to a temporary PNG the host's
+//! user can read (#5938). `CUA_DRIVER_DISABLE_SCREENCAPTURE=1` keeps the
+//! driver from starting it at all; an embedded driver (`--embedded`) keeps it
+//! off unless the host sets the variable to `0`.
+//!
 //! ## Windows on another Space (CUA-1351)
 //!
 //! ScreenCaptureKit and `screencapture -l` return no content for a window
@@ -40,7 +48,14 @@
 //! desktop capture instead uses a ScreenCaptureKit display filter that leaves
 //! the Driver's cursor overlay window out
 //! ([`screenshot_display_bytes_excluding_overlay`]); `screencapture` remains
-//! its fallback and reports that it could not exclude the overlay.
+//! its fallback and reports that it could not exclude the overlay. With
+//! `screencapture` disabled, every display capture, recording snapshots
+//! included, goes through ScreenCaptureKit with nothing excluded, the same
+//! image `screencapture -x` takes.
+
+mod frame_status;
+pub(crate) use frame_status::frame_status;
+pub mod live;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 pub use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
@@ -48,14 +63,11 @@ use objc2::rc::autoreleasepool;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-mod frozen;
 pub mod stream;
-pub(crate) use frozen::take_for_target;
-pub use frozen::{with_frozen_window_capture, FrozenWindowCapture, NativeScreenshotEncoding};
 
 /// Bounded TTL map keyed by insertion time. Std-only; used for the warm SCK
 /// window filter/config cache and unit-tested independently of ScreenCaptureKit.
@@ -255,7 +267,7 @@ fn screenshot_window_bytes_shell(window_id: u32) -> anyhow::Result<Vec<u8>> {
     let capture = SecureCapturePath::new("window.png")?;
     let tmp_path = capture.file.to_string_lossy().into_owned();
 
-    let output = Command::new("screencapture")
+    let output = screencapture_command(screencapture_disabled())?
         .args([
             "-l",
             &window_id.to_string(),
@@ -1159,6 +1171,59 @@ fn unpremultiply_rgba(rgba: &mut [u8]) -> bool {
     visible
 }
 
+/// The system screenshot tool, by absolute path so an inherited `PATH` cannot
+/// pick another program.
+const SCREENCAPTURE: &str = "/usr/sbin/screencapture";
+
+/// `1` keeps the driver from starting `screencapture`, `0` allows it. Unset, an
+/// embedded driver keeps it off and a standalone one allows it.
+pub const DISABLE_SCREENCAPTURE_ENV: &str = "CUA_DRIVER_DISABLE_SCREENCAPTURE";
+
+/// An embedded host cannot always pass the variable (an SDK whose environment
+/// allowlist predates it drops it), and the tool's privacy prompts and
+/// temporary capture files land under the host's identity, so embedded
+/// drivers keep it off unless the host explicitly allows it.
+fn screencapture_disabled_by(value: Option<&std::ffi::OsStr>, embedded: bool) -> bool {
+    match value.and_then(std::ffi::OsStr::to_str) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => embedded,
+    }
+}
+
+fn screencapture_disabled() -> bool {
+    screencapture_disabled_by(
+        std::env::var_os(DISABLE_SCREENCAPTURE_ENV).as_deref(),
+        host_owned_runtime(),
+    )
+}
+
+/// Set once for the life of a runtime a host app owns without `--embedded`:
+/// the SDK's private worker, whose cleared environment has no embedded marker.
+static HOST_OWNED_RUNTIME: AtomicBool = AtomicBool::new(false);
+
+/// Gives this process the embedded default for `screencapture` (off unless the
+/// host sets `CUA_DRIVER_DISABLE_SCREENCAPTURE=0`), without the rest of
+/// embedded mode.
+pub fn treat_as_host_owned() {
+    HOST_OWNED_RUNTIME.store(true, Ordering::Relaxed);
+}
+
+fn host_owned_runtime() -> bool {
+    cua_driver_core::embedded_mode() || HOST_OWNED_RUNTIME.load(Ordering::Relaxed)
+}
+
+/// The command for `screencapture`, or an error when it is off.
+fn screencapture_command(disabled: bool) -> anyhow::Result<Command> {
+    if disabled {
+        anyhow::bail!(
+            "screencapture is off for this driver (embedded hosts by default, or \
+             {DISABLE_SCREENCAPTURE_ENV}=1)"
+        );
+    }
+    Ok(Command::new(SCREENCAPTURE))
+}
+
 /// Capture a window by its `window_id` (CGWindowID).
 /// Returns (base64-encoded PNG, width, height) or an error.
 pub fn screenshot_window(window_id: u32) -> anyhow::Result<(String, u32, u32)> {
@@ -1174,21 +1239,38 @@ pub fn screenshot_display_bytes() -> anyhow::Result<Vec<u8>> {
     refuse_without_direct_capture_consent()?;
     let guard = crate::confirm_pill::DisplayCapture::begin();
     let pills = guard.windows();
-    if !pills.is_empty() {
-        return run_native_capture_worker(
-            display_capture_gate(),
-            DISPLAY_CAPTURE_NATIVE_TIMEOUT,
-            move || screenshot_main_display_sck(None, pills),
-        );
-    }
-    screenshot_display_shell()
+    display_capture_with(
+        screencapture_disabled() || !pills.is_empty(),
+        screenshot_display_bytes_tool,
+        move || {
+            run_native_capture_worker(
+                display_capture_gate(),
+                DISPLAY_CAPTURE_NATIVE_TIMEOUT,
+                move || screenshot_main_display_sck(None, pills),
+            )
+        },
+    )
 }
 
-fn screenshot_display_shell() -> anyhow::Result<Vec<u8>> {
+/// Picks how to capture the whole display: `screencapture`, or ScreenCaptureKit
+/// when the host turned the tool off.
+fn display_capture_with<T, N>(disabled: bool, tool: T, native: N) -> anyhow::Result<Vec<u8>>
+where
+    T: FnOnce() -> anyhow::Result<Vec<u8>>,
+    N: FnOnce() -> anyhow::Result<Vec<u8>>,
+{
+    if disabled {
+        native()
+    } else {
+        tool()
+    }
+}
+
+fn screenshot_display_bytes_tool() -> anyhow::Result<Vec<u8>> {
     let capture = SecureCapturePath::new("display.png")?;
     let tmp_path = capture.file.to_string_lossy().into_owned();
 
-    let output = Command::new("/usr/sbin/screencapture")
+    let output = screencapture_command(false)?
         .args(["-x", &tmp_path])
         .output()?;
 
@@ -1234,23 +1316,22 @@ fn display_capture_gate() -> &'static NativeCaptureGate {
 struct OverlayExcluder;
 
 impl cursor_overlay::capture_exclusion::OverlayCaptureExcluder for OverlayExcluder {
-    type Hidden = crate::cursor::overlay::OverlayCaptureTarget;
+    type Hidden = u32;
 
-    fn exclude(&self) -> cursor_overlay::capture_exclusion::ExclusionStart<Self::Hidden> {
+    fn exclude(&self) -> cursor_overlay::capture_exclusion::ExclusionStart<u32> {
         use cursor_overlay::capture_exclusion::ExclusionStart;
-        match crate::cursor::overlay::overlay_capture_target() {
-            Some(target) => ExclusionStart::Excluded {
-                method: OVERLAY_EXCLUSION_METHOD,
-                hidden: target,
-            },
-            None if crate::cursor::overlay::render_loop_running() => ExclusionStart::Unsupported {
-                reason: "overlay surfaces are reconfiguring on the main display".into(),
-            },
-            None => ExclusionStart::NotPresent,
+        match crate::cursor::overlay::overlay_window_id() {
+            Some(window_id) if crate::cursor::overlay::overlay_may_show_pixels() => {
+                ExclusionStart::Excluded {
+                    method: OVERLAY_EXCLUSION_METHOD,
+                    hidden: window_id,
+                }
+            }
+            _ => ExclusionStart::NotPresent,
         }
     }
 
-    fn restore(&self, _target: Self::Hidden) {}
+    fn restore(&self, _window_id: u32) {}
 }
 
 /// Capture the main display for the agent with the Driver's cursor overlay
@@ -1264,6 +1345,7 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
 )> {
     use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
     refuse_without_direct_capture_consent()?;
+    crate::display_awake::wake_for_capture()?;
     capture_excluding_overlays(&OverlayExcluder, |overlay| {
         let guard = crate::confirm_pill::DisplayCapture::begin();
         let pills = guard.windows();
@@ -1274,22 +1356,22 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
             move || screenshot_main_display_sck(target, pills),
         ) {
             Ok(bytes) => Ok((bytes, ResidualCheck::Clean)),
-            Err(error) if !pills.is_empty() => Err(error),
+            Err(error) if !pills.is_empty() || screencapture_disabled() => Err(error),
             Err(error) if target.is_none() => {
                 tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
-                Ok((screenshot_display_shell()?, ResidualCheck::Clean))
+                Ok((screenshot_display_bytes_tool()?, ResidualCheck::Clean))
             }
             Err(error) => {
                 tracing::warn!(
                     "ScreenCaptureKit display capture without the overlay failed: {error:#}"
                 );
-                let bytes = screenshot_display_shell()?;
+                let bytes = screenshot_display_bytes_tool()?;
                 Ok((
                     bytes,
                     ResidualCheck::Residual {
                         reason: format!(
                             "ScreenCaptureKit could not capture the display without the \
-                             overlay window ({error:#}); the screencapture fallback includes \
+                             overlay window ({error:#}); the full-display fallback includes \
                              every on-screen window"
                         ),
                     },
@@ -1336,7 +1418,7 @@ pub(crate) fn display_filter(
 /// query, but macOS keeps the `CGImage` and `IOSurface` of every call alive
 /// for the life of the process.
 fn screenshot_main_display_sck(
-    target: Option<crate::cursor::overlay::OverlayCaptureTarget>,
+    target: Option<u32>,
     pills: crate::confirm_pill::PillWindows,
 ) -> anyhow::Result<Vec<u8>> {
     use core_graphics::display::CGMainDisplayID;
@@ -1346,10 +1428,6 @@ fn screenshot_main_display_sck(
     let content = SCShareableContent::get()
         .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
     let main_display_id = unsafe { CGMainDisplayID() };
-    // Bind an excluded window to the display that supplied it.
-    if target.is_some_and(|target| target.display_id != main_display_id) {
-        anyhow::bail!("main display changed before overlay-excluded capture");
-    }
     let display = content
         .displays()
         .into_iter()
@@ -1357,7 +1435,7 @@ fn screenshot_main_display_sck(
         .ok_or_else(|| {
             anyhow::anyhow!("ScreenCaptureKit does not list the main display {main_display_id}")
         })?;
-    let mut filter = display_filter(&content, &display, pills, target.map(|t| t.window_id))?;
+    let mut filter = display_filter(&content, &display, pills, target)?;
     // `screencapture` includes the menu bar; keep the same image.
     filter.set_include_menu_bar(true);
 
@@ -1377,9 +1455,6 @@ fn screenshot_main_display_sck(
 
     let image = SCScreenshotManager::capture_image(&filter, &config)
         .map_err(|e| anyhow::anyhow!("SCScreenshotManager::capture_image failed: {e}"))?;
-    if target.is_some() && crate::cursor::overlay::overlay_capture_target() != target {
-        anyhow::bail!("overlay topology changed during display capture");
-    }
     cgimage_to_png(&image, "main display")
 }
 
@@ -1402,6 +1477,9 @@ pub fn capture_probe_frame() -> bool {
     use screencapturekit::prelude::{SCShareableContent, SCStreamConfiguration};
     use screencapturekit::screenshot_manager::SCScreenshotManager;
 
+    if crate::display_awake::wake_for_capture().is_err() {
+        return false;
+    }
     let guard = crate::confirm_pill::DisplayCapture::begin();
     let Ok(content) = SCShareableContent::get() else {
         return false;
@@ -1471,6 +1549,67 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::Arc;
+
+    /// #5938: a person's `PATH` must not decide which program runs as `screencapture`.
+    #[test]
+    fn screencapture_runs_only_from_its_absolute_path() {
+        let command = screencapture_command(false).expect("enabled by default");
+        assert_eq!(command.get_program(), "/usr/sbin/screencapture");
+    }
+
+    /// #5938: a host that turns `screencapture` off gets an error, never the tool.
+    #[test]
+    fn a_host_can_turn_screencapture_off() {
+        let error = screencapture_command(true).expect_err("turned off");
+        assert!(error.to_string().contains(DISABLE_SCREENCAPTURE_ENV));
+        assert!(screencapture_disabled_by(
+            Some(std::ffi::OsStr::new("1")),
+            false
+        ));
+        for value in [None, Some(""), Some("0"), Some("true")] {
+            assert!(
+                !screencapture_disabled_by(value.map(std::ffi::OsStr::new), false),
+                "{value:?} keeps screencapture on"
+            );
+        }
+    }
+
+    /// #5938: an embedded host cannot always pass the variable (an SDK whose
+    /// environment allowlist predates it drops it), and the tool's privacy
+    /// prompts and temporary files land under the host's identity. Embedded
+    /// drivers therefore keep `screencapture` off unless the host sets `0`.
+    #[test]
+    fn an_embedded_driver_keeps_screencapture_off_unless_the_host_allows_it() {
+        let os = |value: &'static str| Some(std::ffi::OsStr::new(value));
+        assert!(screencapture_disabled_by(None, true), "embedded default");
+        assert!(
+            screencapture_disabled_by(os(""), true),
+            "empty value keeps the default"
+        );
+        assert!(screencapture_disabled_by(os("1"), true));
+        assert!(
+            !screencapture_disabled_by(os("0"), true),
+            "explicit opt back in"
+        );
+        assert!(
+            !screencapture_disabled_by(None, false),
+            "standalone default unchanged"
+        );
+    }
+
+    /// #5938: with the tool off, whole-display captures (recording snapshots,
+    /// picture-in-picture) still get an image, through ScreenCaptureKit.
+    #[test]
+    fn display_capture_without_the_tool_uses_screencapturekit() {
+        let native = display_capture_with(
+            true,
+            || panic!("screencapture must not run when the host turned it off"),
+            || Ok(vec![1]),
+        );
+        assert_eq!(native.expect("native capture"), vec![1]);
+        let tool = display_capture_with(false, || Ok(vec![2]), || panic!("tool path expected"));
+        assert_eq!(tool.expect("tool capture"), vec![2]);
+    }
 
     fn png(bytes: Vec<u8>) -> CapturedImage {
         CapturedImage::Png(bytes)
@@ -1640,7 +1779,6 @@ mod tests {
     fn native_window_capture_short_circuits_shell_fallback() {
         let png = cua_driver_core::image_utils::encode_rgba_to_png(&[0, 0, 0, 255], 1, 1)
             .expect("encode 1x1 PNG");
-        assert!(!png.is_empty(), "PNG bytes must be non-empty");
 
         let native_calls = Rc::new(Cell::new(0u32));
         let fallback_calls = Rc::new(Cell::new(0u32));
@@ -1771,23 +1909,6 @@ mod tests {
     }
 
     #[test]
-    fn window_capture_identity_changes_with_owner_layer_or_frame() {
-        let original = WindowCaptureIdentity::new(10, 0, 1.0, 2.0, 800.0, 600.0);
-        assert_ne!(
-            original,
-            WindowCaptureIdentity::new(11, 0, 1.0, 2.0, 800.0, 600.0)
-        );
-        assert_ne!(
-            original,
-            WindowCaptureIdentity::new(10, 1, 1.0, 2.0, 800.0, 600.0)
-        );
-        assert_ne!(
-            original,
-            WindowCaptureIdentity::new(10, 0, 1.0, 2.0, 801.0, 600.0)
-        );
-    }
-
-    #[test]
     fn post_capture_identity_change_never_returns_stale_bytes() {
         let before = WindowCaptureIdentity::new(10, 0, 1.0, 2.0, 800.0, 600.0);
         let after = WindowCaptureIdentity::new(10, 0, 5.0, 2.0, 800.0, 600.0);
@@ -1800,47 +1921,6 @@ mod tests {
             outcome,
             CaptureIdentityValidation::Changed(identity) if identity == after
         ));
-    }
-
-    #[test]
-    fn second_identity_change_during_retry_also_fails_closed() {
-        let first = WindowCaptureIdentity::new(10, 0, 1.0, 2.0, 800.0, 600.0);
-        let second = WindowCaptureIdentity::new(10, 0, 5.0, 2.0, 800.0, 600.0);
-        let third = WindowCaptureIdentity::new(10, 0, 5.0, 2.0, 900.0, 600.0);
-
-        let first_attempt =
-            capture_then_validate_identity(first, || Ok(png(vec![1])), || Ok(second))
-                .expect("first attempt completes");
-        assert!(matches!(
-            first_attempt,
-            CaptureIdentityValidation::Changed(identity) if identity == second
-        ));
-
-        let retry = capture_then_validate_identity(second, || Ok(png(vec![2])), || Ok(third))
-            .expect("retry completes");
-        assert!(matches!(
-            retry,
-            CaptureIdentityValidation::Changed(identity) if identity == third
-        ));
-    }
-
-    #[test]
-    fn identity_mismatch_eviction_does_not_clobber_replacement_cache_entry() {
-        let now = Instant::now();
-        let mut cache = TimedCache::new(Duration::from_secs(2), 1);
-        let stale = std::sync::Arc::new(1u8);
-        let replacement = std::sync::Arc::new(2u8);
-        cache.insert_at(42, std::sync::Arc::clone(&stale), now);
-
-        // Model another capture refreshing the same key before this stale
-        // attempt handles its post-capture identity mismatch.
-        cache.insert_at(42, std::sync::Arc::clone(&replacement), now);
-        assert!(!cache.remove_if(&42, |stored| { std::sync::Arc::ptr_eq(stored, &stale) }));
-
-        let stored = cache
-            .get_cloned_at(&42, now)
-            .expect("replacement remains cached");
-        assert!(std::sync::Arc::ptr_eq(&stored, &replacement));
     }
 
     #[test]

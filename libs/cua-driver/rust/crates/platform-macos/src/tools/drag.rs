@@ -496,8 +496,8 @@ impl Tool for DragTool {
                         pid,
                         (from_sx, from_sy),
                         (to_sx, to_sy),
-                        wid,
                         (from_sx - from_lx, from_sy - from_ly),
+                        wid,
                         duration_ms,
                         steps,
                         &m,
@@ -589,7 +589,7 @@ impl Tool for DragTool {
         match result {
             Ok(Ok(BackgroundDrag::SessionOpen))
                 if cua_driver_core::delivery::brief_foreground_allowed()
-                    && !cua_driver_core::delivery::background_requested_explicitly(&args) =>
+                    && delivery_mode.allows_escalation() =>
             {
                 self.brief_foreground_drag(&args, pid, wid, prior_front)
                     .await
@@ -969,20 +969,5 @@ mod tests {
         let failed = super::brief_foreground_note(false, Some(false));
         assert!(failed.contains("did NOT come back"));
         assert!(failed.contains("did NOT return"));
-    }
-
-    #[test]
-    fn schema_says_macos_drag_runs_in_the_background() {
-        let def = def();
-        assert!(def
-            .description
-            .contains("runs in the background by default"));
-        assert!(def.description.contains("browser_pointer"));
-        assert!(!def.description.contains("no background drag"));
-        let mode = def.input_schema["properties"]["delivery_mode"]["description"]
-            .as_str()
-            .unwrap();
-        assert!(mode.contains("\"background\" (default)"));
-        assert!(mode.contains("without moving the pointer"));
     }
 }

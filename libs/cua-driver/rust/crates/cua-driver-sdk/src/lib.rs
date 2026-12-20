@@ -10,21 +10,20 @@
 
 use cua_driver_contract::{
     ActionResult, ClickInput, ClipboardReadInput, ClipboardWriteInput, DragInput, EndSessionInput,
-    EndSessionOutput, EscalateSessionInput, GetAgentCursorStateInput, GetCursorPositionInput,
-    GetDesktopStateInput, GetScreenSizeInput, GetSessionInput, GetSessionStateInput,
-    GetWindowStateInput, HotkeyInput, InvokeMenuInput, ListAppsInput, ListAppsOutput,
-    ListSessionsInput, ListSessionsOutput, ListWindowsInput, ListWindowsOutput, MoveCursorInput,
-    ParseVisualRegionsInput, PressKeyInput, ScrollInput, SessionOutput, SessionStateOutput,
-    SetAgentCursorEnabledInput, SetAgentCursorMotionInput, SetAgentCursorThemeInput,
-    SetWindowFrameInput, SnapshotImage, StartSessionInput, StartSessionOutput, ToolInput,
-    ToolOutput, TypeTextInput, VerifyStateInput, VerifyStateOutput, WindowStateOutput,
+    EndSessionOutput, GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput,
+    GetScreenSizeInput, GetSessionInput, GetWindowStateInput, HotkeyInput, InvokeMenuInput,
+    ListAppsInput, ListAppsOutput, ListSessionsInput, ListSessionsOutput, ListWindowsInput,
+    ListWindowsOutput, MoveCursorInput, ParseVisualRegionsInput, PressKeyInput, ScrollInput,
+    SessionOutput, SetAgentCursorBadgeInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
+    SetAgentCursorThemeInput, SetWindowFrameInput, SnapshotImage, StartSessionInput,
+    StartSessionOutput, ToolInput, ToolOutput, TypeTextInput, VerifyStateInput, VerifyStateOutput,
+    WindowStateOutput,
 };
 use cua_driver_core::daemon::{
-    is_daemon_listening, request_daemon_metadata, send_request, socket_path_for_namespace,
-    DaemonClientKind, DaemonMetadata, DaemonRequest, ToolObservationOrigin,
+    is_daemon_listening, request_daemon_metadata, send_request, DaemonClientKind, DaemonMetadata,
+    DaemonRequest, ToolObservationOrigin,
 };
-/// Physical coordinate refinement for trusted Rust Windows hosts.
-pub use cua_driver_core::tool::NativeWindowFrame;
+use cua_driver_core::paths::{AppPaths, RELEASE_NAMESPACE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
@@ -91,30 +90,17 @@ fn host_sessions_json_for_prefix(runtime_prefix: &str) -> Value {
     )
     .into_iter()
     .map(|session| {
-        let transport = match session.transport {
-            cua_driver_core::session::SessionTransport::Cli => "cli",
-            cua_driver_core::session::SessionTransport::Daemon => "daemon",
-            cua_driver_core::session::SessionTransport::McpStdio => "mcp_stdio",
-            cua_driver_core::session::SessionTransport::McpHttp => "mcp_http",
-        };
-        let client_kind = match session.client_kind {
-            cua_driver_core::session::SessionClientKind::Cli => "cli",
-            cua_driver_core::session::SessionClientKind::Direct => "direct",
-            cua_driver_core::session::SessionClientKind::Mcp => "mcp",
-            cua_driver_core::session::SessionClientKind::PythonSdk => "python_sdk",
-            cua_driver_core::session::SessionClientKind::TypescriptSdk => "typescript_sdk",
-        };
         serde_json::json!({
             "session": session.public_label.as_deref().and_then(cursor_overlay::sanitize_session_label),
             "implicit": session.implicit,
             "state": if session.ending { "ending" } else { "active" },
-            "client_kind": client_kind,
-            "transport": transport,
+            "client_kind": session.client_kind.as_str(),
+            "transport": session.transport.as_str(),
             "cursor_visible": cua_driver_core::session::cursor_visible(&session.runtime_id),
             "recording_active": cua_driver_core::session::recording_active(&session.runtime_id),
             "started_seconds_ago": session.started_for.as_secs(),
             "idle_seconds": session.idle.as_secs(),
-            "expires_in_seconds": session.expires_in.map(|duration| duration.as_secs()),
+            "expires_in_seconds": session.expires_in.as_secs(),
         })
     })
     .collect::<Vec<_>>();
@@ -154,56 +140,6 @@ pub struct DriverMetadata {
     pub pid: u32,
     pub embedded: bool,
     pub host_bundle_id: Option<String>,
-}
-
-/// An observation bound to one native computer-audio capture.
-///
-/// Cloning or dropping this handle does not stop, retrieve or clear the
-/// recording. Later captures cannot replace the result observed by this handle.
-/// This Rust-host type is absent from UniFFI and agent tool schemas.
-#[derive(Clone)]
-#[must_use]
-pub struct AudioCompletion {
-    native: cua_driver_core::audio::AudioCompletion,
-}
-
-impl std::fmt::Debug for AudioCompletion {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("AudioCompletion")
-            .finish_non_exhaustive()
-    }
-}
-
-impl AudioCompletion {
-    /// Return actual output metadata from the manager's bound snapshot.
-    /// The caller cannot use it to select or authorize another session.
-    pub fn output_path(&self) -> Result<std::path::PathBuf, DriverError> {
-        self.native
-            .output_path()
-            .map(std::path::Path::to_owned)
-            .ok_or_else(|| DriverError::Protocol {
-                reason: "native audio observation has no owned output metadata".into(),
-            })
-    }
-
-    /// Wait for the bound capture and its output writes to settle.
-    ///
-    /// Native cleanup/join and WAV retrieval remain separate operations.
-    /// Cancelling this wait only detaches this observation.
-    ///
-    /// # Errors
-    ///
-    /// Returns the native capture failure, or a protocol error if its worker
-    /// disappears without reporting completion.
-    pub async fn wait(&self) -> Result<(), DriverError> {
-        self.native
-            .wait()
-            .await
-            .map_err(|error| DriverError::Protocol {
-                reason: error.to_string(),
-            })
-    }
 }
 
 /// The TCC grants required by a macOS host application before it starts an
@@ -553,11 +489,6 @@ pub struct RuntimeAuthorizationOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct ConfiguredDriverOptions {
     pub claude_code_compatibility: bool,
-    /// Trusted opt-in to computer output loopback recording. Public tool calls
-    /// cannot enable it and no recorder methods are registered when false.
-    #[serde(default)]
-    #[uniffi(default = false)]
-    pub audio_enabled: bool,
     pub authorization: RuntimeAuthorizationOptions,
 }
 
@@ -570,7 +501,6 @@ fn configured_driver_options_json(options: &ConfiguredDriverOptions) -> Value {
         .collect::<Vec<_>>();
     serde_json::json!({
         "claude_code_compatibility": options.claude_code_compatibility,
-        "audio_enabled": options.audio_enabled,
         "authorization": {
             "allowed_modes": allowed_modes,
             "compatibility_mode": options.authorization.compatibility_mode.as_str(),
@@ -581,14 +511,6 @@ fn configured_driver_options_json(options: &ConfiguredDriverOptions) -> Value {
             "max_idle_ttl_seconds": options.authorization.max_idle_ttl_seconds,
         }
     })
-}
-
-/// Rust-only options for a session revoked with its embedding host.
-#[derive(Debug, Clone)]
-pub struct HostSessionOptions {
-    pub public_session: String,
-    pub mode: SessionPermissionMode,
-    pub capability_manifest_path: Option<String>,
 }
 
 /// Trusted host request for one immutable, connection-bound action surface.
@@ -782,6 +704,7 @@ macro_rules! desktop_tool_methods {
             set_agent_cursor_enabled: SetAgentCursorEnabledInput,
             set_agent_cursor_motion: SetAgentCursorMotionInput,
             set_agent_cursor_theme: SetAgentCursorThemeInput,
+            set_agent_cursor_badge: SetAgentCursorBadgeInput,
             get_agent_cursor_state: GetAgentCursorStateInput,
         }
     };
@@ -818,10 +741,8 @@ macro_rules! define_exported_tool_names {
         #[cfg(test)]
         const EXPORTED_TOOL_NAMES: &[&str] = &[
             <StartSessionInput as ToolInput>::TOOL_NAME,
-            <EscalateSessionInput as ToolInput>::TOOL_NAME,
             <GetSessionInput as ToolInput>::TOOL_NAME,
             <ListSessionsInput as ToolInput>::TOOL_NAME,
-            <GetSessionStateInput as ToolInput>::TOOL_NAME,
             <EndSessionInput as ToolInput>::TOOL_NAME,
             <ListAppsInput as ToolInput>::TOOL_NAME,
             <ListWindowsInput as ToolInput>::TOOL_NAME,
@@ -1171,7 +1092,8 @@ fn connect_for_client(
     socket_path: Option<String>,
     client_kind: DaemonClientKind,
 ) -> Result<Arc<CuaDriver>, DriverError> {
-    let socket_path = socket_path.unwrap_or_else(|| socket_path_for_namespace("cua-driver"));
+    let socket_path =
+        socket_path.unwrap_or_else(|| AppPaths::for_namespace(RELEASE_NAMESPACE).socket);
     if socket_path.trim().is_empty() {
         return Err(DriverError::Configuration {
             reason: "socket_path must not be empty".into(),
@@ -1212,7 +1134,6 @@ impl CuaDriver {
     /// admission.
     pub fn inspect_host_tools(options: DriverHostOptions) -> Value {
         runtime::tool_inventory(RuntimeOptions {
-            audio_enabled: false,
             cursor: options.cursor,
             host_owns_permission_ux: options.host_owns_permission_ux,
             host_bundle_id: options.host_bundle_id,
@@ -1236,23 +1157,6 @@ impl CuaDriver {
         Ok(Arc::new(Self {
             backend: DriverBackend::Remote(RemoteDriverClient::connect(channel)?),
             client_kind: DaemonClientKind::Unknown,
-        }))
-    }
-
-    /// Bind an embedded action surface to its host lifetime rather than a wall clock.
-    /// Mode and manifest ceilings still apply; dropping the binding or shutting
-    /// down the runtime revokes it. Public transports use timed delegated sessions.
-    pub fn create_host_session(
-        &self,
-        options: HostSessionOptions,
-    ) -> Result<Arc<CuaDriverSession>, DriverError> {
-        let DriverBackend::Embedded(runtime) = &self.backend else {
-            return Err(DriverError::Configuration {
-                reason: "host-owned sessions require an embedded runtime".into(),
-            });
-        };
-        Ok(Arc::new(CuaDriverSession {
-            backend: SessionBackend::Embedded(Arc::new(runtime.create_host_session(options)?)),
         }))
     }
 
@@ -1375,7 +1279,6 @@ impl CuaDriver {
         Ok(Arc::new(Self {
             backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_for_host(
                 RuntimeOptions {
-                    audio_enabled: false,
                     cursor: options.cursor,
                     host_owns_permission_ux: options.host_owns_permission_ux,
                     host_bundle_id: options.host_bundle_id,
@@ -1424,7 +1327,6 @@ impl CuaDriver {
         Ok(Arc::new(Self {
             backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_for_host(
                 RuntimeOptions {
-                    audio_enabled: false,
                     cursor: options.cursor,
                     host_owns_permission_ux: options.host_owns_permission_ux,
                     host_bundle_id: options.host_bundle_id,
@@ -1636,24 +1538,6 @@ impl CuaDriver {
             .typed_success(StartSessionInput::TOOL_NAME)
     }
 
-    pub async fn escalate_session(
-        &self,
-        input: EscalateSessionInput,
-    ) -> Result<SessionStateOutput, DriverError> {
-        self.invoke_typed(EscalateSessionInput::TOOL_NAME, input)
-            .await?
-            .typed_success(EscalateSessionInput::TOOL_NAME)
-    }
-
-    pub async fn get_session_state(
-        &self,
-        input: GetSessionStateInput,
-    ) -> Result<SessionStateOutput, DriverError> {
-        self.invoke_typed(GetSessionStateInput::TOOL_NAME, input)
-            .await?
-            .typed_success(GetSessionStateInput::TOOL_NAME)
-    }
-
     pub async fn get_session(&self, input: GetSessionInput) -> Result<SessionOutput, DriverError> {
         self.invoke_typed(GetSessionInput::TOOL_NAME, input)
             .await?
@@ -1694,248 +1578,6 @@ impl CuaDriver {
 desktop_tool_methods!(define_desktop_tool_methods);
 desktop_tool_methods!(define_session_desktop_tool_methods);
 
-/// Output choices for a trusted native Linux window observation.
-///
-/// Accessibility is always requested. Native traversal admission and its deadline
-/// come from the typed request rather than public query limits.
-#[cfg(all(target_os = "linux", not(target_env = "musl")))]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NativeObservationOptions {
-    /// Include the selected window's screenshot in the ordinary result.
-    pub include_screenshot: bool,
-    /// Maximum image dimension; `Some(0)` retains the native image dimensions.
-    pub max_image_dimension: Option<u32>,
-}
-
-#[cfg(all(target_os = "linux", not(target_env = "musl")))]
-fn native_observation_arguments(
-    request: &platform_linux::atspi::native_observation::NativeObservationRequest,
-    options: NativeObservationOptions,
-) -> Value {
-    let mut arguments = serde_json::json!({
-        "pid":request.pid,"window_id":request.window_id,
-        "include_accessibility_tree":true,
-        "include_screenshot":options.include_screenshot,
-        "tree_format":"both","full_output":true,
-    });
-    if let Some(max_image_dimension) = options.max_image_dimension {
-        arguments["max_image_dimension"] = max_image_dimension.into();
-    }
-    arguments
-}
-
-#[cfg(target_os = "macos")]
-fn native_page_scroll_arguments(
-    request: &platform_macos::input::page_scroll::NativePageScrollRequest,
-) -> Result<serde_json::Value, DriverError> {
-    use platform_macos::input::page_scroll::PageDirection;
-
-    let number = |value: f64, name: &str| {
-        serde_json::Number::from_f64(value)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| DriverError::Protocol {
-                reason: format!("native page scroll {name} must be finite"),
-            })
-    };
-    let event = &request.event;
-    let direction = match event.direction {
-        PageDirection::Up => "up",
-        PageDirection::Down => "down",
-        PageDirection::Left => "left",
-        PageDirection::Right => "right",
-    };
-    Ok(serde_json::json!({
-        "pid":event.pid,"window_id":event.window_id,
-        "scope":"window","delivery_mode":"background",
-        "direction":direction,"by":"page",
-        "amount":number(event.pages, "pages")?,
-        "x":number(request.native_window_pixels[0], "native_window_pixels.x")?,
-        "y":number(request.native_window_pixels[1], "native_window_pixels.y")?,
-    }))
-}
-
-#[cfg(target_os = "macos")]
-fn native_move_arguments(
-    request: &platform_macos::input::native_move::NativeMoveRequest,
-) -> Result<Value, DriverError> {
-    let number = |value: f64, name: &str| {
-        serde_json::Number::from_f64(value)
-            .map(Value::Number)
-            .ok_or_else(|| DriverError::Protocol {
-                reason: format!("native move {name} must be finite"),
-            })
-    };
-    Ok(serde_json::json!({
-        "target":{"kind":"window","pid":request.pid,"window_id":request.window_id},
-        "delivery_mode":"background",
-        "x":number(request.native_window_pixels[0], "native_window_pixels.x")?,
-        "y":number(request.native_window_pixels[1], "native_window_pixels.y")?,
-    }))
-}
-
-#[cfg(target_os = "windows")]
-pub use cua_driver_core::windows_interruption::{
-    InterruptionSink as WindowsInterruptionSink, PhysicalInput as WindowsPhysicalInput,
-};
-
-/// Host-only Windows input producer, bound to one actual embedded session.
-/// Neither generated bindings nor model JSON can construct or substitute it.
-#[cfg(target_os = "windows")]
-pub struct WindowsInterruptionBinding {
-    owner: std::sync::Weak<NativeAbiSession>,
-    binding: Arc<cua_driver_core::windows_interruption::WindowsInputBinding>,
-}
-#[cfg(target_os = "windows")]
-impl std::fmt::Debug for WindowsInterruptionBinding {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("WindowsInterruptionBinding")
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl WindowsInterruptionBinding {
-    /// Settle only native-owned foreign guards and injected DOWN/UP state.
-    /// A native-only process owner may then exit and join that exact helper;
-    /// this result alone never acknowledges thread/process or action completion.
-    pub async fn release_native_inputs(&self) -> Result<(), DriverError> {
-        let owner = self.owner.upgrade().ok_or(DriverError::Shutdown)?;
-        owner.release_windows_inputs(self.binding.clone()).await
-    }
-    /// Join only this exact native monitor while input may still be blocked.
-    /// The native-only process owner must separately settle/exit its workers;
-    /// this is not a whole-session or input-release acknowledgement.
-    pub async fn close_monitor(&self) -> Result<(), DriverError> {
-        let owner = self.owner.upgrade().ok_or(DriverError::Shutdown)?;
-        owner.close_windows_monitor(self.binding.clone()).await
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl CuaDriverSession {
-    pub fn create_windows_interruption(
-        &self,
-        turn: String,
-        sink: Arc<dyn WindowsInterruptionSink>,
-    ) -> Result<Arc<WindowsInterruptionBinding>, DriverError> {
-        let SessionBackend::Embedded(owner) = &self.backend else {
-            return Err(DriverError::Protocol {
-                reason: "Windows native interruption requires an embedded trusted session".into(),
-            });
-        };
-        Ok(Arc::new(WindowsInterruptionBinding {
-            owner: Arc::downgrade(owner),
-            binding: owner.create_windows_interruption(turn, sink)?,
-        }))
-    }
-    pub async fn finish_windows_interruption(&self, turn: String) -> Result<(), DriverError> {
-        match &self.backend {
-            SessionBackend::Embedded(owner) => owner.finish_windows_interruption(turn).await,
-            _ => Err(DriverError::Protocol {
-                reason: "Windows native interruption cleanup requires an embedded trusted session"
-                    .into(),
-            }),
-        }
-    }
-    pub async fn call_tool_with_windows_interruption(
-        &self,
-        name: String,
-        arguments_json: String,
-        binding: Arc<WindowsInterruptionBinding>,
-    ) -> Result<ToolResult, DriverError> {
-        self.invoke_windows_interruption(
-            &name,
-            parse_arguments(&name, &arguments_json)?,
-            binding,
-            runtime::CoordinateFrame::Screenshot,
-        )
-        .await
-    }
-    pub async fn call_tool_with_native_window_pixels_and_windows_interruption(
-        &self,
-        name: String,
-        arguments_json: String,
-        binding: Arc<WindowsInterruptionBinding>,
-    ) -> Result<ToolResult, DriverError> {
-        self.invoke_windows_interruption(
-            &name,
-            parse_arguments(&name, &arguments_json)?,
-            binding,
-            runtime::CoordinateFrame::NativeWindow,
-        )
-        .await
-    }
-    /// Refine native window pixels with the exact physical frame measured by
-    /// the trusted host. Absent from generated SDK/agent protocol surfaces.
-    pub async fn call_tool_with_native_window_frame_and_windows_interruption(
-        &self,
-        name: String,
-        arguments_json: String,
-        frame: cua_driver_core::tool::NativeWindowFrame,
-        binding: Arc<WindowsInterruptionBinding>,
-    ) -> Result<ToolResult, DriverError> {
-        let arguments = parse_arguments(&name, &arguments_json)?;
-        validate_native_window_pixel_call(&name, &arguments)?;
-        validate_native_window_frame_call(&name, &arguments, frame)?;
-        self.invoke_windows_interruption(
-            &name,
-            arguments,
-            binding,
-            runtime::CoordinateFrame::NativeWindowFrame(frame),
-        )
-        .await
-    }
-
-    /// Observe one raw native Windows target using its source-derived ID
-    /// lifetime. Geometry and capture IDs remain bound to this admitted native
-    /// producer. This is not available through generated SDK/Node APIs.
-    pub async fn observe_raw_window_with_windows_interruption(
-        &self,
-        arguments_json: String,
-        binding: Arc<WindowsInterruptionBinding>,
-    ) -> Result<ToolResult, DriverError> {
-        let arguments = parse_arguments("get_window_state", &arguments_json)?;
-        validate_raw_window_observation(&arguments)?;
-        self.invoke_windows_interruption(
-            "get_window_state",
-            arguments,
-            binding,
-            runtime::CoordinateFrame::RawWindowsObservation,
-        )
-        .await
-    }
-
-    async fn invoke_windows_interruption(
-        &self,
-        name: &str,
-        arguments: Value,
-        binding: Arc<WindowsInterruptionBinding>,
-        frame: runtime::CoordinateFrame,
-    ) -> Result<ToolResult, DriverError> {
-        let SessionBackend::Embedded(owner) = &self.backend else {
-            return Err(DriverError::Protocol {
-                reason: "Windows native interruption requires an embedded trusted session".into(),
-            });
-        };
-        if !binding
-            .owner
-            .upgrade()
-            .is_some_and(|expected| Arc::ptr_eq(owner, &expected))
-        {
-            return Err(DriverError::Protocol {
-                reason: "native interruption producer belongs to another SDK binding".into(),
-            });
-        }
-        normalize_result(
-            name,
-            owner
-                .invoke_with_windows_interruption(name, arguments, frame, binding.binding.clone())
-                .await?,
-        )
-    }
-}
-
 #[uniffi::export(async_runtime = "tokio")]
 impl CuaDriverSession {
     pub async fn call_tool(
@@ -1954,24 +1596,6 @@ impl CuaDriverSession {
         self.invoke_typed(StartSessionInput::TOOL_NAME, input)
             .await?
             .typed_success(StartSessionInput::TOOL_NAME)
-    }
-
-    pub async fn escalate_session(
-        &self,
-        input: EscalateSessionInput,
-    ) -> Result<SessionStateOutput, DriverError> {
-        self.invoke_typed(EscalateSessionInput::TOOL_NAME, input)
-            .await?
-            .typed_success(EscalateSessionInput::TOOL_NAME)
-    }
-
-    pub async fn get_session_state(
-        &self,
-        input: GetSessionStateInput,
-    ) -> Result<SessionStateOutput, DriverError> {
-        self.invoke_typed(GetSessionStateInput::TOOL_NAME, input)
-            .await?
-            .typed_success(GetSessionStateInput::TOOL_NAME)
     }
 
     pub async fn get_session(&self, input: GetSessionInput) -> Result<SessionOutput, DriverError> {
@@ -2014,351 +1638,6 @@ impl CuaDriverSession {
 }
 
 impl CuaDriverSession {
-    /// Observe the exact native Linux window through this authorized binding.
-    ///
-    /// This Rust-only Embedded entry uses ordinary `get_window_state`
-    /// authorization, read recording and operation lifetime. The request's
-    /// deadline stays in memory and never becomes a public argument. Native
-    /// traversal receives no generic element or depth limit from this method.
-    ///
-    /// # Errors
-    /// Returns an error for a non-Embedded backend, a closed binding, or failed
-    /// authorization/dispatch through the owning runtime.
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    pub async fn observe_native_window(
-        &self,
-        request: platform_linux::atspi::native_observation::NativeObservationRequest,
-        options: NativeObservationOptions,
-    ) -> Result<ToolResult, DriverError> {
-        let arguments = native_observation_arguments(&request, options);
-        match &self.backend {
-            SessionBackend::Embedded(session) => normalize_result(
-                "get_window_state",
-                session
-                    .invoke_native_window_observation(arguments, request, options)
-                    .await?,
-            ),
-            _ => Err(DriverError::Protocol {
-                reason: "native Linux observation requires an embedded trusted session".into(),
-            }),
-        }
-    }
-
-    /// Post native Linux pointer input through this exact authorized binding.
-    ///
-    /// This Rust-only Embedded entry retains the selected target, original
-    /// integer input and admitted operation lifetime. Click counts, optional
-    /// scroll coordinates and pixel distances remain exact in authorization
-    /// and recording; no public JSON field selects this native profile.
-    ///
-    /// # Errors
-    /// Returns a driver error for an unsupported backend or failed transport.
-    /// Tool refusals remain available in the returned [`ToolResult`].
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    pub async fn input_native_window(
-        &self,
-        request: platform_linux::input::native_window::NativeWindowInputRequest,
-    ) -> Result<ToolResult, DriverError> {
-        let name = request.tool_name();
-        let arguments = request.arguments();
-        match &self.backend {
-            SessionBackend::Embedded(session) => normalize_result(
-                name,
-                session
-                    .invoke_native_window_input(arguments, request)
-                    .await?,
-            ),
-            _ => Err(DriverError::Protocol {
-                reason: "native Linux pointer input requires an embedded trusted session".into(),
-            }),
-        }
-    }
-
-    /// Click a freshly resolved native Linux selector through this binding.
-    ///
-    /// The selector and caller deadline stay in a typed sidecar. Ordinary
-    /// `click` authorization sees the exact process, window and delivery mode;
-    /// the native worker retains that same admitted operation until it exits.
-    ///
-    /// # Errors
-    /// Returns a driver error for an unsupported backend or failed transport.
-    /// Native preparation and dispatch refusals remain in [`ToolResult`].
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    pub async fn click_native_element_window(
-        &self,
-        request: platform_linux::input::native_element::NativeElementClickRequest,
-    ) -> Result<ToolResult, DriverError> {
-        let arguments = request.arguments();
-        match &self.backend {
-            SessionBackend::Embedded(session) => normalize_result(
-                "click",
-                session
-                    .invoke_native_element_click(arguments, request)
-                    .await?,
-            ),
-            _ => Err(DriverError::Protocol {
-                reason: "native Linux element clicks require an embedded trusted session".into(),
-            }),
-        }
-    }
-
-    /// Scroll a freshly resolved native Linux selector through this binding.
-    ///
-    /// The selector and caller deadline stay in a typed sidecar. Ordinary
-    /// `scroll` authorization sees the exact process, window, direction and
-    /// pixel distance; the native worker retains the admitted operation.
-    ///
-    /// # Errors
-    /// Returns a driver error for an unsupported backend or failed transport.
-    /// Native preparation and dispatch refusals remain in [`ToolResult`].
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    pub async fn scroll_native_element_window(
-        &self,
-        request: platform_linux::input::native_element::NativeElementScrollRequest,
-    ) -> Result<ToolResult, DriverError> {
-        let arguments = request.arguments();
-        match &self.backend {
-            SessionBackend::Embedded(session) => normalize_result(
-                "scroll",
-                session
-                    .invoke_native_element_scroll(arguments, request)
-                    .await?,
-            ),
-            _ => Err(DriverError::Protocol {
-                reason: "native Linux element scrolling requires an embedded trusted session"
-                    .into(),
-            }),
-        }
-    }
-
-    /// Observe one host-prepared macOS source frame through this exact session.
-    /// The request supplies data, never authority. This Rust-only method uses
-    /// the ordinary get_window_state authorization and operation lifecycle.
-    /// It returns the encoded image and prepared geometry metadata, without a
-    /// generic Cua action capture ID or screenshot-to-action transform. Input
-    /// against that source frame needs a dedicated typed route; that route is
-    /// not yet provided by this method.
-    #[cfg(target_os = "macos")]
-    pub async fn capture_prepared_window(
-        &self,
-        prepared: platform_macos::capture::FrozenWindowCapture,
-        include_accessibility_tree: bool,
-    ) -> Result<ToolResult, DriverError> {
-        let target = prepared.geometry();
-        let arguments = serde_json::json!({
-            "pid":target.pid,"window_id":target.window_id,
-            "include_accessibility_tree":include_accessibility_tree,
-            "include_screenshot":true,"tree_format":"both",
-            "full_output":true,"max_image_dimension":0
-        });
-        match &self.backend {
-            SessionBackend::Embedded(session) => normalize_result(
-                "get_window_state",
-                session
-                    .invoke_prepared_window_capture(arguments, prepared)
-                    .await?,
-            ),
-            _ => Err(DriverError::Protocol {
-                reason: "prepared macOS capture requires an embedded trusted session".into(),
-            }),
-        }
-    }
-
-    /// Post one native macOS page event through this exact bound session.
-    ///
-    /// This Rust-only Embedded entry keeps the original authorization and
-    /// operation lifecycle. Canonical x/y are window-local physical pixels;
-    /// the event's global logical point stays separate in the typed request.
-    /// It does not move a cursor, resolve an app's out-of-process helpers, or
-    /// confer a parent's grants on the actual event PID/window. The ordinary
-    /// exact-window input gate still applies to that actual target.
-    #[cfg(target_os = "macos")]
-    pub async fn scroll_native_pages(
-        &self,
-        request: platform_macos::input::page_scroll::NativePageScrollRequest,
-    ) -> Result<ToolResult, DriverError> {
-        let arguments = native_page_scroll_arguments(&request)?;
-        match &self.backend {
-            SessionBackend::Embedded(session) => normalize_result(
-                "scroll",
-                session
-                    .invoke_native_page_scroll(arguments, request)
-                    .await?,
-            ),
-            _ => Err(DriverError::Protocol {
-                reason: "native macOS page input requires an embedded trusted session".into(),
-            }),
-        }
-    }
-
-    /// Post the native mouse move after the Host has awaited its visual move.
-    /// The selected move target is independent of the later scroll target.
-    /// This Embedded-only entry keeps the bound authorization, exact-window
-    /// gate and original operation future through the PID post and 10 ms wait.
-    #[cfg(target_os = "macos")]
-    pub async fn move_native_pointer(
-        &self,
-        request: platform_macos::input::native_move::NativeMoveRequest,
-    ) -> Result<ToolResult, DriverError> {
-        let arguments = native_move_arguments(&request)?;
-        match &self.backend {
-            SessionBackend::Embedded(session) => normalize_result(
-                "move_cursor",
-                session.invoke_native_move(arguments, request).await?,
-            ),
-            _ => Err(DriverError::Protocol {
-                reason: "native macOS pointer input requires an embedded trusted session".into(),
-            }),
-        }
-    }
-
-    /// Snapshot this binding's current native audio capture for a trusted host.
-    ///
-    /// The host must await its serialized start, then await this snapshot
-    /// before reporting successful startup or admitting another audio command.
-    /// The returned handle is already bound even if its wait is never polled.
-    /// Runtime admission is released before this method returns.
-    ///
-    /// This method is absent from UniFFI and public agent protocols.
-    ///
-    /// # Errors
-    ///
-    /// Refuses disabled audio, an absent capture, a closed runtime, and session
-    /// backends without trusted native completion observation.
-    pub async fn audio_completion(&self) -> Result<AudioCompletion, DriverError> {
-        match &self.backend {
-            SessionBackend::Embedded(session) => {
-                let native = session.audio_completion().await?;
-                Ok(AudioCompletion { native })
-            }
-            SessionBackend::PrivateWorker { .. }
-            | SessionBackend::Service { .. }
-            | SessionBackend::Remote(_) => Err(DriverError::Protocol {
-                reason:
-                    "trusted audio completion observation is unavailable for this session backend"
-                        .into(),
-            }),
-        }
-    }
-
-    /// Trusted Rust-host observation of this binding's current native audio.
-    ///
-    /// Completes only after the native capture has exited/stopped and settled
-    /// its output writes, or returns its actual failure. This does not stop,
-    /// retrieve, or clear the recording. The host must await its serialized
-    /// start before calling, and keep this exact binding alive until retirement.
-    /// Waiting releases runtime admission so `discard_audio` and shutdown can
-    /// still stop the capture. Canceling this observation does not stop it.
-    ///
-    /// This method is absent from UniFFI and public agent protocols. It refuses
-    /// disabled audio, an absent active capture, and unsupported backends.
-    /// To bind before a later command or startup receipt, await
-    /// [`Self::audio_completion`] and retain its returned handle instead.
-    ///
-    /// # Errors
-    ///
-    /// Returns snapshot errors or the native capture's finalization failure.
-    pub async fn wait_audio_finished(&self) -> Result<(), DriverError> {
-        self.audio_completion().await?.wait().await
-    }
-
-    /// Trusted Rust-host cleanup of this session's computer audio only.
-    ///
-    /// Waits for runtime read-admitted calls, stops/discards native capture and
-    /// removes its temporary WAVs. The bound session and unrelated resources
-    /// remain usable. This neither grants nor revokes host approval: the host
-    /// must serialize native admission with this call and obtain fresh approval
-    /// before starting another recording. An FFI future queued before its read
-    /// admission is outside the drained set. Caller cancellation does not
-    /// abandon cleanup once scheduled.
-    ///
-    /// This method is absent from UniFFI and public agent protocols. Backends
-    /// without a trusted cleanup forwarding path refuse it explicitly.
-    pub async fn discard_audio(&self) -> Result<(), DriverError> {
-        match &self.backend {
-            SessionBackend::Embedded(session) => session.discard_audio().await,
-            SessionBackend::PrivateWorker { .. }
-            | SessionBackend::Service { .. }
-            | SessionBackend::Remote(_) => Err(DriverError::Protocol {
-                reason: "trusted audio discard is unavailable for this session backend".into(),
-            }),
-        }
-    }
-
-    /// Discard only this binding's still-current observed capture.
-    ///
-    /// A stale observation cannot touch a replacement capture or its files.
-    /// Matching completed artifacts are also cleaned; false means no matching
-    /// active capture required native stop. Authority comes from this actual immutable session, never the
-    /// observation or caller-selected identity. This trusted Rust-only method
-    /// does not appear in UniFFI, C ABI or agent schemas.
-    pub async fn discard_audio_completion(
-        &self,
-        completion: AudioCompletion,
-    ) -> Result<bool, DriverError> {
-        match &self.backend {
-            SessionBackend::Embedded(session) => {
-                session.discard_audio_completion(completion.native).await
-            }
-            SessionBackend::PrivateWorker { .. }
-            | SessionBackend::Service { .. }
-            | SessionBackend::Remote(_) => Err(DriverError::Protocol {
-                reason: "trusted audio capture discard is unavailable for this session backend"
-                    .into(),
-            }),
-        }
-    }
-
-    /// Trusted adapter cleanup of this session's existing owned audio output.
-    ///
-    /// This resolves only actual capture/retained ownership in this binding,
-    /// then verifies its original completion observation before cleanup. It
-    /// never opens or deletes an arbitrary caller path. No model/C ABI surface.
-    pub async fn discard_audio_output(
-        &self,
-        output: std::path::PathBuf,
-    ) -> Result<bool, DriverError> {
-        match &self.backend {
-            SessionBackend::Embedded(session) => session.discard_audio_output(output).await,
-            SessionBackend::PrivateWorker { .. }
-            | SessionBackend::Service { .. }
-            | SessionBackend::Remote(_) => Err(DriverError::Protocol {
-                reason: "trusted audio output discard is unavailable for this session backend"
-                    .into(),
-            }),
-        }
-    }
-
-    /// Invoke a coordinate click, drag, or scroll in native window pixels.
-    ///
-    /// The trusted Rust host supplies coordinates measured in the exact window,
-    /// without a screenshot. This changes only coordinate interpretation; the
-    /// immutable session authority, native ownership checks, cancellation and
-    /// execution records are identical to `call_tool`. One-shot capture IDs and
-    /// element targets are incompatible with this coordinate frame.
-    ///
-    /// This method is absent from UniFFI, C ABI and agent protocols. Backends
-    /// without this in-process trusted path refuse it before dispatch.
-    pub async fn call_tool_with_native_window_pixels(
-        &self,
-        name: String,
-        arguments_json: String,
-    ) -> Result<ToolResult, DriverError> {
-        let arguments = parse_arguments(&name, &arguments_json)?;
-        validate_native_window_pixel_call(&name, &arguments)?;
-        match &self.backend {
-            SessionBackend::Embedded(session) => normalize_result(
-                &name,
-                session
-                    .invoke_with_native_window_pixels(&name, arguments)
-                    .await?,
-            ),
-            _ => Err(DriverError::Protocol {
-                reason: "native window pixels require an embedded trusted session".into(),
-            }),
-        }
-    }
-
     async fn invoke_typed<T: ToolInput>(
         &self,
         name: &str,
@@ -2409,79 +1688,6 @@ impl CuaDriverSession {
         };
         normalize_result(name, raw)
     }
-}
-
-#[cfg(target_os = "windows")]
-fn validate_raw_window_observation(args: &Value) -> Result<(), DriverError> {
-    let target = args.get("target").unwrap_or(args);
-    if target
-        .get("pid")
-        .and_then(Value::as_u64)
-        .is_none_or(|pid| pid == 0 || pid > u64::from(u32::MAX))
-        || target
-            .get("window_id")
-            .and_then(Value::as_u64)
-            .is_none_or(|id| id == 0)
-        || target
-            .get("kind")
-            .and_then(Value::as_str)
-            .is_some_and(|kind| kind != "window")
-        || args.get("scope").and_then(Value::as_str) == Some("desktop")
-        || args.get("display_only").and_then(Value::as_bool) == Some(true)
-    {
-        return Err(DriverError::Protocol {
-            reason: "raw native observation requires an exact window target".into(),
-        });
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn validate_native_window_frame_call(
-    name: &str,
-    args: &Value,
-    frame: NativeWindowFrame,
-) -> Result<(), DriverError> {
-    validate_native_window_pixel_call(name, args)?;
-    let target = args.get("target").unwrap_or(args);
-    if target.get("pid").and_then(Value::as_u64) != Some(u64::from(frame.pid()))
-        || target.get("window_id").and_then(Value::as_u64) != Some(frame.window_id())
-        || args.get("delivery_mode").and_then(Value::as_str) != Some("foreground")
-    {
-        return Err(DriverError::Protocol {
-            reason: "native window frame requires the exact actual foreground coordinate call"
-                .into(),
-        });
-    }
-    Ok(())
-}
-
-fn validate_native_window_pixel_call(name: &str, args: &Value) -> Result<(), DriverError> {
-    let coordinates: &[&str] = match name {
-        "click" | "scroll" => &["x", "y"],
-        "drag" => &["from_x", "from_y", "to_x", "to_y"],
-        _ => {
-            return Err(DriverError::InvalidArguments {
-                tool: name.into(),
-                reason: "native window pixels apply only to coordinate click, drag, or scroll"
-                    .into(),
-            });
-        }
-    };
-    if !coordinates.iter().all(|field| args.get(*field).is_some())
-        || ["element_token", "element_index", "capture_id"]
-            .iter()
-            .any(|field| args.get(*field).is_some())
-        || args.get("scope").and_then(Value::as_str) == Some("desktop")
-        || args.pointer("/target/kind").and_then(Value::as_str) == Some("desktop")
-        || args
-            .get("coordinate_frame")
-            .and_then(Value::as_str)
-            .is_some_and(|frame| frame != "window")
-    {
-        return Err(DriverError::InvalidArguments { tool: name.into(), reason: "native window pixels require window-local coordinates without an element target or capture_id".into() });
-    }
-    Ok(())
 }
 
 impl CuaDriver {
@@ -2812,89 +2018,6 @@ fn normalize_result(tool: &str, raw: Value) -> Result<ToolResult, DriverError> {
 
 uniffi::setup_scaffolding!("cua_driver_sdk");
 
-// Add in cua-driver-sdk/src/lib.rs. Only the Embedded Rust host can create
-// or supply this owner. It retains no old invocation/approval context.
-#[cfg(all(target_os = "linux", not(target_env = "musl")))]
-pub struct NativeDesktopOwner {
-    binding: std::sync::Weak<NativeAbiSession>,
-    service: std::sync::Arc<platform_linux::input::native_desktop::NativeDesktop>,
-}
-
-#[cfg(all(target_os = "linux", not(target_env = "musl")))]
-impl std::fmt::Debug for NativeDesktopOwner {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("NativeDesktopOwner")
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(all(target_os = "linux", not(target_env = "musl")))]
-impl NativeDesktopOwner {
-    /// Close producer admission without waiting for a blocked native worker.
-    pub fn seal(&self) {
-        self.service.seal();
-    }
-
-    /// Close producer admission first; only confirmed release closes resources.
-    /// The embedding Host retains this owner after any unconfirmed result.
-    pub async fn close(&self) -> Result<(), DriverError> {
-        self.service
-            .clone()
-            .close()
-            .await
-            .map_err(|reason| DriverError::Protocol { reason })
-    }
-}
-
-#[cfg(all(target_os = "linux", not(target_env = "musl")))]
-impl CuaDriverSession {
-    /// Create a passive input owner for one Host turn. Construction opens no
-    /// display connection and conveys no input authority.
-    pub fn native_desktop_owner(&self) -> Result<std::sync::Arc<NativeDesktopOwner>, DriverError> {
-        match &self.backend {
-            SessionBackend::Embedded(binding) => Ok(std::sync::Arc::new(NativeDesktopOwner {
-                binding: std::sync::Arc::downgrade(binding),
-                service: std::sync::Arc::new(Default::default()),
-            })),
-            _ => Err(DriverError::Protocol {
-                reason: "native desktop input requires an embedded trusted session".into(),
-            }),
-        }
-    }
-
-    /// Preserve the same immutable binding and ordinary Core tool admission.
-    /// A service from another SDK binding is refused before native dispatch.
-    pub async fn input_native_desktop(
-        &self,
-        owner: &std::sync::Arc<NativeDesktopOwner>,
-        request: platform_linux::input::native_desktop::NativeDesktopRequest,
-    ) -> Result<ToolResult, DriverError> {
-        let SessionBackend::Embedded(binding) = &self.backend else {
-            return Err(DriverError::Protocol {
-                reason: "native desktop input requires an embedded trusted session".into(),
-            });
-        };
-        if !owner
-            .binding
-            .upgrade()
-            .is_some_and(|expected| std::sync::Arc::ptr_eq(&expected, binding))
-        {
-            return Err(DriverError::Protocol {
-                reason: "native desktop input owner belongs to another SDK binding".into(),
-            });
-        }
-        let name = request.tool_name();
-        let arguments = request.arguments();
-        normalize_result(
-            name,
-            binding
-                .invoke_native_desktop(arguments, owner.service.clone(), request)
-                .await?,
-        )
-    }
-}
-
 /// Test directory for Unix socket endpoints. sun_path holds 104 bytes on
 /// macOS and a long TMPDIR can use most of it, so tests bind under /tmp.
 #[cfg(all(test, unix))]
@@ -2911,613 +2034,6 @@ mod snapshot_lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    struct NativeElementScrollProbe;
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    #[async_trait::async_trait]
-    impl cua_driver_core::tool::Tool for NativeElementScrollProbe {
-        fn def(&self) -> &cua_driver_core::tool::ToolDef {
-            static DEF: OnceLock<cua_driver_core::tool::ToolDef> = OnceLock::new();
-            DEF.get_or_init(|| cua_driver_core::tool::ToolDef {
-                name: "scroll".into(),
-                description: "test-only native element scroll argument probe".into(),
-                input_schema: serde_json::json!({
-                    "type":"object","additionalProperties":false,"properties":{
-                        "session":{"type":"string"},"pid":{"type":"integer"},
-                        "window_id":{"type":"integer"},"scope":{"type":"string"},
-                        "direction":{"type":"string"},"pixels":{"type":"integer"},
-                        "delivery_mode":{"type":"string"},
-                    }
-                }),
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
-            })
-        }
-
-        async fn invoke(&self, arguments: Value) -> cua_driver_core::protocol::ToolResult {
-            use cua_driver_core::action_record::{
-                ActionEffect, ActionExecutionRecord, ActionTransport, RequestedDelivery,
-            };
-
-            cua_driver_core::protocol::ToolResult::error(arguments.to_string()).with_action_record(
-                ActionExecutionRecord::builder(
-                    ActionEffect::Refused,
-                    ActionTransport::LinuxXSendEvent,
-                    RequestedDelivery::Background,
-                )
-                .refusal("test_probe", None)
-                .build()
-                .unwrap(),
-            )
-        }
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    fn register_native_element_scroll_probes(registry: &mut cua_driver_core::tool::ToolRegistry) {
-        registry.register(Box::new(NativeObservationProbe));
-        registry.register(Box::new(NativeElementScrollProbe));
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    #[tokio::test]
-    async fn native_element_scroll_uses_bound_mutation_admission_and_canonical_arguments() {
-        use platform_linux::input::native_element::NativeElementScrollRequest;
-        use platform_linux::input::native_window::NativeScrollDirection;
-
-        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let observer = Arc::new(RecordingActivityObserver::default());
-        let driver = CuaDriver::try_create_configured_for_host(
-            ConfiguredDriverOptions {
-                audio_enabled: false,
-                claude_code_compatibility: false,
-                authorization: RuntimeAuthorizationOptions {
-                    allowed_modes: vec![SessionPermissionMode::Standard],
-                    compatibility_mode: SessionPermissionMode::Standard,
-                    compatibility_capability_manifest_path: None,
-                    compatibility_bounded_manifest_path: None,
-                    unrestricted_acknowledged: false,
-                    max_session_ttl_seconds: 60,
-                    max_idle_ttl_seconds: 30,
-                },
-            },
-            DriverHostOptions {
-                cursor: cursor_overlay::CursorConfig {
-                    enabled: false,
-                    ..cursor_overlay::CursorConfig::default()
-                },
-                host_owns_permission_ux: false,
-                host_bundle_id: None,
-                claude_code_compatibility: false,
-                prepare_desktop_environment: false,
-                register_host_tools: Some(register_native_element_scroll_probes),
-                authorization_host: None,
-                activity_observer: Some(observer.clone()),
-            },
-        )
-        .unwrap();
-        let session = driver
-            .create_trusted_session(TrustedSessionOptions {
-                public_session: "native-element-scroll-test".into(),
-                mode: SessionPermissionMode::Standard,
-                ttl_seconds: 60,
-                idle_ttl_seconds: 30,
-                capability_manifest_path: None,
-                bounded_manifest_path: None,
-            })
-            .unwrap();
-        session
-            .call_tool("get_window_state".into(), "{}".into())
-            .await
-            .unwrap();
-        let target_pid = if std::process::id() == 123 { 124 } else { 123 };
-        let mut request = NativeElementScrollRequest {
-            pid: target_pid,
-            window_id: 456,
-            element_id: ":1.0:/org/a11y/atspi/accessible/5".into(),
-            direction: NativeScrollDirection::Up,
-            pixels: 0,
-            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
-        };
-        let ordinary = session
-            .call_tool("scroll".into(), request.arguments().to_string())
-            .await
-            .unwrap();
-        assert!(ordinary.is_error, "the hermetic probe always refuses input");
-        for (direction, pixels) in [
-            (NativeScrollDirection::Up, 0),
-            (NativeScrollDirection::Down, 1),
-            (NativeScrollDirection::Left, 37),
-            (NativeScrollDirection::Right, u16::MAX),
-        ] {
-            request.direction = direction;
-            request.pixels = pixels;
-            let result = session
-                .scroll_native_element_window(request.clone())
-                .await
-                .unwrap();
-            assert!(result.is_error, "the hermetic probe always refuses input");
-            let actual: Value = serde_json::from_str(&result.text).unwrap();
-            assert_eq!(actual["pid"], target_pid);
-            assert_eq!(actual["window_id"], 456);
-            assert_eq!(actual["scope"], "window");
-            assert_eq!(actual["direction"], direction.as_str());
-            assert_eq!(actual["pixels"], pixels);
-            assert_eq!(actual["delivery_mode"], "background");
-            for absent in [
-                "element_id",
-                "element_token",
-                "x",
-                "y",
-                "deadline",
-                "native_profile",
-            ] {
-                assert!(
-                    actual.get(absent).is_none(),
-                    "{absent} stays outside authorized JSON"
-                );
-            }
-        }
-        let SessionBackend::Embedded(native) = &session.backend else {
-            panic!("test host has an embedded binding");
-        };
-        for (field, value) in [
-            ("pid", serde_json::json!(u64::from(target_pid) + 1)),
-            ("window_id", serde_json::json!(789)),
-            ("direction", serde_json::json!("up")),
-            ("pixels", serde_json::json!(1)),
-            ("delivery_mode", serde_json::json!("foreground")),
-        ] {
-            let mut substituted = request.arguments();
-            substituted[field] = value;
-            assert!(
-                matches!(native.invoke_native_element_scroll(substituted, request.clone()).await,
-                Err(DriverError::Protocol { reason }) if reason == "native Linux element scroll data does not match its canonical request")
-            );
-        }
-        {
-            let events = observer.events.lock().unwrap();
-            let read = events
-                .iter()
-                .find(|event| event.tool_name == "get_window_state")
-                .unwrap();
-            let scrolls: Vec<_> = events
-                .iter()
-                .filter(|event| event.tool_name == "scroll")
-                .collect();
-            assert_eq!(scrolls.len(), 5);
-            for event in scrolls {
-                assert_eq!(event.kind, DriverActivityKind::ActionFailed);
-                assert!(event.refusal_code.is_none());
-                assert_ne!(event.risk_class, read.risk_class);
-            }
-        }
-        session.close();
-        driver.shutdown().await.unwrap();
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    struct NativeElementClickProbe;
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    #[async_trait::async_trait]
-    impl cua_driver_core::tool::Tool for NativeElementClickProbe {
-        fn def(&self) -> &cua_driver_core::tool::ToolDef {
-            static DEF: OnceLock<cua_driver_core::tool::ToolDef> = OnceLock::new();
-            DEF.get_or_init(|| cua_driver_core::tool::ToolDef {
-                name: "click".into(),
-                description: "test-only native element click argument probe".into(),
-                input_schema: serde_json::json!({
-                    "type":"object","additionalProperties":false,"properties":{
-                        "session":{"type":"string"},"pid":{"type":"integer"},
-                        "window_id":{"type":"integer"},"scope":{"type":"string"},
-                        "button":{"type":"string"},"count":{"type":"integer"},
-                        "delivery_mode":{"type":"string"},
-                    }
-                }),
-                read_only: false,
-                destructive: true,
-                idempotent: false,
-                open_world: true,
-            })
-        }
-
-        async fn invoke(&self, arguments: Value) -> cua_driver_core::protocol::ToolResult {
-            use cua_driver_core::action_record::{
-                ActionEffect, ActionExecutionRecord, ActionTransport, RequestedDelivery,
-            };
-            let requested = if arguments["delivery_mode"] == "foreground" {
-                RequestedDelivery::Foreground
-            } else {
-                RequestedDelivery::Background
-            };
-            cua_driver_core::protocol::ToolResult::error(arguments.to_string()).with_action_record(
-                ActionExecutionRecord::builder(
-                    ActionEffect::Refused,
-                    ActionTransport::LinuxAtSpiAction,
-                    requested,
-                )
-                .refusal("test_probe", None)
-                .build()
-                .unwrap(),
-            )
-        }
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    fn register_native_element_click_probes(registry: &mut cua_driver_core::tool::ToolRegistry) {
-        registry.register(Box::new(NativeObservationProbe));
-        registry.register(Box::new(NativeElementClickProbe));
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    #[tokio::test]
-    async fn native_element_click_uses_bound_mutation_admission_and_canonical_arguments() {
-        use platform_linux::input::native_element::NativeElementClickRequest;
-        use platform_linux::input::native_window::NativeClickButton;
-
-        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let observer = Arc::new(RecordingActivityObserver::default());
-        let driver = CuaDriver::try_create_configured_for_host(
-            ConfiguredDriverOptions {
-                audio_enabled: false,
-                claude_code_compatibility: false,
-                authorization: RuntimeAuthorizationOptions {
-                    allowed_modes: vec![SessionPermissionMode::Standard],
-                    compatibility_mode: SessionPermissionMode::Standard,
-                    compatibility_capability_manifest_path: None,
-                    compatibility_bounded_manifest_path: None,
-                    unrestricted_acknowledged: false,
-                    max_session_ttl_seconds: 60,
-                    max_idle_ttl_seconds: 30,
-                },
-            },
-            DriverHostOptions {
-                cursor: cursor_overlay::CursorConfig {
-                    enabled: false,
-                    ..cursor_overlay::CursorConfig::default()
-                },
-                host_owns_permission_ux: false,
-                host_bundle_id: None,
-                claude_code_compatibility: false,
-                prepare_desktop_environment: false,
-                register_host_tools: Some(register_native_element_click_probes),
-                authorization_host: None,
-                activity_observer: Some(observer.clone()),
-            },
-        )
-        .unwrap();
-        let session = driver
-            .create_trusted_session(TrustedSessionOptions {
-                public_session: "native-element-click-test".into(),
-                mode: SessionPermissionMode::Standard,
-                ttl_seconds: 60,
-                idle_ttl_seconds: 30,
-                capability_manifest_path: None,
-                bounded_manifest_path: None,
-            })
-            .unwrap();
-        session
-            .call_tool("get_window_state".into(), "{}".into())
-            .await
-            .unwrap();
-        let target_pid = if std::process::id() == 123 { 124 } else { 123 };
-        let mut request = NativeElementClickRequest {
-            pid: target_pid,
-            window_id: 456,
-            element_id: Some(":1.0:/org/a11y/atspi/accessible/5".into()),
-            button: NativeClickButton::Left,
-            count: 1,
-            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
-        };
-        let ordinary = session
-            .call_tool("click".into(), request.arguments().to_string())
-            .await
-            .unwrap();
-        assert!(ordinary.is_error, "the hermetic probe always refuses input");
-        for (button, delivery) in [
-            (NativeClickButton::Left, "background"),
-            (NativeClickButton::Right, "background"),
-        ] {
-            request.button = button;
-            let result = session
-                .click_native_element_window(request.clone())
-                .await
-                .unwrap();
-            assert!(result.is_error, "the hermetic probe always refuses input");
-            let actual: Value = serde_json::from_str(&result.text).unwrap();
-            assert_eq!(actual["pid"], target_pid);
-            assert_eq!(actual["window_id"], 456);
-            assert_eq!(actual["scope"], "window");
-            assert_eq!(actual["button"], button.as_str());
-            assert_eq!(actual["count"], 1);
-            assert_eq!(actual["delivery_mode"], delivery);
-            for absent in [
-                "element_id",
-                "element_token",
-                "x",
-                "y",
-                "deadline",
-                "native_profile",
-            ] {
-                assert!(
-                    actual.get(absent).is_none(),
-                    "{absent} stays outside authorized JSON"
-                );
-            }
-        }
-        let SessionBackend::Embedded(native) = &session.backend else {
-            panic!("test host has an embedded binding");
-        };
-        let mut substituted = request.arguments();
-        substituted["window_id"] = 789.into();
-        assert!(
-            matches!(native.invoke_native_element_click(substituted, request).await,
-            Err(DriverError::Protocol { reason }) if reason == "native Linux element click data does not match its canonical request")
-        );
-        {
-            let events = observer.events.lock().unwrap();
-            let read = events
-                .iter()
-                .find(|event| event.tool_name == "get_window_state")
-                .unwrap();
-            let clicks: Vec<_> = events
-                .iter()
-                .filter(|event| event.tool_name == "click")
-                .collect();
-            assert_eq!(clicks.len(), 3);
-            for event in clicks {
-                assert_eq!(event.kind, DriverActivityKind::ActionFailed);
-                assert!(event.refusal_code.is_none());
-                assert_ne!(event.risk_class, read.risk_class);
-            }
-        }
-        session.close();
-        driver.shutdown().await.unwrap();
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    struct NativeObservationProbe;
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    #[async_trait::async_trait]
-    impl cua_driver_core::tool::Tool for NativeObservationProbe {
-        fn def(&self) -> &cua_driver_core::tool::ToolDef {
-            static DEF: OnceLock<cua_driver_core::tool::ToolDef> = OnceLock::new();
-            DEF.get_or_init(|| cua_driver_core::tool::ToolDef {
-                name: "get_window_state".into(),
-                description: "test-only native observation argument probe".into(),
-                input_schema: serde_json::json!({
-                    "type":"object","additionalProperties":false,"properties":{
-                        "session":{"type":"string"},
-                        "pid":{"type":"integer"},"window_id":{"type":"integer"},
-                        "include_accessibility_tree":{"type":"boolean"},
-                        "include_screenshot":{"type":"boolean"},
-                        "tree_format":{"type":"string"},"full_output":{"type":"boolean"},
-                        "max_image_dimension":{"type":"integer"},
-                    }
-                }),
-                read_only: true,
-                destructive: false,
-                idempotent: true,
-                open_world: false,
-            })
-        }
-
-        async fn invoke(&self, arguments: Value) -> cua_driver_core::protocol::ToolResult {
-            cua_driver_core::protocol::ToolResult::text(arguments.to_string())
-        }
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    fn register_native_observation_probe(registry: &mut cua_driver_core::tool::ToolRegistry) {
-        registry.register(Box::new(NativeObservationProbe));
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-    #[tokio::test]
-    async fn native_observation_uses_the_bound_read_path_and_exact_canonical_arguments() {
-        use platform_linux::atspi::native_observation::NativeObservationRequest;
-
-        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let observer = Arc::new(RecordingActivityObserver::default());
-        let driver = CuaDriver::try_create_configured_for_host(
-            ConfiguredDriverOptions {
-                audio_enabled: false,
-                claude_code_compatibility: false,
-                authorization: RuntimeAuthorizationOptions {
-                    allowed_modes: vec![SessionPermissionMode::Standard],
-                    compatibility_mode: SessionPermissionMode::Standard,
-                    compatibility_capability_manifest_path: None,
-                    compatibility_bounded_manifest_path: None,
-                    unrestricted_acknowledged: false,
-                    max_session_ttl_seconds: 60,
-                    max_idle_ttl_seconds: 30,
-                },
-            },
-            DriverHostOptions {
-                cursor: cursor_overlay::CursorConfig {
-                    enabled: false,
-                    ..cursor_overlay::CursorConfig::default()
-                },
-                host_owns_permission_ux: false,
-                host_bundle_id: None,
-                claude_code_compatibility: false,
-                prepare_desktop_environment: false,
-                register_host_tools: Some(register_native_observation_probe),
-                authorization_host: None,
-                activity_observer: Some(observer.clone()),
-            },
-        )
-        .unwrap();
-        let session = driver
-            .create_trusted_session(TrustedSessionOptions {
-                public_session: "native-observation-test".into(),
-                mode: SessionPermissionMode::Standard,
-                ttl_seconds: 60,
-                idle_ttl_seconds: 30,
-                capability_manifest_path: None,
-                bounded_manifest_path: None,
-            })
-            .unwrap();
-        let request = NativeObservationRequest {
-            pid: 123,
-            window_id: 456,
-            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
-        };
-        let ordinary = session
-            .call_tool(
-                "get_window_state".into(),
-                native_observation_arguments(&request, NativeObservationOptions::default())
-                    .to_string(),
-            )
-            .await
-            .unwrap();
-        assert!(!ordinary.is_error, "{ordinary:?}");
-        assert!(ordinary.action.is_none());
-
-        for options in [
-            NativeObservationOptions::default(),
-            NativeObservationOptions {
-                include_screenshot: true,
-                max_image_dimension: Some(0),
-            },
-        ] {
-            let result = session
-                .observe_native_window(request, options)
-                .await
-                .unwrap();
-            assert!(!result.is_error, "{result:?}");
-            assert!(
-                result.action.is_none(),
-                "observation became an input action"
-            );
-            let received: Value = serde_json::from_str(&result.text).unwrap();
-            assert_eq!(received["pid"], 123);
-            assert_eq!(received["window_id"], 456);
-            assert_eq!(received["include_accessibility_tree"], true);
-            assert_eq!(received["include_screenshot"], options.include_screenshot);
-            assert_eq!(received["tree_format"], "both");
-            assert_eq!(received["full_output"], true);
-            assert_eq!(
-                received.get("max_image_dimension"),
-                options.max_image_dimension.map(Value::from).as_ref()
-            );
-            for absent in ["max_elements", "max_depth", "deadline", "deadline_present"] {
-                assert!(
-                    received.get(absent).is_none(),
-                    "unexpected {absent}: {received}"
-                );
-            }
-        }
-
-        let options = NativeObservationOptions::default();
-        let mut substituted = native_observation_arguments(&request, options);
-        substituted["window_id"] = 789.into();
-        let SessionBackend::Embedded(embedded) = &session.backend else {
-            panic!("trusted host fixture did not create an embedded session");
-        };
-        assert!(matches!(
-            embedded
-                .invoke_native_window_observation(substituted, request, options)
-                .await,
-            Err(DriverError::Protocol { reason })
-                if reason == "native Linux observation data does not match its canonical request"
-        ));
-        {
-            let events = observer.events.lock().unwrap();
-            let reads = events
-                .iter()
-                .filter(|event| event.tool_name == "get_window_state")
-                .collect::<Vec<_>>();
-            assert_eq!(reads.len(), 3, "{events:?}");
-            assert!(reads.iter().all(|event| {
-                event.kind == DriverActivityKind::AuthorizedAction
-                    && event.risk_class == reads[0].risk_class
-            }));
-        }
-        session.close();
-        driver.shutdown().await.unwrap();
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn native_move_arguments_use_the_authorized_typed_window_target_and_true_pixels() {
-        let mut request = platform_macos::input::native_move::NativeMoveRequest {
-            pid: 123,
-            window_id: 456,
-            screen_point: Default::default(),
-            window_bounds: Default::default(),
-            window_uses_flipped_coordinates: false,
-            native_window_pixels: [0.12345678901234569, 47.300000000000004],
-        };
-        request.screen_point.x = -1.25;
-        let args = native_move_arguments(&request).unwrap();
-        assert_eq!(
-            args["target"],
-            serde_json::json!({"kind":"window","pid":123,"window_id":456})
-        );
-        assert!(args.get("pid").is_none());
-        assert_eq!(
-            args["x"].as_f64().unwrap().to_bits(),
-            request.native_window_pixels[0].to_bits()
-        );
-        assert_eq!(
-            args["y"].as_f64().unwrap().to_bits(),
-            request.native_window_pixels[1].to_bits()
-        );
-        assert_eq!(args["delivery_mode"], "background");
-        request.native_window_pixels[1] = f64::NAN;
-        assert!(native_move_arguments(&request).is_err());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn native_page_arguments_keep_fractional_pages_and_distinct_point_frames() {
-        use platform_macos::input::page_scroll::{
-            NativePageScrollRequest, PageDirection, PageScrollRequest,
-        };
-
-        let mut request = NativePageScrollRequest {
-            event: PageScrollRequest {
-                pid: 123,
-                window_id: 456,
-                screen_point: Default::default(),
-                window_bounds: Default::default(),
-                window_uses_flipped_coordinates: true,
-                direction: PageDirection::Left,
-                pages: 51.25,
-                extent: 400.125,
-            },
-            native_window_pixels: [37.5, 25.0],
-        };
-        request.event.screen_point.x = -1.25;
-        request.event.screen_point.y = 42.5;
-        assert_eq!(
-            native_page_scroll_arguments(&request).unwrap(),
-            serde_json::json!({
-                "pid":123,"window_id":456,"scope":"window",
-                "delivery_mode":"background","direction":"left","by":"page",
-                "amount":51.25,"x":37.5,"y":25.0,
-            })
-        );
-        request.event.pages = f64::INFINITY;
-        assert!(matches!(
-            native_page_scroll_arguments(&request),
-            Err(DriverError::Protocol { reason })
-                if reason == "native page scroll pages must be finite"
-        ));
-        request.event.pages = 0.5;
-        request.native_window_pixels[0] = f64::NAN;
-        assert!(matches!(
-            native_page_scroll_arguments(&request),
-            Err(DriverError::Protocol { reason })
-                if reason == "native page scroll native_window_pixels.x must be finite"
-        ));
-    }
-
     #[test]
     fn connect_rejects_empty_socket_paths_for_every_client_kind() {
         for path in ["", "  \t"] {
@@ -3597,7 +2113,6 @@ mod tests {
 
     fn configured_standard_driver() -> Arc<CuaDriver> {
         CuaDriver::create_configured(ConfiguredDriverOptions {
-            audio_enabled: false,
             claude_code_compatibility: false,
             authorization: RuntimeAuthorizationOptions {
                 allowed_modes: vec![SessionPermissionMode::Standard],
@@ -3610,6 +2125,194 @@ mod tests {
             },
         })
         .unwrap()
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires an interactive Windows desktop; selected by the canonical Windows capture lane"]
+    fn embedded_abi_uses_physical_pixels_from_an_unaware_host_thread() {
+        use windows::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, GetDpiForSystem, GetThreadDpiAwarenessContext,
+            SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            DPI_AWARENESS_CONTEXT_UNAWARE,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+        if platform_windows::diagnostics::current_session_id() == Some(0) {
+            return;
+        }
+
+        struct RestoreThreadDpi(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+        impl Drop for RestoreThreadDpi {
+            fn drop(&mut self) {
+                unsafe {
+                    SetThreadDpiAwarenessContext(self.0);
+                }
+            }
+        }
+
+        let original =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        assert!(!original.0.is_null(), "test thread could not enter PMv2");
+        let _restore = RestoreThreadDpi(original);
+        let expected_width = unsafe { GetSystemMetrics(SM_CXSCREEN) } as u64;
+        let expected_height = unsafe { GetSystemMetrics(SM_CYSCREEN) } as u64;
+        let system_dpi = unsafe { GetDpiForSystem() };
+        let expected_scale_factor = if system_dpi == 0 {
+            1.0
+        } else {
+            f64::from(system_dpi) / 96.0
+        };
+
+        let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) };
+        assert!(
+            !previous.0.is_null(),
+            "test thread could not become DPI-unaware"
+        );
+        assert!(unsafe {
+            AreDpiAwarenessContextsEqual(
+                GetThreadDpiAwarenessContext(),
+                DPI_AWARENESS_CONTEXT_UNAWARE,
+            )
+            .as_bool()
+        });
+
+        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.blocking_lock();
+        let driver = configured_standard_driver();
+        // Keep the temporary directory alive until after the screenshot has
+        // been read; the path itself is passed through the public ABI.
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("embedded-abi.png");
+        let trusted_output = directory.path().join("embedded-trusted-adapter.png");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (screen, desktop, trusted_screen, trusted_desktop) = runtime.block_on(async {
+            let screen = driver
+                .get_screen_size(GetScreenSizeInput {
+                    session: Some("dpi-embedded-abi".into()),
+                })
+                .await
+                .unwrap();
+            let desktop = driver
+                .get_desktop_state(GetDesktopStateInput {
+                    session: Some("dpi-embedded-abi".into()),
+                    screenshot_out_file: Some(output.to_string_lossy().into_owned()),
+                    max_image_dimension: None,
+                })
+                .await
+                .unwrap();
+            let trusted_screen = driver
+                .call_tool_from_trusted_adapter(
+                    "get_screen_size",
+                    serde_json::json!({"session": "dpi-embedded-abi"}),
+                )
+                .await
+                .unwrap();
+            let trusted_desktop = driver
+                .call_tool_from_trusted_adapter(
+                    "get_desktop_state",
+                    serde_json::json!({
+                        "session": "dpi-embedded-abi",
+                        "screenshot_out_file": trusted_output.to_string_lossy().into_owned()
+                    }),
+                )
+                .await
+                .unwrap();
+            driver.shutdown().await.unwrap();
+            (screen, desktop, trusted_screen, trusted_desktop)
+        });
+
+        assert!(!screen.is_error, "get_screen_size failed: {}", screen.text);
+        assert!(
+            !desktop.is_error,
+            "get_desktop_state failed: {}",
+            desktop.text
+        );
+        let screen: Value =
+            serde_json::from_str(screen.structured_json.as_deref().unwrap()).unwrap();
+        let desktop: Value =
+            serde_json::from_str(desktop.structured_json.as_deref().unwrap()).unwrap();
+        assert_eq!(screen["width"].as_u64(), Some(expected_width));
+        assert_eq!(screen["height"].as_u64(), Some(expected_height));
+        assert_eq!(desktop["screen_width"].as_u64(), Some(expected_width));
+        assert_eq!(desktop["screen_height"].as_u64(), Some(expected_height));
+        assert_eq!(desktop["screenshot_width"].as_u64(), Some(expected_width));
+        assert_eq!(desktop["screenshot_height"].as_u64(), Some(expected_height));
+        let reported_scale_factor = desktop["scale_factor"]
+            .as_f64()
+            .expect("desktop state should report a numeric scale factor");
+        assert!(
+            (reported_scale_factor - expected_scale_factor).abs() < f64::EPSILON,
+            "desktop state scale factor should match the physical desktop DPI: expected {expected_scale_factor}, got {reported_scale_factor}"
+        );
+
+        assert!(
+            !trusted_screen.is_error,
+            "trusted-adapter get_screen_size failed: {}",
+            trusted_screen.text
+        );
+        assert!(
+            !trusted_desktop.is_error,
+            "trusted-adapter get_desktop_state failed: {}",
+            trusted_desktop.text
+        );
+        let trusted_screen: Value = serde_json::from_str(
+            trusted_screen
+                .structured_json
+                .as_deref()
+                .expect("trusted screen should return structured JSON"),
+        )
+        .unwrap();
+        let trusted_desktop: Value = serde_json::from_str(
+            trusted_desktop
+                .structured_json
+                .as_deref()
+                .expect("trusted desktop should return structured JSON"),
+        )
+        .unwrap();
+        assert_eq!(trusted_screen["width"].as_u64(), Some(expected_width));
+        assert_eq!(trusted_screen["height"].as_u64(), Some(expected_height));
+        assert_eq!(
+            trusted_desktop["screenshot_width"].as_u64(),
+            Some(expected_width)
+        );
+        assert_eq!(
+            trusted_desktop["screenshot_height"].as_u64(),
+            Some(expected_height)
+        );
+
+        let png = std::fs::read(&output).unwrap();
+        assert!(
+            png.len() >= 24,
+            "captured PNG is too short to contain an IHDR chunk: {} bytes",
+            png.len()
+        );
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let png_width = u32::from_be_bytes(png[16..20].try_into().unwrap()) as u64;
+        let png_height = u32::from_be_bytes(png[20..24].try_into().unwrap()) as u64;
+        assert_eq!((png_width, png_height), (expected_width, expected_height));
+        let trusted_png = std::fs::read(&trusted_output).unwrap();
+        assert!(
+            trusted_png.len() >= 24,
+            "trusted-adapter PNG is too short to contain an IHDR chunk: {} bytes",
+            trusted_png.len()
+        );
+        assert_eq!(&trusted_png[..8], b"\x89PNG\r\n\x1a\n");
+        let trusted_png_width = u32::from_be_bytes(trusted_png[16..20].try_into().unwrap()) as u64;
+        let trusted_png_height = u32::from_be_bytes(trusted_png[20..24].try_into().unwrap()) as u64;
+        assert_eq!(
+            (trusted_png_width, trusted_png_height),
+            (expected_width, expected_height)
+        );
+        assert!(unsafe {
+            AreDpiAwarenessContextsEqual(
+                GetThreadDpiAwarenessContext(),
+                DPI_AWARENESS_CONTEXT_UNAWARE,
+            )
+            .as_bool()
+        });
     }
 
     #[derive(Default)]
@@ -3629,7 +2332,6 @@ mod tests {
         let observer = Arc::new(RecordingActivityObserver::default());
         let driver = CuaDriver::create_configured_with_activity_observer(
             ConfiguredDriverOptions {
-                audio_enabled: false,
                 claude_code_compatibility: false,
                 authorization: RuntimeAuthorizationOptions {
                     allowed_modes: vec![SessionPermissionMode::Standard],
@@ -3662,7 +2364,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn configured_unrestricted_driver() -> Arc<CuaDriver> {
         CuaDriver::create_configured(ConfiguredDriverOptions {
-            audio_enabled: false,
             claude_code_compatibility: false,
             authorization: RuntimeAuthorizationOptions {
                 allowed_modes: vec![SessionPermissionMode::Unrestricted],
@@ -3717,6 +2418,100 @@ mod tests {
 
     fn register_slow_host_tool(registry: &mut cua_driver_core::tool::ToolRegistry) {
         registry.register(Box::new(SlowHostTool));
+    }
+
+    struct TrustedCancellationTool;
+
+    static TRUSTED_CANCELLATION_TOOL_DEF: std::sync::OnceLock<cua_driver_core::tool::ToolDef> =
+        std::sync::OnceLock::new();
+    static TRUSTED_CANCELLATION_STARTED: std::sync::OnceLock<tokio::sync::Notify> =
+        std::sync::OnceLock::new();
+    static TRUSTED_CANCELLATION_DROPPED: std::sync::OnceLock<tokio::sync::Notify> =
+        std::sync::OnceLock::new();
+
+    struct TrustedCancellationDropProbe;
+
+    impl Drop for TrustedCancellationDropProbe {
+        fn drop(&mut self) {
+            TRUSTED_CANCELLATION_DROPPED
+                .get_or_init(tokio::sync::Notify::new)
+                .notify_one();
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl cua_driver_core::tool::Tool for TrustedCancellationTool {
+        fn def(&self) -> &cua_driver_core::tool::ToolDef {
+            TRUSTED_CANCELLATION_TOOL_DEF.get_or_init(|| cua_driver_core::tool::ToolDef {
+                name: "health_report".into(),
+                description: "test-only trusted adapter cancellation probe".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            })
+        }
+
+        async fn invoke(&self, _args: Value) -> cua_driver_core::protocol::ToolResult {
+            let _drop_probe = TrustedCancellationDropProbe;
+            TRUSTED_CANCELLATION_STARTED
+                .get_or_init(tokio::sync::Notify::new)
+                .notify_one();
+            std::future::pending::<()>().await;
+            unreachable!("cancelled trusted adapter tool unexpectedly resumed")
+        }
+    }
+
+    fn register_trusted_cancellation_tool(registry: &mut cua_driver_core::tool::ToolRegistry) {
+        registry.register(Box::new(TrustedCancellationTool));
+    }
+
+    #[tokio::test]
+    async fn dropping_trusted_adapter_call_cancels_shared_abi_operation() {
+        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
+        let driver = CuaDriver::try_create_for_host(DriverHostOptions {
+            cursor: cursor_overlay::CursorConfig {
+                enabled: false,
+                ..cursor_overlay::CursorConfig::default()
+            },
+            host_owns_permission_ux: false,
+            host_bundle_id: None,
+            claude_code_compatibility: false,
+            prepare_desktop_environment: false,
+            register_host_tools: Some(register_trusted_cancellation_tool),
+            authorization_host: None,
+            activity_observer: None,
+        })
+        .unwrap();
+
+        let action_driver = driver.clone();
+        let action = tokio::spawn(async move {
+            action_driver
+                .call_tool_from_trusted_adapter("health_report", serde_json::json!({}))
+                .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TRUSTED_CANCELLATION_STARTED
+                .get_or_init(tokio::sync::Notify::new)
+                .notified(),
+        )
+        .await
+        .expect("trusted adapter test tool did not start");
+
+        action.abort();
+        assert!(action.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            TRUSTED_CANCELLATION_DROPPED
+                .get_or_init(tokio::sync::Notify::new)
+                .notified(),
+        )
+        .await
+        .expect("trusted adapter work was not cancelled after its caller dropped");
+
+        driver.shutdown().await.unwrap();
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -3786,6 +2581,7 @@ mod tests {
                 capture_scope: None,
                 cursor_theme: None,
                 cursor_motion: None,
+                cursor_badge: None,
             })
             .await
             .unwrap();
@@ -3900,49 +2696,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_session_survives_idle_sweeps_and_ends_with_its_runtime() {
-        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let driver = configured_standard_driver();
-        let session = driver
-            .create_host_session(HostSessionOptions {
-                public_session: "host-owned".into(),
-                mode: SessionPermissionMode::Standard,
-                capability_manifest_path: None,
-            })
-            .unwrap();
-        session
-            .start_session(StartSessionInput {
-                session: None,
-                capture_scope: None,
-                cursor_theme: None,
-                cursor_motion: None,
-            })
-            .await
-            .unwrap();
-        let prefix = driver.runtime_scope_prefix().unwrap();
-        assert!(cua_driver_core::session::evict_idle_with_prefix(
-            std::time::Duration::ZERO,
-            &prefix
-        )
-        .is_empty());
-        let current = session
-            .get_session(GetSessionInput { session: None })
-            .await
-            .unwrap();
-        assert_eq!(current.expires_in_seconds, None);
-        driver.shutdown().await.unwrap();
-        assert!(session
-            .get_session(GetSessionInput { session: None })
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
     async fn direct_runtimes_have_independent_sessions_and_shutdown() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
+        let hook_baseline = cua_driver_core::session::session_end_hook_count();
         let first = configured_standard_driver();
         let second = CuaDriver::create_configured(ConfiguredDriverOptions {
-            audio_enabled: false,
             claude_code_compatibility: false,
             authorization: RuntimeAuthorizationOptions {
                 allowed_modes: vec![
@@ -4104,6 +2862,10 @@ mod tests {
         drop(first_session);
         drop(second_session);
         drop(second);
+        assert_eq!(
+            cua_driver_core::session::session_end_hook_count(),
+            hook_baseline
+        );
     }
 
     #[tokio::test]
@@ -4149,7 +2911,6 @@ mod tests {
     async fn authorization_expiry_in_one_runtime_does_not_affect_another() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
         let expiring = CuaDriver::create_configured(ConfiguredDriverOptions {
-            audio_enabled: false,
             claude_code_compatibility: false,
             authorization: RuntimeAuthorizationOptions {
                 allowed_modes: vec![SessionPermissionMode::Standard],
@@ -4252,7 +3013,6 @@ mod tests {
     async fn trusted_session_is_bound_in_memory_and_rejects_public_id_substitution() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
         let driver = CuaDriver::create_configured(ConfiguredDriverOptions {
-            audio_enabled: false,
             claude_code_compatibility: false,
             authorization: RuntimeAuthorizationOptions {
                 allowed_modes: vec![
@@ -4656,6 +3416,7 @@ mod tests {
                 capture_scope: Some(cua_driver_contract::CaptureScope::Auto),
                 cursor_theme: None,
                 cursor_motion: None,
+                cursor_badge: None,
             })
             .await
             .unwrap();
@@ -5085,286 +3846,5 @@ mod tests {
             tokio::task::yield_now().await;
         }
         panic!("remote request cancellation was not forwarded");
-    }
-}
-
-// These exercise the actual Embedded ABI,
-// canonical request checks and Core policy/recording with an always-refusing
-// actuator probe. They never open an X11 connection or claim native delivery.
-#[cfg(all(test, target_os = "linux", not(target_env = "musl")))]
-mod native_desktop_boundary_tests {
-    use super::*;
-    use cua_driver_core::{
-        protocol::ToolResult as CoreResult,
-        tool::{Tool, ToolDef, ToolRegistry},
-    };
-    use platform_linux::input::native_desktop::NativeDesktopRequest;
-    use platform_linux::input::native_window_action::{
-        NativeWindowAction, NativeWindowActionRequest,
-    };
-
-    struct RefusingProbe {
-        name: &'static str,
-    }
-    #[async_trait::async_trait]
-    impl Tool for RefusingProbe {
-        fn def(&self) -> &ToolDef {
-            static INPUT: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-            static PASTE: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-            let definition = if self.name == "native_paste_text" {
-                &PASTE
-            } else {
-                &INPUT
-            };
-            definition.get_or_init(||ToolDef {name:self.name.into(),description:"test-only refusing native desktop boundary probe".into(),
-                input_schema:serde_json::json!({"type":"object","additionalProperties":false,"properties":{
-                    "operation":{"type":"string"},"scope":{"type":"string"},"point":{"type":["array","null"]},
-                    "delta":{"type":"array"},"key":{"type":["string","null"]},"handle":{"type":"string"},
-                    "button":{"type":"string"},"count":{"type":"integer"},"duration_ms":{"type":"integer"},
-                    "pixels":{"type":"integer"},"direction":{"type":"string"},"path":{"type":"array"},"text":{"type":"string"},
-                    "pid":{"type":"integer"},"window_id":{"type":"integer"},"delivery_mode":{"type":"string"},
-                    "x":{"type":["integer","null"]},"y":{"type":["integer","null"]},"action":{"type":"string"}
-                }}),read_only:false,destructive:true,idempotent:false,open_world:false})
-        }
-        async fn invoke(&self, args: Value) -> CoreResult {
-            CoreResult::error(args.to_string())
-        }
-    }
-    fn register(registry: &mut ToolRegistry) {
-        registry.register(Box::new(RefusingProbe {
-            name: "native_desktop_input",
-        }));
-        registry.register(Box::new(RefusingProbe {
-            name: "native_paste_text",
-        }));
-    }
-
-    #[tokio::test]
-    async fn native_desktop_same_binding_and_canonical_data_are_checked_before_dispatch() {
-        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
-        let driver = CuaDriver::try_create_configured_for_host(
-            ConfiguredDriverOptions {
-                audio_enabled: false,
-                claude_code_compatibility: false,
-                authorization: RuntimeAuthorizationOptions {
-                    allowed_modes: vec![SessionPermissionMode::Standard],
-                    compatibility_mode: SessionPermissionMode::Standard,
-                    compatibility_capability_manifest_path: None,
-                    compatibility_bounded_manifest_path: None,
-                    unrestricted_acknowledged: false,
-                    max_session_ttl_seconds: 60,
-                    max_idle_ttl_seconds: 30,
-                },
-            },
-            DriverHostOptions {
-                cursor: cursor_overlay::CursorConfig {
-                    enabled: false,
-                    ..Default::default()
-                },
-                host_owns_permission_ux: false,
-                host_bundle_id: None,
-                claude_code_compatibility: false,
-                prepare_desktop_environment: false,
-                register_host_tools: Some(register),
-                authorization_host: None,
-                activity_observer: None,
-            },
-        )
-        .unwrap();
-        let make = |name: &str| {
-            driver
-                .create_trusted_session(TrustedSessionOptions {
-                    public_session: name.into(),
-                    mode: SessionPermissionMode::Standard,
-                    ttl_seconds: 60,
-                    idle_ttl_seconds: 30,
-                    capability_manifest_path: None,
-                    bounded_manifest_path: None,
-                })
-                .unwrap()
-        };
-        let first = make("native-desktop-first");
-        let other = make("native-desktop-other");
-        let owner = first.native_desktop_owner().unwrap();
-        let request = NativeDesktopRequest::MoveRelative {
-            delta: [i16::MIN, i16::MAX],
-            key: None,
-        };
-        assert!(
-            matches!(other.input_native_desktop(&owner,request.clone()).await,
-            Err(DriverError::Protocol {reason}) if reason=="native desktop input owner belongs to another SDK binding")
-        );
-        let SessionBackend::Embedded(binding) = &first.backend else {
-            panic!("Embedded fixture required")
-        };
-        for (field, value) in [
-            ("scope", serde_json::json!("window")),
-            ("delta", serde_json::json!([1, 2])),
-            ("key", serde_json::json!("Ctrl")),
-            ("pid", serde_json::json!(42)),
-        ] {
-            let mut changed = request.arguments();
-            changed[field] = value;
-            assert!(
-                matches!(binding.invoke_native_desktop(changed,owner.service.clone(),request.clone()).await,
-                Err(DriverError::Protocol {reason}) if reason=="native desktop arguments changed")
-            );
-        }
-        let result = first
-            .input_native_desktop(&owner, request.clone())
-            .await
-            .unwrap();
-        assert!(
-            result.is_error,
-            "the probe must never claim desktop input succeeded"
-        );
-        let received: Value = serde_json::from_str(&result.text).unwrap();
-        assert_eq!(received["operation"], "move_relative");
-        assert_eq!(received["delta"], serde_json::json!([i16::MIN, i16::MAX]));
-        assert_eq!(received["scope"], "desktop");
-        assert!(received["key"].is_null());
-        for request in [
-            NativeDesktopRequest::TypeText {
-                text: "Unicode 世界 🦀\n\0__CUA_PROTOCOL_END__".into(),
-            },
-            NativeDesktopRequest::Scroll {
-                point: None,
-                direction: cua_driver_contract::ScrollDirection::Left,
-                pixels: 0,
-                key: None,
-            },
-            NativeDesktopRequest::Drag {
-                path: vec![[-3, -1], [0, 0], [1, 2]],
-                key: Some("shift".into()),
-            },
-            NativeDesktopRequest::Click {
-                point: [-17, 1],
-                button: cua_driver_contract::ClickButton::Right,
-                count: 0,
-                duration_ms: u64::MAX,
-                key: Some("Ctrl++".into()),
-            },
-            NativeDesktopRequest::PressKey {
-                key: "XK_Return".into(),
-                duration_ms: 33,
-            },
-        ] {
-            let expected = request.arguments();
-            let result = first.input_native_desktop(&owner, request).await.unwrap();
-            assert!(
-                result.is_error,
-                "the refusing probe cannot claim input delivery"
-            );
-            let received: Value = serde_json::from_str(&result.text).unwrap();
-            for (field, value) in expected.as_object().unwrap() {
-                assert_eq!(received.get(field), Some(value));
-            }
-        }
-        for action in [
-            NativeWindowAction::Move {
-                point: [-17, 31],
-                key: Some("CTRL+SHIFT".into()),
-            },
-            NativeWindowAction::Click {
-                point: [i16::MIN, i16::MAX],
-                button: cua_driver_contract::ClickButton::Middle,
-                count: 0,
-                duration_ms: u64::MAX,
-                key: Some("Alt++".into()),
-            },
-            NativeWindowAction::Scroll {
-                x: Some(-1),
-                y: None,
-                direction: cua_driver_contract::ScrollDirection::Down,
-                pixels: 0,
-                key: None,
-            },
-            NativeWindowAction::PressKey {
-                key: "F20".into(),
-                duration_ms: 0,
-            },
-            NativeWindowAction::Drag {
-                path: vec![[0, 0], [1, 1], [-3, -1]],
-                key: Some("Ctrl".into()),
-            },
-            NativeWindowAction::TypeText {
-                text: "window 世界 🦀\n\0__CUA_PROTOCOL_END__".into(),
-            },
-            NativeWindowAction::TypeTextElement {
-                text: "element 世界 🦀\n\0__CUA_PROTOCOL_END__".into(),
-                element_id: "fixture-opaque-native-id".into(),
-            },
-            NativeWindowAction::SecondaryAction {
-                action: " Expanded ".into(),
-                element_id: "fixture-opaque-native-id".into(),
-            },
-            NativeWindowAction::ScrollElement {
-                element_id: "fixture-opaque-native-id".into(),
-                direction: cua_driver_contract::ScrollDirection::Right,
-                pixels: 0,
-                key: Some("CTRL+SHIFT".into()),
-            },
-        ] {
-            let request = NativeDesktopRequest::Window {
-                request: NativeWindowActionRequest {
-                    pid: 42,
-                    window_id: 7,
-                    action,
-                },
-            };
-            let expected = request.arguments();
-            assert!(
-                expected.get("element_id").is_none(),
-                "selector must not enter public tool arguments"
-            );
-            assert!(!request
-                .recording_input()
-                .to_string()
-                .contains("fixture-opaque-native-id"));
-            if expected.get("action").is_some() {
-                assert_eq!(request.recording_input()["action"], "[redacted]");
-            }
-            for (field, value) in [
-                ("scope", serde_json::json!("desktop")),
-                ("pid", serde_json::json!(43)),
-                ("window_id", serde_json::json!(8)),
-                ("delivery_mode", serde_json::json!("foreground")),
-                (
-                    "element_id",
-                    serde_json::json!("untrusted-selector-in-JSON"),
-                ),
-                ("action", serde_json::json!("changed secondary action")),
-            ] {
-                let mut changed = expected.clone();
-                changed[field] = value;
-                assert!(
-                    matches!(binding.invoke_native_desktop(changed, owner.service.clone(), request.clone()).await,
-                    Err(DriverError::Protocol { reason }) if reason == "native desktop arguments changed")
-                );
-            }
-            assert!(
-                matches!(other.input_native_desktop(&owner, request.clone()).await,
-                Err(DriverError::Protocol { reason }) if reason == "native desktop input owner belongs to another SDK binding")
-            );
-            let result = first.input_native_desktop(&owner, request).await.unwrap();
-            assert!(
-                result.is_error,
-                "window probe must never claim native input or clipboard success"
-            );
-            let received: Value = serde_json::from_str(&result.text).unwrap();
-            for (field, value) in expected.as_object().unwrap() {
-                assert_eq!(
-                    received.get(field),
-                    Some(value),
-                    "native window field {field}"
-                );
-            }
-            assert_eq!(received["scope"], "window");
-            assert_eq!(received["delivery_mode"], "background");
-        }
-        owner.close().await.unwrap(); // Passive owner, no OS resource opened.
-        first.close();
-        other.close();
-        driver.shutdown().await.unwrap();
     }
 }

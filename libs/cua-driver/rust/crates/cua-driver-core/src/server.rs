@@ -25,6 +25,12 @@ use crate::tool::ToolRegistry;
 #[async_trait::async_trait]
 pub trait ToolProvider: Send + Sync {
     fn tools_list(&self) -> serde_json::Value;
+    /// Most providers synthesize their inventory, but an SDK adapter can
+    /// borrow the startup snapshot for call admission. Listing stays fresh.
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        std::borrow::Cow::Owned(self.tools_list())
+    }
+
     fn is_known_tool(&self, _name: &str) -> bool {
         true
     }
@@ -157,6 +163,24 @@ pub enum ToolErrorClass {
     BackgroundUnavailable,
     TransportError,
     InternalError,
+    /// macOS first-launch permission gate still waiting for grants.
+    PermissionsPending,
+    /// An agent asked for an OS permission or security prompt, which only a
+    /// trusted host may start.
+    PromptRefused,
+    /// The call needs authorization (consent, grant or a higher mode).
+    AuthorizationRequired,
+    /// The element, window state or page reference the call used is out of
+    /// date; read state again.
+    TargetStale,
+    /// The window or element the call named does not exist (any more).
+    WindowNotFound,
+    /// Session lifecycle problem: not started, ended, or owned elsewhere.
+    SessionError,
+    /// The platform or target cannot do what was asked.
+    Unsupported,
+    /// A structured refusal whose code is not in the closed list above.
+    Refused,
 }
 
 impl ToolErrorClass {
@@ -169,7 +193,63 @@ impl ToolErrorClass {
             Self::BackgroundUnavailable => "background_unavailable",
             Self::TransportError => "transport_error",
             Self::InternalError => "internal_error",
+            Self::PermissionsPending => "permissions_pending",
+            Self::PromptRefused => "prompt_refused",
+            Self::AuthorizationRequired => "authorization_required",
+            Self::TargetStale => "target_stale",
+            Self::WindowNotFound => "window_not_found",
+            Self::SessionError => "session_error",
+            Self::Unsupported => "unsupported",
+            Self::Refused => "refused",
         }
+    }
+
+    /// Map a structured wire code (`structuredContent.code` or
+    /// `structuredContent.refusal.code`) to its closed class. Wire codes are
+    /// never changed; this only groups them. A code outside the lists is
+    /// `None` so the caller picks the generic fallback for its shape.
+    pub fn from_wire_code(code: &str) -> Option<Self> {
+        Some(match code {
+            "background_unavailable" | "background_occluded" => Self::BackgroundUnavailable,
+            "permission_denied"
+            | "accessibility_permission_denied"
+            | "screen_recording_permission_denied"
+            | "tcc_permission_denied" => Self::PermissionDenied,
+            "permissions_pending" | "permission_required" => Self::PermissionsPending,
+            "os_permission_prompt_requires_trusted_host" | "security_prompt_protected" => {
+                Self::PromptRefused
+            }
+            "authorization_required"
+            | "browser_consent_required"
+            | "browser_consent_revoked"
+            | "foreign_process_termination_denied"
+            | "unbounded_operation_requires_unrestricted"
+            | "protected_resource_scope_invalid"
+            | "protected_resource_scope_stale" => Self::AuthorizationRequired,
+            "stale_element_token"
+            | "invalid_element_token"
+            | "stale_target"
+            | "stale_geometry"
+            | "stale_observation"
+            | "stale_revision"
+            | "target_changed"
+            | "desktop_changed"
+            | "browser_ref_stale"
+            | "browser_binding_stale" => Self::TargetStale,
+            "window_target_not_found"
+            | "window_id_not_found"
+            | "window_target_resolution_failed"
+            | "ambiguous_window_target" => Self::WindowNotFound,
+            "session_not_started"
+            | "session_ended"
+            | "session_owned_by_other_transport"
+            | "transport_lease_required"
+            | "client_not_bound" => Self::SessionError,
+            "unsupported" | "unsupported_operation" | "facility_unavailable" => Self::Unsupported,
+            "invalid_arguments" => Self::InvalidParams,
+            "unknown_tool" => Self::UnknownTool,
+            _ => return None,
+        })
     }
 }
 
@@ -308,6 +388,7 @@ pub enum ToolOperation {
     BrowserBind,
     BrowserSnapshotDomRefsV1,
     BrowserSnapshotSemanticV2,
+    BrowserScreenshot,
     BrowserClickTrusted,
     BrowserClickDomEvent,
     BrowserTypeInsertText,
@@ -341,6 +422,7 @@ impl ToolOperation {
             Self::BrowserBind => "browser_bind",
             Self::BrowserSnapshotDomRefsV1 => "browser_snapshot_dom_refs_v1",
             Self::BrowserSnapshotSemanticV2 => "browser_snapshot_semantic_v2",
+            Self::BrowserScreenshot => "browser_screenshot",
             Self::BrowserClickTrusted => "browser_click_trusted",
             Self::BrowserClickDomEvent => "browser_click_dom_event",
             Self::BrowserTypeInsertText => "browser_type_insert_text",
@@ -379,7 +461,16 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
             _ => ToolOperation::Other,
         },
         "get_browser_state" => {
-            if string_arg("target_id").is_some() {
+            // Observation runs before schema coercion, so a string "false"
+            // is the same request as the boolean.
+            let screenshot_only = match args.and_then(|value| value.get("include_snapshot")) {
+                Some(serde_json::Value::Bool(include)) => !include,
+                Some(serde_json::Value::String(text)) => text.trim().eq_ignore_ascii_case("false"),
+                _ => false,
+            };
+            if string_arg("target_id").is_some() && screenshot_only {
+                ToolOperation::BrowserScreenshot
+            } else if string_arg("target_id").is_some() {
                 match string_arg("snapshot_format") {
                     Some("semantic_v2") => ToolOperation::BrowserSnapshotSemanticV2,
                     None | Some("dom_refs_v1") => ToolOperation::BrowserSnapshotDomRefsV1,
@@ -763,21 +854,47 @@ fn serialized_size_without_retaining(value: &serde_json::Value) -> Option<usize>
 }
 
 fn structured_error_class(result: Option<&serde_json::Value>) -> ToolErrorClass {
-    let code = result
-        .and_then(|value| value.get("structuredContent"))
+    let structured = result.and_then(|value| value.get("structuredContent"));
+    // Most tools put the code at `structuredContent.code`; authorization and
+    // element-token refusals nest it at `structuredContent.refusal.code`.
+    let code = structured
         .and_then(|value| value.get("code"))
-        .and_then(serde_json::Value::as_str);
-    match code {
-        Some("background_unavailable" | "background_occluded") => {
-            ToolErrorClass::BackgroundUnavailable
-        }
-        Some(
-            "permission_denied"
-            | "accessibility_permission_denied"
-            | "screen_recording_permission_denied"
-            | "tcc_permission_denied",
-        ) => ToolErrorClass::PermissionDenied,
-        _ => ToolErrorClass::InternalError,
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            structured
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| {
+            // ActionResult refusals keep the code only in the text prefix.
+            result
+                .and_then(|value| value.get("content"))
+                .and_then(serde_json::Value::as_array)
+                .and_then(|items| {
+                    items.iter().find_map(|item| {
+                        item.get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|text| text.strip_prefix("refused ("))
+                            .and_then(|tail| tail.split_once("):"))
+                            .map(|(code, _)| code)
+                    })
+                })
+        });
+    if let Some(class) = code.and_then(ToolErrorClass::from_wire_code) {
+        return class;
+    }
+    let refused = structured
+        .and_then(|value| value.get("status"))
+        .and_then(serde_json::Value::as_str)
+        == Some("refused")
+        || structured
+            .and_then(|value| value.get("effect"))
+            .and_then(serde_json::Value::as_str)
+            == Some("refused");
+    if refused {
+        ToolErrorClass::Refused
+    } else {
+        ToolErrorClass::InternalError
     }
 }
 
@@ -857,25 +974,65 @@ async fn handle_request_inner(
     provider: &dyn ToolProvider,
     transport_session: Option<&str>,
 ) -> Response {
-    let era = match crate::mcp_wire::classify_request(&req) {
-        Ok(era) => era,
-        Err(response) => return response,
-    };
-    if req.method == "tools/call" {
-        if let Err(response) =
-            crate::mcp_wire::validate_tool_call(&req, id.clone(), era, &provider.tools_list())
-        {
-            return response;
-        }
+    match admit_request(req, id, provider) {
+        Ok(call) => call.dispatch(transport_session).await,
+        Err(response) => response,
     }
-    let method = req.method.clone();
-    let response =
-        if let Some(response) = crate::mcp_wire::handle_metadata_request(&req, id.clone()) {
+}
+
+/// The provider and immutable request stay together between admission,
+/// observation and dispatch. An adapter cannot swap in a different call.
+pub struct AdmittedRequest<'a> {
+    request: Request,
+    id: serde_json::Value,
+    era: crate::mcp_wire::ProtocolEra,
+    provider: &'a dyn ToolProvider,
+}
+
+pub fn admit_request(
+    request: Request,
+    id: serde_json::Value,
+    provider: &dyn ToolProvider,
+) -> Result<AdmittedRequest<'_>, Response> {
+    let era = crate::mcp_wire::classify_request(&request)?;
+    if request.method == "tools/call" {
+        crate::mcp_wire::validate_tool_call(
+            &request,
+            id.clone(),
+            era,
+            &provider.admission_inventory(),
+        )?;
+    }
+    Ok(AdmittedRequest {
+        request,
+        id,
+        era,
+        provider,
+    })
+}
+
+impl AdmittedRequest<'_> {
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+
+    pub async fn dispatch(self, transport_session: Option<&str>) -> Response {
+        let Self {
+            request,
+            id,
+            era,
+            provider,
+        } = self;
+        let method = request.method.clone();
+        let response = if let Some(response) =
+            crate::mcp_wire::handle_metadata_request(&request, id.clone())
+        {
             response
         } else {
-            dispatch_request(req, id, provider, transport_session, era).await
+            dispatch_request(request, id, provider, transport_session, era).await
         };
-    crate::mcp_wire::finish_response(era, &method, response)
+        crate::mcp_wire::finish_response(era, &method, response)
+    }
 }
 
 async fn dispatch_request(
@@ -896,6 +1053,9 @@ async fn dispatch_request(
             Err(e) => Response::error(id, -32602, format!("Invalid params: {e}")),
             Ok(mut call) => {
                 crate::tool_args::sanitize_reserved_args(&mut call.args);
+                // Authorization and dispatch see the integer window id a
+                // decimal-string argument names (#5617).
+                cua_driver_contract::window_id::normalize_window_id_args(&mut call.args);
                 if let Err(error) = authorize_tool_call(&call.name, &call.args) {
                     return Response::ok(
                         id,
@@ -1694,19 +1854,80 @@ mod observation_tests {
     }
 
     #[test]
-    fn observer_enum_labels_are_fixed() {
-        assert_eq!(DurationBucket::Under10Ms.as_str(), "lt_10ms");
-        assert_eq!(DurationBucket::Ms5000OrMore.as_str(), "gte_5000ms");
-        assert_eq!(OutputType::Empty.as_str(), "empty");
-        assert_eq!(OutputSizeBucket::MiB1OrMore.as_str(), "gte_1mib");
-        assert_eq!(ToolErrorClass::TransportError.as_str(), "transport_error");
+    fn refusals_get_specific_classes_not_internal_error() {
+        let class_of = |structured: serde_json::Value| {
+            structured_error_class(Some(&serde_json::json!({
+                "isError": true,
+                "content": [{"type": "text", "text": "x"}],
+                "structuredContent": structured,
+            })))
+        };
+        // Nested refusal code (authorization, element tokens, permission gate).
+        for (code, expected) in [
+            ("permissions_pending", ToolErrorClass::PermissionsPending),
+            (
+                "os_permission_prompt_requires_trusted_host",
+                ToolErrorClass::PromptRefused,
+            ),
+            (
+                "authorization_required",
+                ToolErrorClass::AuthorizationRequired,
+            ),
+            ("stale_element_token", ToolErrorClass::TargetStale),
+            ("window_target_not_found", ToolErrorClass::WindowNotFound),
+            ("session_ended", ToolErrorClass::SessionError),
+        ] {
+            assert_eq!(
+                class_of(serde_json::json!({"status": "refused", "refusal": {"code": code}})),
+                expected,
+                "{code}"
+            );
+        }
+        // Top-level code keeps working, including the old classes.
         assert_eq!(
-            ToolRefusalCode::BrowserConsentRevoked.as_str(),
-            "browser_consent_revoked"
+            class_of(serde_json::json!({"code": "background_unavailable"})),
+            ToolErrorClass::BackgroundUnavailable
         );
         assert_eq!(
-            ToolOperation::BrowserSnapshotSemanticV2.as_str(),
-            "browser_snapshot_semantic_v2"
+            class_of(serde_json::json!({"code": "permission_denied"})),
+            ToolErrorClass::PermissionDenied
+        );
+        assert_eq!(
+            class_of(serde_json::json!({"code": "stale_geometry"})),
+            ToolErrorClass::TargetStale
+        );
+        // Unlisted code on a refusal is `refused`; a bare failure stays internal.
+        assert_eq!(
+            class_of(serde_json::json!({"status": "refused", "refusal": {"code": "brand_new"}})),
+            ToolErrorClass::Refused
+        );
+        assert_eq!(
+            class_of(serde_json::json!({"code": "tool_invocation_failed"})),
+            ToolErrorClass::InternalError
+        );
+    }
+
+    #[test]
+    fn screenshot_only_browser_reads_have_their_own_operation() {
+        use serde_json::{json, Value};
+        for include_snapshot in [json!(false), json!("false"), json!(" FALSE ")] {
+            let args = json!({"target_id": "bt-1", "tab_id": "tab-1", "include_snapshot": include_snapshot});
+            assert_eq!(
+                tool_operation("get_browser_state", Some(&args)),
+                ToolOperation::BrowserScreenshot
+            );
+        }
+        for include_snapshot in [json!(true), json!("true"), Value::Null] {
+            let args = json!({"target_id": "bt-1", "tab_id": "tab-1", "include_snapshot": include_snapshot});
+            assert_eq!(
+                tool_operation("get_browser_state", Some(&args)),
+                ToolOperation::BrowserSnapshotDomRefsV1
+            );
+        }
+        let bind = json!({"pid": 1, "window_id": 2, "include_snapshot": false});
+        assert_eq!(
+            tool_operation("get_browser_state", Some(&bind)),
+            ToolOperation::BrowserBind
         );
     }
 }

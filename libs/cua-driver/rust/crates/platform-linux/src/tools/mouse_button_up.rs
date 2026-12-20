@@ -205,11 +205,11 @@ impl Tool for MouseButtonUpTool {
                     return ToolResult::error(format!(
                         "desktop-frame coordinates could not be mapped into window {xid}: {e}"
                     ))
-                    .with_structured(mouse_hold_json(&cursor_id, Some(&hold)));
+                    .with_structured(mouse_hold_json(&cursor_id, Some(&hold)))
                 }
                 Err(e) => {
                     return ToolResult::error(format!("Task error: {e}"))
-                        .with_structured(mouse_hold_json(&cursor_id, Some(&hold)));
+                        .with_structured(mouse_hold_json(&cursor_id, Some(&hold)))
                 }
             }
         }

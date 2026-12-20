@@ -13,16 +13,15 @@
 //! fields, but lifecycle and policy tools accept only the public `session`
 //! name. Transport metadata can never mint or alter capture policy.
 
-use crate::capture_scope::{bind_session, escalate_session, get_session, BindError, EscalateError};
+use crate::capture_scope::{bind_session, get_session, BindError};
 use crate::protocol::ToolResult;
 use crate::tool::{Tool, ToolDef};
 use crate::tool_args::parse_typed_input;
 use async_trait::async_trait;
 use cua_driver_contract::{
-    CaptureScope, CursorMotionStyle, EndSessionInput, EscalateSessionInput, EscalationReason,
-    GetSessionInput, GetSessionStateInput, ListSessionsInput, ListSessionsOutput,
-    SessionClientKindOutput, SessionLifecycleState, SessionOutput, SessionTransportOutput,
-    StartSessionInput,
+    CaptureScope, CursorMotionStyle, EndSessionInput, GetSessionInput, ListSessionsInput,
+    ListSessionsOutput, SessionClientKindOutput, SessionLifecycleState, SessionOutput,
+    SessionTransportOutput, StartSessionInput,
 };
 use serde_json::{json, Value};
 use std::sync::OnceLock;
@@ -71,18 +70,11 @@ fn owner_transport_of(args: &Value, session_id: &str) -> String {
         .to_owned()
 }
 
-fn lifecycle_idle_ttl_of(args: &Value) -> crate::session::IdleLifetime {
-    match args.get("_session_idle_ttl_ms") {
-        Some(Value::Null) => crate::session::IdleLifetime::HostOwned,
-        Some(value) => value
-            .as_u64()
-            .filter(|value| *value > 0)
-            .map(|value| {
-                crate::session::IdleLifetime::Timed(std::time::Duration::from_millis(value))
-            })
-            .unwrap_or_default(),
-        None => crate::session::IdleLifetime::RuntimeDefault,
-    }
+fn lifecycle_idle_ttl_of(args: &Value) -> Option<std::time::Duration> {
+    args.get("_session_idle_ttl_ms")
+        .and_then(Value::as_u64)
+        .filter(|milliseconds| *milliseconds > 0)
+        .map(std::time::Duration::from_millis)
 }
 
 fn lifecycle_output(snapshot: crate::session::LifecycleSessionSnapshot) -> SessionOutput {
@@ -114,7 +106,7 @@ fn lifecycle_output(snapshot: crate::session::LifecycleSessionSnapshot) -> Sessi
         cursor_visible,
         recording_active,
         idle_seconds: snapshot.idle.as_secs(),
-        expires_in_seconds: snapshot.expires_in.map(|duration| duration.as_secs()),
+        expires_in_seconds: snapshot.expires_in.as_secs(),
     }
 }
 
@@ -227,6 +219,12 @@ impl Tool for StartSessionTool {
             lifecycle_idle_ttl_of(&args),
         ) {
             Ok(revived) => revived,
+            Err(crate::session::DispatchRefusal::OwnedByOtherTransport(holder)) => {
+                return crate::tool::session_owned_by_other_transport_refusal(
+                    public_label.as_deref(),
+                    holder,
+                );
+            }
             Err(_) => {
                 return ToolResult::error("session is not available to this transport")
                     .with_structured(json!({ "code": "session_unavailable" }));
@@ -270,6 +268,7 @@ impl Tool for StartSessionTool {
             active: true,
             revived,
             cursor_motion: input.cursor_motion.clone(),
+            cursor_badge: input.cursor_badge.clone(),
         })
         .expect("start_session output serializes");
         ToolResult::text(format!(
@@ -282,123 +281,6 @@ impl Tool for StartSessionTool {
             }
         ))
         .with_structured(structured)
-    }
-}
-
-// ── escalate_session ─────────────────────────────────────────────────────────
-
-pub struct EscalateSessionTool;
-
-static ESCALATE_DEF: OnceLock<ToolDef> = OnceLock::new();
-
-#[async_trait]
-impl Tool for EscalateSessionTool {
-    fn def(&self) -> &ToolDef {
-        ESCALATE_DEF.get_or_init(|| session_tool_def("escalate_session"))
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let Some(id) = session_id_of(&args) else {
-            return ToolResult::error("escalate_session requires a public `session` id.")
-                .with_structured(json!({ "code": "session_required" }));
-        };
-        if args
-            .get("reason")
-            .and_then(Value::as_str)
-            .and_then(EscalationReason::parse)
-            .is_none()
-        {
-            return ToolResult::error("escalate_session.reason is invalid.")
-                .with_structured(json!({ "code": "invalid_escalation_reason" }));
-        }
-        let input =
-            match parse_typed_input::<EscalateSessionInput>("escalate_session", args.clone()) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-        if input
-            .detail
-            .as_ref()
-            .is_some_and(|detail| detail.chars().count() > 200)
-        {
-            return ToolResult::error("escalate_session.detail must be at most 200 characters.")
-                .with_structured(json!({ "code": "invalid_escalation_detail" }));
-        }
-        let owner = owner_transport_of(&args, &id);
-        if crate::session::session_snapshot(&id, &owner, crate::session::DEFAULT_SESSION_IDLE_TTL)
-            .is_none()
-        {
-            return ToolResult::error("session is not visible to this transport")
-                .with_structured(json!({ "code": "session_not_started" }));
-        }
-        match escalate_session(&id, input.reason, input.detail.as_deref()) {
-            Ok(state) => ToolResult::text("✅ Session escalated to desktop scope.")
-                .with_structured(state.as_json(&response_session_label(&args, &id))),
-            Err(error) => {
-                let (code, message) = match error {
-                    EscalateError::Ended => (
-                        "session_ended",
-                        format!("session '{id}' has ended; start it again before escalating"),
-                    ),
-                    EscalateError::NotStarted => (
-                        "session_not_started",
-                        format!("session '{id}' has no capture policy; call start_session first"),
-                    ),
-                    EscalateError::WindowStrict => (
-                        "desktop_scope_disabled",
-                        format!("session '{id}' is strict window scope and cannot escalate"),
-                    ),
-                    EscalateError::DesktopAlreadyActive => (
-                        "desktop_already_active",
-                        format!("session '{id}' already has effective desktop scope"),
-                    ),
-                };
-                ToolResult::error(message).with_structured(json!({
-                    "code": code,
-                    "session": id,
-                }))
-            }
-        }
-    }
-}
-
-// ── get_session_state ────────────────────────────────────────────────────────
-
-pub struct GetSessionStateTool;
-
-static GET_STATE_DEF: OnceLock<ToolDef> = OnceLock::new();
-
-#[async_trait]
-impl Tool for GetSessionStateTool {
-    fn def(&self) -> &ToolDef {
-        GET_STATE_DEF.get_or_init(|| session_tool_def("get_session_state"))
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let Some(id) = session_id_of(&args) else {
-            return ToolResult::error("get_session_state requires a public `session` id.")
-                .with_structured(json!({ "code": "session_required" }));
-        };
-        if let Err(result) =
-            parse_typed_input::<GetSessionStateInput>("get_session_state", args.clone())
-        {
-            return result;
-        }
-        let owner = owner_transport_of(&args, &id);
-        if crate::session::session_snapshot(&id, &owner, crate::session::DEFAULT_SESSION_IDLE_TTL)
-            .is_none()
-        {
-            return ToolResult::error("session is not visible to this transport")
-                .with_structured(json!({ "code": "session_not_started" }));
-        }
-        let state = get_session(&id)
-            .unwrap_or_else(|| crate::capture_scope::SessionCaptureScope::new(CaptureScope::Auto));
-        ToolResult::text(format!(
-            "Session '{id}' uses capture_scope='{}' (effective_scope='{}'); desktop_unlocked reports desktop capture authorization, not the host lock-screen state.",
-            state.policy,
-            state.effective_scope().as_str()
-        ))
-        .with_structured(state.as_json(&response_session_label(&args, &id)))
     }
 }
 
@@ -517,34 +399,19 @@ impl Tool for EndSessionTool {
             return result;
         }
         let owner = owner_transport_of(&args, &id);
-        let ended = tokio::task::spawn_blocking({
-            let id = id.clone();
-            move || {
-                let owned = crate::session::end_session_for_owner(&id, &owner);
-                let cleanup = if crate::session::is_session_ended(&id) {
-                    crate::session::session_cleanup_status(&id)
-                } else {
-                    crate::session::SessionCleanupReport {
-                        complete: false,
-                        in_progress: true,
-                        failures: Vec::new(),
-                    }
-                };
-                (owned, cleanup)
-            }
-        })
-        .await;
-        let (owned, cleanup) = match ended {
-            Ok(ended) => ended,
-            Err(error) => {
-                return ToolResult::error(format!("session cleanup worker failed: {error}"))
-                    .with_structured(
-                        json!({"code":"session_cleanup_partial","cleanup_complete":false}),
-                    )
-            }
-        };
-        if owned && !cleanup.complete {
-            return ToolResult::error(if cleanup.in_progress {
+        let owned = crate::session::end_session_for_owner(&id, &owner);
+        if owned {
+            let cleanup = if crate::session::is_session_ended(&id) {
+                crate::session::session_cleanup_status(&id)
+            } else {
+                crate::session::SessionCleanupReport {
+                    complete: false,
+                    in_progress: true,
+                    failures: Vec::new(),
+                }
+            };
+            if !cleanup.complete {
+                return ToolResult::error(if cleanup.in_progress {
                     "Session is ending after its in-flight action completes; retry end_session for final cleanup status."
                 } else {
                     "Session ended, but one or more cleanup hooks failed; retry end_session."
@@ -563,6 +430,7 @@ impl Tool for EndSessionTool {
                         "error": "cleanup failed",
                     })).collect::<Vec<_>>(),
                 }));
+            }
         }
         let response_label = response_session_label(&args, &id);
         ToolResult::text(format!("✅ Session '{response_label}' ended.")).with_structured(
@@ -591,36 +459,6 @@ mod tests {
 
     fn result_code(result: &ToolResult) -> Option<&str> {
         result.structured_content.as_ref()?.get("code")?.as_str()
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn end_session_settles_blocking_cleanup_without_blocking_its_executor() {
-        let id = format!("session-tool-blocking-cleanup-{}", std::process::id());
-        let (entered, mut reached) = tokio::sync::mpsc::unbounded_channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        let wait = Arc::new(std::sync::Mutex::new(wait));
-        let observed = id.clone();
-        let _registration = crate::session::register_scoped_fallible_session_end_hook(
-            "blocking-cleanup-test",
-            move |ended| {
-                if ended == observed {
-                    entered.send(()).unwrap();
-                    wait.lock().unwrap().recv().unwrap();
-                }
-                Ok(())
-            },
-        );
-        let started = StartSessionTool.invoke(json!({"session": id})).await;
-        assert_ne!(started.is_error, Some(true));
-        let end = tokio::spawn(async move { EndSessionTool.invoke(json!({"session": id})).await });
-        reached.recv().await.unwrap();
-        // Reaching here on the sole executor thread proves that the synchronous
-        // native cleanup hook runs elsewhere. End must still wait for it.
-        assert!(!end.is_finished());
-        release.send(()).unwrap();
-        let ended = end.await.unwrap();
-        assert_ne!(ended.is_error, Some(true));
-        assert_eq!(ended.structured_content.unwrap()["active"], false);
     }
 
     #[test]
@@ -845,10 +683,6 @@ mod tests {
         assert_eq!(get.is_error, Some(true));
         assert_eq!(result_code(&get), Some("session_not_started"));
 
-        let state = GetSessionStateTool.invoke(foreign.clone()).await;
-        assert_eq!(state.is_error, Some(true));
-        assert_eq!(result_code(&state), Some("session_not_started"));
-
         let list = ListSessionsTool
             .invoke(json!({"_transport_session_id": owner_b}))
             .await;
@@ -868,64 +702,11 @@ mod tests {
 
         let stolen = StartSessionTool.invoke(foreign).await;
         assert_eq!(stolen.is_error, Some(true));
-        assert_eq!(result_code(&stolen), Some("session_unavailable"));
+        assert_eq!(
+            stolen.structured_content.as_ref().unwrap()["refusal"]["code"],
+            "session_owned_by_other_transport"
+        );
 
         EndSessionTool.invoke(owned_args).await;
-    }
-
-    #[tokio::test]
-    async fn session_state_explains_desktop_unlocked_compatibility_field() {
-        let id = format!("session-tool-scope-wording-{}", std::process::id());
-        let started = StartSessionTool
-            .invoke(json!({"session": id, "capture_scope": "auto"}))
-            .await;
-        assert_ne!(started.is_error, Some(true));
-
-        let state = GetSessionStateTool.invoke(json!({"session": id})).await;
-        assert_ne!(state.is_error, Some(true));
-        assert_eq!(
-            state.structured_content.as_ref().unwrap()["desktop_unlocked"],
-            false
-        );
-        assert_eq!(
-            state.structured_content.as_ref().unwrap()["desktop_capture_authorized"],
-            false
-        );
-        match &state.content[0] {
-            crate::protocol::Content::Text { text, .. } => assert!(text.contains(
-                "desktop_unlocked reports desktop capture authorization, not the host lock-screen state"
-            )),
-            other => panic!("expected text content, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn auto_requires_explicit_bounded_escalation() {
-        let id = format!("session-tool-auto-{}", std::process::id());
-        let started = StartSessionTool
-            .invoke(json!({"session": id, "capture_scope": "auto"}))
-            .await;
-        assert_eq!(
-            started.structured_content.as_ref().unwrap()["capture_scope"],
-            "auto"
-        );
-        let escalated = EscalateSessionTool
-            .invoke(json!({
-                "session": id,
-                "reason": "background_delivery_failed",
-                "detail": "window ladder exhausted"
-            }))
-            .await;
-        assert_ne!(escalated.is_error, Some(true));
-        let structured = escalated.structured_content.as_ref().unwrap();
-        assert_eq!(structured["effective_scope"], "desktop");
-        assert_eq!(structured["desktop_capture_authorized"], true);
-        assert_eq!(structured["desktop_unlocked"], true);
-
-        let twice = EscalateSessionTool
-            .invoke(json!({"session": id, "reason": "other"}))
-            .await;
-        assert_eq!(twice.is_error, Some(true));
-        assert_eq!(result_code(&twice), Some("desktop_already_active"));
     }
 }

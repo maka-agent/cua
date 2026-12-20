@@ -50,7 +50,7 @@ async fn parallel_drag_inject(args: &Value) -> ToolResult {
                 _ => {
                     return ToolResult::error(
                         "each drag item requires path[] or from_x/from_y/to_x/to_y.",
-                    );
+                    )
                 }
             }
         };
@@ -205,18 +205,9 @@ impl Tool for ParallelMouseDragTool {
                 }
             } else {
                 let coerce = |k: &str| item.get(k).and_then(|v| v.as_f64());
-                match (
-                    coerce("from_x"),
-                    coerce("from_y"),
-                    coerce("to_x"),
-                    coerce("to_y"),
-                ) {
+                match (coerce("from_x"), coerce("from_y"), coerce("to_x"), coerce("to_y")) {
                     (Some(fx), Some(fy), Some(tx), Some(ty)) => vec![(fx, fy), (tx, ty)],
-                    _ => {
-                        return ToolResult::error(
-                            "each drag item requires either `fn`+x_from+x_to, or from_x/from_y/to_x/to_y.",
-                        );
-                    }
+                    _ => return ToolResult::error("each drag item requires either `fn`+x_from+x_to, or from_x/from_y/to_x/to_y."),
                 }
             };
 

@@ -45,8 +45,8 @@ pub use render_map::{
     ScreenFrame, DEFAULT_CURSOR_KEY, SEED_OFFSET,
 };
 pub use render_state::{
-    paint_cursor, paint_cursor_in_viewport, render_frame, FocusRect, RenderStateCore,
-    SESSION_BADGE_FADE_SECS, SESSION_BADGE_HOLD_SECS,
+    paint_cursor, render_frame, FocusRect, RenderStateCore, SESSION_BADGE_FADE_SECS,
+    SESSION_BADGE_HOLD_SECS,
 };
 pub use session_badge::{
     paint_session_badge, sanitize_session_label, session_badge_extents, session_badge_layout,
@@ -393,6 +393,10 @@ pub enum OverlayCommand {
     ApplyMotion(serde_json::Value),
     /// Pin the overlay above a specific window (by platform window id).
     PinAbove(u64),
+    /// Drop the pin target. A move with no target window sends it, so the
+    /// overlay goes back to the top of the normal band instead of staying
+    /// under whatever covers the window the previous action pinned it to.
+    Unpin,
     /// Begin a best-effort semantic cursor cue.
     BeginAction {
         action: CursorAction,
@@ -408,6 +412,9 @@ pub enum OverlayCommand {
     },
     /// Set the sanitized public label shown beneath this cursor.
     SetSessionLabel(String),
+    /// Show or hide the session label text in this cursor's badge. The
+    /// label, the cursor and the delivery/target chips are unaffected.
+    SetSessionLabelVisible(bool),
     /// Keys of a combo the agent is pressing (such as `["cmd", "c"]`). The
     /// minimal badge shows it briefly; other badge modes ignore it.
     ShowKeyCombo(Vec<String>),

@@ -23,34 +23,22 @@ fn spawn_launch_command(cmd: &str, additional_arguments: &[String]) -> std::io::
     let prog = parts.next().unwrap_or(cmd);
     let mut rest: Vec<String> = parts.map(str::to_owned).collect();
     rest.extend(additional_arguments.iter().cloned());
-    spawn_launch_argv(prog, &rest, true)
-}
-
-pub(super) fn spawn_launch_argv(
-    prog: &str,
-    rest: &[String],
-    enable_accessibility: bool,
-) -> std::io::Result<u32> {
     let mut launch = std::process::Command::new(prog);
     launch
-        .args(rest)
+        .args(&rest)
         // The child must not inherit the driver's stdio: in private-worker mode
         // stdout is the JSON-RPC stream to the SDK, and a chatty app (Chromium's
         // zygote logs, GTK warnings) writing there corrupts a response and shuts
         // the worker down.
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if enable_accessibility {
+        .stderr(std::process::Stdio::null())
         // Enable accessibility for this child without toggling GNOME's global
         // ScreenReaderEnabled setting (which can launch Orca). Native
         // toolkits ignore these when they do not need them.
-        launch
-            .env("ACCESSIBILITY_ENABLED", "1")
-            .env("NO_AT_BRIDGE", "0");
-    }
-    if enable_accessibility
-        && chromium_family_program(prog)
+        .env("ACCESSIBILITY_ENABLED", "1")
+        .env("NO_AT_BRIDGE", "0");
+    if chromium_family_program(prog)
         && !rest
             .iter()
             .any(|arg| arg == "--force-renderer-accessibility")
@@ -297,7 +285,7 @@ impl Tool for LaunchAppTool {
         let additional_arguments: Vec<String> = args.str_array("additional_arguments");
         if args.get("cdp_debugging_port").is_some() {
             return ToolResult::error(
-                "cdp_debugging_port moved to browser_prepare so DevTools is never enabled on an unproven user profile",
+                cua_driver_core::launch_guard::CDP_DEBUGGING_PORT_LAUNCH_REFUSAL,
             );
         }
         if launch_path_opt
@@ -531,6 +519,32 @@ fn process_exited(pid: u32) -> bool {
     }
 }
 
+/// Whether `pid` descends from `ancestor`, as `soffice.bin` does from the
+/// `oosplash` launcher that stays alive while it draws the window.
+fn descends_from(pid: u32, ancestor: u32) -> bool {
+    let mut current = pid;
+    for _ in 0..32 {
+        let Some(parent) = std::fs::read_to_string(format!("/proc/{current}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                    .and_then(|ppid| ppid.parse::<u32>().ok())
+            })
+        else {
+            return false;
+        };
+        if parent == ancestor {
+            return true;
+        }
+        if parent <= 1 {
+            return false;
+        }
+        current = parent;
+    }
+    false
+}
+
 /// Case-insensitive identity match between a launch query
 /// (`nautilus`, `org.gnome.Nautilus`, `gnome-control-center`, a display
 /// name) and a window's WM_CLASS / app id.
@@ -547,22 +561,31 @@ fn window_matches_launch_key(window: &crate::x11::WindowInfo, query: &str) -> bo
         return false;
     }
     let query = query.to_ascii_lowercase();
-    let stem = query
+    let program = launch_program(&query);
+    let stem = program
         .rsplit('/')
         .next()
-        .unwrap_or(&query)
-        .trim_end_matches(".desktop")
-        .to_owned();
-    let last = stem.rsplit('.').next().unwrap_or(&stem).to_owned();
-    let class_last = class.rsplit('.').next().unwrap_or(&class).to_owned();
-    class == stem
-        || class_last == last
-        || class.contains(&last)
-        || last.contains(&class_last)
-        || stem
-            .split_whitespace()
-            .next()
-            .is_some_and(|word| class.contains(word))
+        .unwrap_or(program)
+        .trim_end_matches(".desktop");
+    let last = stem.rsplit('.').next().unwrap_or(stem);
+    let class_last = class.rsplit('.').next().unwrap_or(&class);
+    class == stem || class_last == last || class.contains(last) || last.contains(class_last)
+}
+
+/// The word of a command line that names the app: the program, past an
+/// `env NAME=value` prefix (snap's `Exec=` lines), or the app id of a
+/// `flatpak run` line.
+fn launch_program(command: &str) -> &str {
+    let mut words = command
+        .split_whitespace()
+        .skip_while(|word| *word == "env" || word.contains('='));
+    let program = words.next().unwrap_or_default();
+    if program.rsplit('/').next() == Some("flatpak") && words.next() == Some("run") {
+        if let Some(app_id) = words.find(|word| !word.starts_with('-')) {
+            return app_id;
+        }
+    }
+    program
 }
 
 /// How long a launch may take to show a window while the launcher process is
@@ -572,22 +595,30 @@ fn window_matches_launch_key(window: &crate::x11::WindowInfo, query: &str) -> bo
 const LAUNCH_STARTING_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 const LAUNCH_HANDOFF_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// Resolve the window(s) of a launch. Prefers the launcher's own window;
-/// otherwise adopts a newly mapped top-level whose WM_CLASS matches the
-/// launch, whoever owns it: a wrapper script that exec'd the real binary
-/// (`libreoffice` → `soffice.bin`), or the running D-Bus service GNOME apps
-/// hand their request to.
+/// Resolve the window(s) of a launch. Prefers the launcher's own window,
+/// then one of a process it forked; otherwise adopts a newly mapped top-level
+/// whose WM_CLASS matches the launch, whoever owns it: a wrapper script that
+/// exec'd the real binary (`libreoffice` → `soffice.bin`), or the running
+/// D-Bus service GNOME apps hand their request to.
 fn resolve_launched_windows(
     launcher_pid: u32,
     query: &str,
     before: &std::collections::HashSet<u64>,
 ) -> LaunchedWindows {
     let started = std::time::Instant::now();
+    let watch = (!crate::wayland::is_wayland())
+        .then(crate::x11::ClientListWatch::open)
+        .flatten();
     loop {
         let all = crate::wayland::list_windows_dispatch(None);
-        if let Some(launched) = settle_launch(&all, launcher_pid, query, before, |w| {
-            crate::x11::window_is_splash(w.xid)
-        }) {
+        if let Some(launched) = settle_launch(
+            &all,
+            launcher_pid,
+            query,
+            before,
+            |w| crate::x11::window_is_splash(w.xid),
+            |pid| descends_from(pid, launcher_pid),
+        ) {
             return launched;
         }
         let launcher_exited = process_exited(launcher_pid);
@@ -603,7 +634,12 @@ fn resolve_launched_windows(
                 handed_off: launcher_exited,
             };
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // the timeout catches a change that sends no X event, such as a launcher exit
+        let tick = std::time::Duration::from_millis(100);
+        match &watch {
+            Some(watch) => watch.wait(tick),
+            None => std::thread::sleep(tick),
+        }
     }
 }
 
@@ -613,6 +649,7 @@ fn settle_launch(
     query: &str,
     before: &std::collections::HashSet<u64>,
     is_splash: impl Fn(&crate::x11::WindowInfo) -> bool,
+    descends: impl Fn(u32) -> bool,
 ) -> Option<LaunchedWindows> {
     let own: Vec<_> = all
         .iter()
@@ -626,10 +663,27 @@ fn settle_launch(
             handed_off: false,
         });
     }
+    let new = |w: &&crate::x11::WindowInfo| !before.contains(&w.xid) && !is_splash(w);
+    if let Some(pid) = all
+        .iter()
+        .filter(new)
+        .find_map(|w| w.pid.filter(|&pid| descends(pid)))
+    {
+        return Some(LaunchedWindows {
+            pid: Some(pid),
+            windows: all
+                .iter()
+                .filter(new)
+                .filter(|w| w.pid == Some(pid))
+                .cloned()
+                .collect(),
+            handed_off: true,
+        });
+    }
     let fresh: Vec<_> = all
         .iter()
-        .filter(|w| !before.contains(&w.xid) && w.pid.is_some())
-        .filter(|w| window_matches_launch(w, query) && !is_splash(w))
+        .filter(new)
+        .filter(|w| w.pid.is_some() && window_matches_launch(w, query))
         .cloned()
         .collect();
     let pid = fresh.first()?.pid?;
@@ -689,7 +743,31 @@ mod launch_resolution_tests {
             &window("Gnome-control-center"),
             "Settings\u{0}Settings\u{0}gnome-control-center"
         ));
+        assert!(window_matches_launch(
+            &window("libreoffice-calc"),
+            "libreoffice --calc /tmp/x.ods"
+        ));
+        assert!(window_matches_launch(
+            &window("Evince"),
+            "evince /tmp/a.pdf"
+        ));
+        assert!(window_matches_launch(
+            &window("Gedit"),
+            "/usr/bin/gedit --new-window"
+        ));
+        assert!(window_matches_launch(
+            &window("firefox"),
+            "env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/firefox_firefox.desktop /snap/bin/firefox"
+        ));
+        assert!(window_matches_launch(
+            &window("gimp"),
+            "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=gimp-2.10 org.gimp.GIMP"
+        ));
         assert!(!window_matches_launch(&window("Gedit"), "nautilus"));
+        assert!(!window_matches_launch(
+            &window("Gedit"),
+            "evince /tmp/gedit"
+        ));
         assert!(!window_matches_launch(&window(""), "nautilus"));
     }
 
@@ -709,10 +787,19 @@ mod launch_resolution_tests {
         let is_splash = |w: &crate::x11::WindowInfo| w.xid == 10;
 
         let splash_only = std::slice::from_ref(&splash);
-        assert!(settle_launch(splash_only, 377, "libreoffice", &none, is_splash).is_none());
+        assert!(
+            settle_launch(splash_only, 377, "libreoffice", &none, is_splash, |_| false).is_none()
+        );
 
-        let launched =
-            settle_launch(&[splash, calc], 377, "libreoffice", &none, is_splash).unwrap();
+        let launched = settle_launch(
+            &[splash, calc],
+            377,
+            "libreoffice",
+            &none,
+            is_splash,
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(launched.pid, Some(398));
         assert_eq!(
             launched.windows.iter().map(|w| w.xid).collect::<Vec<_>>(),
@@ -720,8 +807,45 @@ mod launch_resolution_tests {
         );
 
         let gimp = owned(30, 377, "gimp");
-        let launched = settle_launch(&[gimp], 377, "gimp", &none, is_splash).unwrap();
+        let launched = settle_launch(&[gimp], 377, "gimp", &none, is_splash, |_| false).unwrap();
         assert_eq!((launched.pid, launched.handed_off), (Some(377), false));
+    }
+
+    #[test]
+    fn a_window_of_a_process_the_launcher_forked_is_the_launch() {
+        let splash = owned(10, 377, "libreoffice");
+        let calc = owned(20, 398, "libreoffice-calc");
+        let other = owned(30, 512, "localc");
+        let none = std::collections::HashSet::new();
+        let is_splash = |w: &crate::x11::WindowInfo| w.xid == 10;
+        let all = [other, splash, calc];
+
+        assert_eq!(
+            settle_launch(&all, 377, "localc", &none, is_splash, |_| false)
+                .unwrap()
+                .pid,
+            Some(512)
+        );
+        let launched =
+            settle_launch(&all, 377, "localc", &none, is_splash, |pid| pid == 398).unwrap();
+        assert_eq!((launched.pid, launched.handed_off), (Some(398), true));
+        assert_eq!(
+            launched.windows.iter().map(|w| w.xid).collect::<Vec<_>>(),
+            [20]
+        );
+    }
+
+    #[test]
+    fn a_child_process_descends_from_this_one_and_not_the_reverse() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        assert!(descends_from(child.id(), std::process::id()));
+        assert!(!descends_from(std::process::id(), child.id()));
+        assert!(!descends_from(u32::MAX - 1, std::process::id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

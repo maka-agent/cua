@@ -12,9 +12,7 @@
 //!   { tool, arguments, result_summary, result_error, timestamp,
 //!     t_ms_from_session_start, t_start_ms_from_session_start }
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,61 +23,6 @@ use serde_json::Value;
 
 use crate::cursor_sampler::CursorSampler;
 use crate::video::{self, VideoBackend, VideoMetadata};
-
-tokio::task_local! {
-    static NATIVE_INPUT_RECORDING: RefCell<Option<NativeInputRecording>>;
-}
-
-#[derive(Clone, Debug, serde::Serialize)]
-struct NativeInputRecording {
-    profile: &'static str,
-    original_input: Value,
-    replay: ReplayDisposition,
-}
-
-#[derive(Clone, Debug, serde::Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum ReplayDisposition {
-    Unavailable { code: &'static str },
-}
-
-pub(crate) const NATIVE_INPUT_REPLAY_ERROR: &str =
-    "native_input_requires_trusted_sdk: native input requires its original trusted SDK request";
-
-/// Retain a trusted native request without treating its generic arguments as replayable.
-///
-/// The descriptor is consumed by the first recording reservation in this
-/// invocation; nested ordinary calls do not inherit it. Callers must supply
-/// only the request's non-sensitive scalar and geometry fields, applying the
-/// ordinary recording redactions before calling this helper. Image bytes,
-/// credentials, and arbitrary application text must never enter the descriptor.
-/// This in-memory scope changes neither tool arguments nor input authority.
-#[doc(hidden)]
-pub async fn with_unreplayable_native_input<F: Future>(
-    profile: &'static str,
-    original_input: Value,
-    operation: F,
-) -> F::Output {
-    NATIVE_INPUT_RECORDING
-        .scope(
-            RefCell::new(Some(NativeInputRecording {
-                profile,
-                original_input,
-                replay: ReplayDisposition::Unavailable {
-                    code: "native_input_requires_trusted_sdk",
-                },
-            })),
-            operation,
-        )
-        .await
-}
-
-fn take_native_input_recording() -> Option<NativeInputRecording> {
-    NATIVE_INPUT_RECORDING
-        .try_with(|record| record.borrow_mut().take())
-        .ok()
-        .flatten()
-}
 
 // ── Platform screenshot callback ─────────────────────────────────────────────
 //
@@ -242,6 +185,10 @@ struct StateCapture {
     not_applicable: bool,
     /// Shared walk fields copied from the payload for the evidence manifest.
     walk: Option<serde_json::Map<String, Value>>,
+    /// Classification of each attempt that failed and was retried, in order,
+    /// so the evidence says a retry happened rather than hiding it. The
+    /// published attempt count is one more than its length.
+    retried_after: Vec<&'static str>,
 }
 
 impl StateCapture {
@@ -377,13 +324,69 @@ fn run_state_hook(
     }
 }
 
+/// Most walk attempts per phase. A single transient accessibility timeout (an
+/// application's main loop busy for a moment, for example a Chromium helper
+/// window while the screen is being recorded) must not cost the turn its
+/// evidence; a failure that persists across all attempts still does.
+pub const STATE_CAPTURE_MAX_ATTEMPTS: u32 = 3;
+
+/// Pause before retry number `n` (1-based): 150 ms, then 300 ms.
+const STATE_CAPTURE_RETRY_BACKOFF: Duration = Duration::from_millis(150);
+
+/// Budget for attempt `attempt` (0-based): doubles each retry, capped at the
+/// tool-wide maximum, so a retry gives a slow provider longer to answer.
+fn retry_budget(base: StateCaptureBudget, attempt: u32) -> StateCaptureBudget {
+    StateCaptureBudget {
+        timeout_ms: base
+            .timeout_ms
+            .saturating_mul(1u64 << attempt.min(8))
+            .min(crate::tool_schema::TIMEOUT_MS_MAX.max(base.timeout_ms)),
+    }
+}
+
+/// Run the state hook, retrying with bounded backoff and a longer budget when
+/// the walk comes back empty (`capture_failed`). A hung provider
+/// (`state_capture_timeout`) or a walk already in flight (`state_capture_busy`)
+/// is not retried: the first would only stack abandoned threads, the second
+/// is answered by the walk that is still running. Shared by every platform.
+fn capture_state_with_retry(
+    hook: &AxSnapshotFn,
+    window_id: Option<u64>,
+    pid: Option<i64>,
+    budget: StateCaptureBudget,
+    backoff: Duration,
+) -> StateCapture {
+    let mut retried_after = Vec::new();
+    for attempt in 0..STATE_CAPTURE_MAX_ATTEMPTS {
+        let mut capture =
+            run_state_hook(hook.clone(), window_id, pid, retry_budget(budget, attempt));
+        let retryable = capture.bytes.is_none() && capture.classification == Some("capture_failed");
+        if !retryable || attempt + 1 == STATE_CAPTURE_MAX_ATTEMPTS {
+            capture.retried_after = retried_after;
+            return capture;
+        }
+        tracing::warn!(
+            target: "recording",
+            "application-state capture attempt {} of {STATE_CAPTURE_MAX_ATTEMPTS} for pid {} \
+             returned no tree; retrying",
+            attempt + 1,
+            pid.unwrap_or(-1)
+        );
+        retried_after.push("capture_failed");
+        std::thread::sleep(backoff * (attempt + 1));
+    }
+    unreachable!("the loop returns on its last attempt")
+}
+
 fn capture_state(
     window_id: Option<u64>,
     pid: Option<i64>,
     budget: StateCaptureBudget,
 ) -> StateCapture {
     match AX_SNAPSHOT_FN.get() {
-        Some(hook) => run_state_hook(hook.clone(), window_id, pid, budget),
+        Some(hook) => {
+            capture_state_with_retry(hook, window_id, pid, budget, STATE_CAPTURE_RETRY_BACKOFF)
+        }
         None => StateCapture::default(),
     }
 }
@@ -436,10 +439,19 @@ struct TurnCapture {
     screenshot_classification: Option<&'static str>,
 }
 
+/// The one dispatch-click capture a turn may attempt. `Pending` means no
+/// eligible dispatch tried it, so the turn keeps its pre-action evidence;
+/// `Failed` never falls back to that evidence.
 #[derive(Default)]
-struct DispatchClickCapture {
-    image: Option<(Vec<u8>, f64, f64)>,
-    failure: Option<&'static str>,
+enum DispatchClickCapture {
+    #[default]
+    Pending,
+    Captured {
+        png: Vec<u8>,
+        x: f64,
+        y: f64,
+    },
+    Failed(&'static str),
 }
 
 struct DispatchClickScope {
@@ -466,16 +478,18 @@ pub fn capture_dispatch_click_target(
             return;
         }
         let mut retained = scope.capture.lock().unwrap();
-        if retained.image.is_some() || retained.failure.is_some() {
+        if !matches!(*retained, DispatchClickCapture::Pending) {
             return;
         }
-        match capture() {
+        // Callers are async tool handlers; the capture is a synchronous
+        // screenshot, so it must not hold the runtime worker.
+        *retained = match crate::blocking::run_blocking_section(capture) {
             Some((png, x, y)) if point_in_image(&png, x, y) => {
-                retained.image = Some((png, x, y));
+                DispatchClickCapture::Captured { png, x, y }
             }
-            Some(_) => retained.failure = Some("invalid_capture"),
-            None => retained.failure = Some("capture_failed"),
-        }
+            Some(_) => DispatchClickCapture::Failed("invalid_capture"),
+            None => DispatchClickCapture::Failed("capture_failed"),
+        };
     });
 }
 
@@ -513,7 +527,6 @@ pub struct PendingTurn {
     turn_dir: PathBuf,
     tool_name: String,
     args: Value,
-    native_input: Option<NativeInputRecording>,
     start_ms: u64,
     session_start_ms: u64,
     window_id: Option<u64>,
@@ -1039,9 +1052,6 @@ impl RecordingSession {
         capture_visual_state: bool,
         predicted_refusal: Option<&'static str>,
     ) -> Option<PendingTurn> {
-        // Consume even when recording is disabled or owned by another caller,
-        // so a nested call cannot claim the outer native request's provenance.
-        let native_input = take_native_input_recording();
         let (turn_dir, session_start_ms, generation, state_budget, redactions) = {
             let mut inner = self.inner.lock().unwrap();
             let (generation, state_budget) = (inner.generation, inner.state_budget);
@@ -1121,7 +1131,6 @@ impl RecordingSession {
             turn_dir,
             tool_name: tool_name.to_owned(),
             args,
-            native_input,
             start_ms,
             session_start_ms,
             window_id,
@@ -1346,6 +1355,19 @@ fn state_status(state: &StateCapture, expected: bool) -> Value {
         // A partial tree is still captured evidence; say where it stopped.
         object.extend(walk.clone());
     }
+    if !state.retried_after.is_empty() {
+        if let Some(object) = status.as_object_mut() {
+            // Honest evidence: this state needed more than one walk.
+            object.insert(
+                "attempts".into(),
+                serde_json::json!(state.retried_after.len() + 1),
+            );
+            object.insert(
+                "retried_after".into(),
+                serde_json::json!(state.retried_after),
+            );
+        }
+    }
     status
 }
 
@@ -1392,18 +1414,18 @@ fn write_evidence_manifest(
             })
         },
     });
-    manifest["click"]["source_image"] = serde_json::json!(if supplemental.image.is_some()
-        || supplemental.failure.is_some()
-    {
-        "click_source.png"
-    } else {
-        "before.png"
-    });
-    if supplemental.image.is_some() || supplemental.failure.is_some() {
-        manifest["click_source"] =
-            capture_status(supplemental.image.is_some(), true, supplemental.failure);
-        if supplemental.image.is_some() {
-            manifest["click_source"]["source_image"] = serde_json::json!("click_source.png");
+    match supplemental {
+        DispatchClickCapture::Pending => {
+            manifest["click"]["source_image"] = serde_json::json!("before.png");
+        }
+        DispatchClickCapture::Captured { .. } => {
+            manifest["click"]["source_image"] = serde_json::json!("click_source.png");
+            manifest["click_source"] =
+                serde_json::json!({"status": "captured", "source_image": "click_source.png"});
+        }
+        DispatchClickCapture::Failed(reason) => {
+            manifest["click"]["source_image"] = serde_json::json!("click_source.png");
+            manifest["click_source"] = capture_status(false, true, Some(*reason));
         }
     }
     write_json_atomic(&turn_dir.join("evidence.json"), &manifest)
@@ -1510,7 +1532,6 @@ fn write_turn_with_after(
         turn_dir,
         tool_name,
         args,
-        native_input,
         start_ms,
         session_start_ms,
         window_id: _,
@@ -1529,21 +1550,12 @@ fn write_turn_with_after(
     let supplemental = dispatch_click
         .map(|scope| std::mem::take(&mut *scope.capture.lock().unwrap()))
         .unwrap_or_default();
-    let click_source = supplemental
-        .image
-        .as_ref()
-        .map(|(png, _, _)| png.as_slice());
-    let click_point = supplemental
-        .image
-        .as_ref()
-        .map(|(_, x, y)| (*x, *y))
-        .or_else(|| {
-            supplemental
-                .failure
-                .is_none()
-                .then_some(click_point)
-                .flatten()
-        });
+    let (click_source, click_point) = match &supplemental {
+        DispatchClickCapture::Pending => (None, click_point),
+        DispatchClickCapture::Captured { png, x, y } => (Some(png.as_slice()), Some((*x, *y))),
+        DispatchClickCapture::Failed(_) => (None, None),
+    };
+    let capture_attempted = !matches!(supplemental, DispatchClickCapture::Pending);
     let marker_source = click_source.or(before.screenshot.as_deref());
     // Offscreen accessibility bounds can be sentinel coordinates. Only a
     // point inside a readable pre-action image can ground a spatial marker.
@@ -1581,37 +1593,19 @@ fn write_turn_with_after(
     {
         before.state = StateCapture::unavailable(STATE_SKIPPED_PREDICTION_MISSED);
     }
-    // Native input's private diagnostic omits chord/text/handle/action bytes.
-    // Its provider can echo those bytes in an error, so persist only status;
-    // keep the actual ToolResult and typed action truth outside this copy.
-    let result_summary = if matches!(
-        tool_name.as_str(),
-        "native_desktop_input" | "native_paste_text"
-    ) {
-        if result_is_error {
-            "native call failed"
-        } else {
-            "native call succeeded"
-        }
-    } else {
-        result_text
-    };
     let mut payload = serde_json::json!({
         "tool": tool_name,
         "arguments": args,
-        "result_summary": result_summary,
+        "result_summary": result_text,
         "result_error": result_is_error,
         "timestamp": iso8601_utc_from_unix_ms(now),
         "t_ms_from_session_start": now.saturating_sub(session_start_ms),
         "t_start_ms_from_session_start": start_ms.saturating_sub(session_start_ms),
     });
-    if let Some(native_input) = native_input {
-        payload["native_input"] = serde_json::to_value(native_input)?;
-    }
     if let Some((cx, cy)) = click_point {
         payload["click_point"] = serde_json::json!({"x": cx, "y": cy});
     }
-    if click_source.is_some() || supplemental.failure.is_some() {
+    if capture_attempted {
         payload["click_point_image"] = serde_json::json!("click_source.png");
     }
     if let Some(action_record) = action_record {
@@ -1625,8 +1619,8 @@ fn write_turn_with_after(
     if arguments_redacted {
         payload["redacted"] = Value::Bool(true);
     }
-    let semantic_without_point =
-        supplemental.failure.is_none() && semantic_action_without_point(&payload);
+    let semantic_without_point = !matches!(supplemental, DispatchClickCapture::Failed(_))
+        && semantic_action_without_point(&payload);
     let click_expected = click_family
         && !refused_before_target_resolution
         && !refused_before_dispatch
@@ -1794,369 +1788,6 @@ fn validate_video_metadata(meta: VideoMetadata) -> anyhow::Result<VideoMetadata>
 mod tests {
     use super::*;
 
-    struct NativeRecordingProbe {
-        def: crate::tool::ToolDef,
-        received: Arc<Mutex<Option<Value>>>,
-        echo: String,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::tool::Tool for NativeRecordingProbe {
-        fn def(&self) -> &crate::tool::ToolDef {
-            &self.def
-        }
-
-        async fn invoke(&self, args: Value) -> crate::protocol::ToolResult {
-            self.received.lock().unwrap().replace(args);
-            // This recorder fixture has no actuator. Deliberately echo the
-            // caller bytes so the real writer must suppress that third path.
-            crate::protocol::ToolResult::error(self.echo.clone())
-        }
-    }
-
-    #[tokio::test]
-    async fn native_recording_masks_both_input_channels_and_result_echo_without_mutating_dispatch()
-    {
-        use crate::authorization::PermissionMode;
-        use crate::session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling};
-
-        let forbidden = [
-            "fixture-private-action",
-            "fixture-private-key",
-            "fixture-private-handle",
-            "fixture-private-text",
-        ];
-        let echo = format!("fixture refuses {}", forbidden.join(" | "));
-        let cases = [
-            (
-                "native_desktop_input",
-                serde_json::json!({
-                    "operation":"secondary_action","scope":"window","pid":1,"window_id":2,
-                    "delivery_mode":"background","action":forbidden[0]
-                }),
-                serde_json::json!({"operation":"secondary_action","action":"[redacted]","has_element":true}),
-            ),
-            (
-                "native_desktop_input",
-                serde_json::json!({
-                    "operation":"press_key","scope":"desktop","key":forbidden[1],"duration_ms":33
-                }),
-                serde_json::json!({"operation":"press_key","duration_ms":33}),
-            ),
-            (
-                "native_desktop_input",
-                serde_json::json!({
-                    "operation":"drag_end","scope":"desktop","handle":forbidden[2]
-                }),
-                serde_json::json!({"operation":"drag_end"}),
-            ),
-            (
-                "native_paste_text",
-                serde_json::json!({
-                    "operation":"type_text","scope":"desktop","text":forbidden[3]
-                }),
-                serde_json::json!({"operation":"type_text","text":"[redacted]","clipboard":"temporary_utf8"}),
-            ),
-            (
-                "native_desktop_input",
-                serde_json::json!({
-                    "operation":"move","scope":"desktop","point":[1,2],"key":null,"action":null,"handle":null
-                }),
-                serde_json::json!({"operation":"move","point":[1,2],"has_key":false}),
-            ),
-            (
-                "native_desktop_input",
-                serde_json::json!({
-                    "operation":"move","scope":"desktop","point":[1,2]
-                }),
-                serde_json::json!({"operation":"move","point":[1,2],"has_key":false}),
-            ),
-        ];
-        for (name, args, descriptor) in cases {
-            let directory = tempfile::tempdir().unwrap();
-            let mut registry = crate::tool::ToolRegistry::new();
-            // Configure only this fixture-owned recorder. start() would also
-            // start the cursor sampler, which this test deliberately avoids.
-            {
-                let mut inner = registry.recording.inner.lock().unwrap();
-                inner.recorder = Recorder::Live(live_at(directory.path()));
-            }
-            let received = Arc::new(Mutex::new(None));
-            registry.register(Box::new(NativeRecordingProbe {
-                def: crate::tool::ToolDef {
-                    name: name.into(),
-                    description: "test-only recorder echo probe".into(),
-                    input_schema: serde_json::json!({"type":"object"}),
-                    read_only: false,
-                    destructive: true,
-                    idempotent: false,
-                    open_world: false,
-                },
-                received: received.clone(),
-                echo: echo.clone(),
-            }));
-            let ceiling = SessionModeCeiling::for_trusted_sessions(
-                [PermissionMode::Standard],
-                false,
-                Duration::from_secs(60),
-                Duration::from_secs(30),
-            )
-            .unwrap();
-            let context = SessionAuthorizationRegistry::with_ceiling(ceiling)
-                .compatibility_context(PermissionMode::Standard, None)
-                .unwrap();
-            let original = args.clone();
-            let actual = with_unreplayable_native_input(
-                "linux_native_desktop_input",
-                descriptor.clone(),
-                registry.invoke_with_context(name, args.clone(), context),
-            )
-            .await;
-            assert_eq!(actual.is_error, Some(true));
-            assert_eq!(
-                serde_json::to_value(&actual).unwrap()["content"][0]["text"],
-                echo,
-                "the actual provider error must retain its original bytes"
-            );
-            assert_eq!(
-                args, original,
-                "recording must not mutate the caller's object"
-            );
-            let received = received
-                .lock()
-                .unwrap()
-                .clone()
-                .expect("the explicit fixture reached dispatch");
-            assert_eq!(
-                strip_internal_keys(&received).as_ref(),
-                &original,
-                "the actual invocation retains canonical argument bytes"
-            );
-            let path = directory.path().join("turn-00001/action.json");
-            let bytes = std::fs::read(&path).unwrap();
-            let action: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(action["result_summary"], "native call failed");
-            assert_eq!(action["result_error"], true);
-            assert_eq!(action["native_input"]["original_input"], descriptor);
-            assert_eq!(action["native_input"]["replay"]["status"], "unavailable");
-            for field in ["action", "key", "handle"] {
-                if name == "native_desktop_input" {
-                    let expected = original.get(field).map(|value| {
-                        if value.is_null() {
-                            Value::Null
-                        } else {
-                            Value::String("[redacted]".into())
-                        }
-                    });
-                    assert_eq!(action["arguments"].get(field), expected.as_ref());
-                }
-            }
-            if name == "native_paste_text" {
-                assert_eq!(action["arguments"]["text"], "[redacted]");
-            }
-            assert_eq!(action["arguments"]["operation"], original["operation"]);
-            let serialized = String::from_utf8(bytes).unwrap();
-            for secret in forbidden {
-                assert!(!serialized.contains(secret), "recording leaked {secret}");
-            }
-            assert!(take_native_input_recording().is_none());
-        }
-    }
-
-    #[test]
-    fn native_writer_keeps_status_and_leaves_generic_result_summaries_unchanged() {
-        for name in ["native_desktop_input", "native_paste_text", "type_text"] {
-            for failed in [false, true] {
-                let directory = tempfile::tempdir().unwrap();
-                let pending = PendingTurn {
-                    generation: 0,
-                    turn_dir: directory.path().to_owned(),
-                    tool_name: name.into(),
-                    args: serde_json::json!({}),
-                    native_input: None,
-                    start_ms: 0,
-                    session_start_ms: 0,
-                    window_id: None,
-                    pid: None,
-                    click_point: None,
-                    capture_visual_state: false,
-                    state_budget: None,
-                    predicted_refusal: None,
-                    before: TurnCapture::privacy_suppressed(),
-                    dispatch_click: None,
-                    redactions: Redactions::default(),
-                };
-                write_turn(pending, "fixture-private-result-echo", None, failed).unwrap();
-                let action: Value = serde_json::from_slice(
-                    &std::fs::read(directory.path().join("action.json")).unwrap(),
-                )
-                .unwrap();
-                assert_eq!(action["result_error"], failed);
-                let expected = match (name, failed) {
-                    ("type_text", _) => "fixture-private-result-echo",
-                    (_, true) => "native call failed",
-                    (_, false) => "native call succeeded",
-                };
-                assert_eq!(action["result_summary"], expected);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn native_input_keeps_requested_counts_without_enabling_private_capture() {
-        use crate::action_record::{
-            ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
-        };
-
-        for (count, effect, completed, is_error) in [
-            (0, ActionEffect::Unverifiable, Some(0), false),
-            (4, ActionEffect::Unverifiable, Some(4), false),
-            (4, ActionEffect::Partial, Some(2), true),
-            (4, ActionEffect::Refused, None, true),
-        ] {
-            let directory = tempfile::tempdir().unwrap();
-            let session = RecordingSession::new();
-            {
-                let mut inner = session.inner.lock().unwrap();
-                inner.recorder = Recorder::Live(live_at(directory.path()));
-            }
-            let original_input = serde_json::json!({
-                "pid": 1, "window_id": 2, "point": [37, 41],
-                "button": "left", "count": count,
-            });
-            let mut record = ActionExecutionRecord::builder(
-                effect,
-                ActionTransport::LinuxXSendEvent,
-                RequestedDelivery::Background,
-            );
-            if let Some(completed) = completed {
-                record = record
-                    .actual_delivery(ActualDelivery::Background)
-                    .delivered_count(completed);
-            }
-            let record = record.build().unwrap();
-            with_unreplayable_native_input(
-                "linux_native_window_input",
-                original_input.clone(),
-                async {
-                    tokio::task::yield_now().await;
-                    let pending = session
-                        .begin_private_turn(
-                            "click",
-                            &serde_json::json!({
-                                "pid": 1, "window_id": 2, "x": 37, "y": 41,
-                                "count": count, "_session_id": "private-lifecycle",
-                            }),
-                            0,
-                            RecordingCaller::default(),
-                        )
-                        .unwrap();
-                    assert!(take_native_input_recording().is_none());
-                    session.finish_turn_with_outcome(
-                        pending,
-                        "native outcome",
-                        Some(&record),
-                        is_error,
-                    );
-                },
-            )
-            .await;
-
-            let turn = directory.path().join("turn-00001");
-            let action: Value =
-                serde_json::from_slice(&std::fs::read(turn.join("action.json")).unwrap()).unwrap();
-            assert_eq!(action["arguments"]["count"], count);
-            assert!(action["arguments"].get("_session_id").is_none());
-            assert_eq!(action["result_error"], is_error);
-            assert_eq!(action["action_truth"], record.debug_json());
-            assert_eq!(
-                action["native_input"],
-                serde_json::json!({
-                    "profile": "linux_native_window_input", "original_input": original_input,
-                    "replay": {
-                        "status": "unavailable", "code": "native_input_requires_trusted_sdk",
-                    },
-                }),
-            );
-            for name in [
-                "before.png",
-                "after.png",
-                "screenshot.png",
-                "click.png",
-                "before_state.json",
-                "after_state.json",
-                "app_state.json",
-            ] {
-                assert!(!turn.join(name).exists(), "{name}");
-            }
-            let evidence: Value =
-                serde_json::from_slice(&std::fs::read(turn.join("evidence.json")).unwrap())
-                    .unwrap();
-            assert_eq!(
-                evidence["before"]["screenshot"]["classification"],
-                "privacy_suppressed"
-            );
-            assert_eq!(
-                evidence["after"]["screenshot"]["classification"],
-                "privacy_suppressed"
-            );
-            assert!(take_native_input_recording().is_none());
-        }
-    }
-
-    #[tokio::test]
-    async fn native_input_is_single_use_and_scoped_to_the_recording_caller() {
-        let directory = tempfile::tempdir().unwrap();
-        let session = RecordingSession::new();
-        {
-            let mut inner = session.inner.lock().unwrap();
-            inner.recorder = Recorder::Live(Live {
-                owner: Some("owner".into()),
-                ..live_at(directory.path())
-            });
-        }
-        with_unreplayable_native_input(
-            "linux_native_window_input",
-            serde_json::json!({"count": 4}),
-            async {
-                assert!(session
-                    .begin_private_turn(
-                        "click",
-                        &serde_json::json!({}),
-                        0,
-                        RecordingCaller::default()
-                    )
-                    .is_none());
-                assert!(take_native_input_recording().is_none());
-            },
-        )
-        .await;
-        assert!(take_native_input_recording().is_none());
-        assert!(!directory.path().join("turn-00001").exists());
-
-        let (first, second) = tokio::join!(
-            with_unreplayable_native_input(
-                "linux_native_window_input",
-                serde_json::json!({"count": 0}),
-                async {
-                    tokio::task::yield_now().await;
-                    take_native_input_recording().unwrap().original_input
-                }
-            ),
-            with_unreplayable_native_input(
-                "macos_native_move",
-                serde_json::json!({"point": [1, 2]}),
-                async {
-                    tokio::task::yield_now().await;
-                    take_native_input_recording().unwrap().original_input
-                }
-            ),
-        );
-        assert_eq!(first, serde_json::json!({"count": 0}));
-        assert_eq!(second, serde_json::json!({"point": [1, 2]}));
-        assert!(take_native_input_recording().is_none());
-    }
-
     fn live_at(dir: &Path) -> Live {
         Live {
             owner: None,
@@ -2251,7 +1882,6 @@ mod tests {
             turn_dir: root.to_path_buf(),
             tool_name: "click".into(),
             args: serde_json::json!({"pid": 901, "window_id": 902, "element_token": "s00000001:3"}),
-            native_input: None,
             start_ms: 0,
             session_start_ms: 0,
             window_id: Some(902),
@@ -2324,17 +1954,16 @@ mod tests {
         ));
         drop(cancelled);
         capture_dispatch_click_target(902, 901, forbidden);
-        assert_eq!(
-            pending
+        assert!(matches!(
+            *pending
                 .dispatch_click
                 .as_ref()
                 .unwrap()
                 .capture
                 .lock()
-                .unwrap()
-                .failure,
-            Some("capture_failed")
-        );
+                .unwrap(),
+            DispatchClickCapture::Failed("capture_failed")
+        ));
     }
 
     #[tokio::test]
@@ -2357,7 +1986,9 @@ mod tests {
             .await;
             let scope = pending.dispatch_click.unwrap();
             let retained = scope.capture.lock().unwrap();
-            let (png, x, y) = retained.image.as_ref().unwrap();
+            let DispatchClickCapture::Captured { png, x, y } = &*retained else {
+                panic!("expected a captured image");
+            };
             assert_eq!(
                 *png,
                 crate::image_utils::encode_rgba_to_png(&[byte; 16], 2, 2).unwrap()
@@ -2469,6 +2100,86 @@ mod tests {
             }
         }
         assert!(!point_in_image(b"invalid PNG", 0.0, 0.0));
+    }
+
+    /// Pins each dispatch-click outcome to its exact files and evidence: an
+    /// unattempted capture keeps the pre-action point and image, a failed one
+    /// never falls back to them.
+    #[tokio::test]
+    async fn dispatch_click_outcomes_write_exact_evidence() {
+        setup_test_marker();
+        let source = crate::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap();
+        type Outcome = Option<Option<(Vec<u8>, f64, f64)>>;
+        let cases: [(&str, Outcome); 5] = [
+            ("unattempted", None),
+            ("captured", Some(Some((source.clone(), 1.0, 0.5)))),
+            ("missing", Some(None)),
+            ("invalid_png", Some(Some((b"not a png".to_vec(), 0.0, 0.0)))),
+            ("out_of_bounds", Some(Some((source.clone(), 2.0, 0.0)))),
+        ];
+        for (name, outcome) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let mut pending = dispatch_pending(root.path());
+            pending.click_point = Some((1.0, 1.0));
+            scope_dispatch_click_capture(Some(&pending), async {
+                if let Some(outcome) = outcome {
+                    capture_dispatch_click_target(902, 901, || outcome);
+                    capture_dispatch_click_target(902, 901, || panic!("{name}: second attempt"));
+                }
+            })
+            .await;
+            // This test only checks click evidence. Another test may already have set
+            // the process-wide capture hooks, so pass an empty after capture.
+            write_turn_with_after(pending, TurnCapture::default(), "clicked", None, false).unwrap();
+            let read = |file: &str| -> Value {
+                serde_json::from_slice(&std::fs::read(root.path().join(file)).unwrap()).unwrap()
+            };
+            let (action, evidence) = (read("action.json"), read("evidence.json"));
+            let mut files: Vec<String> = std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            files.sort();
+            let observed = serde_json::json!({
+                "click_point": action.get("click_point"),
+                "click_point_image": action.get("click_point_image"),
+                "click": evidence["click"],
+                "click_source": evidence.get("click_source"),
+                "files": files,
+            });
+            let unavailable = |classification: &str| {
+                serde_json::json!({
+                    "click_point": null,
+                    "click_point_image": "click_source.png",
+                    "click": {
+                        "status": "unavailable",
+                        "classification": "capture_failed",
+                        "source_image": "click_source.png",
+                    },
+                    "click_source": {"status": "unavailable", "classification": classification},
+                    "files": ["action.json", "evidence.json"],
+                })
+            };
+            let expected = match name {
+                "unattempted" => serde_json::json!({
+                    "click_point": {"x": 1.0, "y": 1.0},
+                    "click_point_image": null,
+                    "click": {"status": "captured", "source_image": "before.png"},
+                    "click_source": null,
+                    "files": ["action.json", "click.png", "evidence.json"],
+                }),
+                "captured" => serde_json::json!({
+                    "click_point": {"x": 1.0, "y": 0.5},
+                    "click_point_image": "click_source.png",
+                    "click": {"status": "captured", "source_image": "click_source.png"},
+                    "click_source": {"status": "captured", "source_image": "click_source.png"},
+                    "files": ["action.json", "click.png", "click_source.png", "evidence.json"],
+                }),
+                "missing" => unavailable("capture_failed"),
+                _ => unavailable("invalid_capture"),
+            };
+            assert_eq!(observed, expected, "{name}");
+        }
     }
 
     #[test]
@@ -2637,7 +2348,6 @@ mod tests {
                 turn_dir: root.path().to_path_buf(),
                 tool_name: "click".into(),
                 args: serde_json::json!({"pid":1,"element_token": "s00000001:3"}),
-                native_input: None,
                 start_ms: 0,
                 session_start_ms: 0,
                 window_id: None,
@@ -2706,7 +2416,6 @@ mod tests {
                         turn_dir: root.path().to_path_buf(),
                         tool_name: "click".into(),
                         args,
-                        native_input: None,
                         start_ms: 0,
                         session_start_ms: 0,
                         window_id: None,
@@ -3145,6 +2854,208 @@ mod tests {
     }
 
     #[test]
+    fn state_capture_retries_a_transient_empty_walk_and_records_it() {
+        const PID: i64 = 990_201;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counting = calls.clone();
+        // First walk: get_children timed out, nothing came back. Second: ok.
+        let flaky: AxSnapshotFn = Arc::new(move |_, _, budget| {
+            if counting.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert_eq!(budget.timeout_ms, 100);
+                None
+            } else {
+                assert_eq!(budget.timeout_ms, 200, "the retry gets a longer budget");
+                Some(br#"{"timeout_ms":200}"#.to_vec())
+            }
+        });
+        let capture = capture_state_with_retry(
+            &flaky,
+            None,
+            Some(PID),
+            StateCaptureBudget { timeout_ms: 100 },
+            Duration::from_millis(1),
+        );
+        assert!(capture.bytes.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let status = state_status(&capture, true);
+        assert_eq!(status["status"], "captured");
+        assert_eq!(status["attempts"], 2);
+        assert_eq!(
+            status["retried_after"],
+            serde_json::json!(["capture_failed"])
+        );
+    }
+
+    #[test]
+    fn state_capture_gives_up_after_bounded_attempts() {
+        const PID: i64 = 990_202;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counting = calls.clone();
+        let dead: AxSnapshotFn = Arc::new(move |_, _, _| {
+            counting.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        let capture = capture_state_with_retry(
+            &dead,
+            None,
+            Some(PID),
+            StateCaptureBudget { timeout_ms: 100 },
+            Duration::from_millis(1),
+        );
+        assert!(capture.bytes.is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            STATE_CAPTURE_MAX_ATTEMPTS as usize
+        );
+        let status = state_status(&capture, true);
+        assert_eq!(status["status"], "unavailable");
+        assert_eq!(status["classification"], "capture_failed");
+        assert_eq!(status["attempts"], STATE_CAPTURE_MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn state_capture_does_not_retry_a_first_try_success() {
+        let ok: AxSnapshotFn = Arc::new(|_, _, _| Some(b"{}".to_vec()));
+        let capture = capture_state_with_retry(
+            &ok,
+            None,
+            Some(990_203),
+            StateCaptureBudget::default(),
+            Duration::from_millis(1),
+        );
+        let status = state_status(&capture, true);
+        assert!(status.get("attempts").is_none());
+    }
+
+    /// Every way a phase's capture can end publishes the same `attempts` and
+    /// `retried_after` pair: both absent without a retry, otherwise one reason
+    /// per retry in order and one more attempt than reasons.
+    #[test]
+    fn state_capture_retry_evidence_matches_the_retry_history() {
+        #[derive(Clone, Copy)]
+        enum Walk {
+            Tree,
+            Empty,
+            Hang,
+            /// Empty, and another walk for the pid starts before the retry.
+            EmptyThenBusy(i64),
+        }
+        fn run(pid: i64, walks: &'static [Walk]) -> (Value, usize) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counting = calls.clone();
+            let hook: AxSnapshotFn = Arc::new(move |_, _, _| {
+                match walks[counting.fetch_add(1, Ordering::SeqCst)] {
+                    Walk::Tree => Some(b"{}".to_vec()),
+                    Walk::Empty => None,
+                    Walk::Hang => {
+                        std::thread::sleep(Duration::from_millis(1_500));
+                        None
+                    }
+                    Walk::EmptyThenBusy(pid) => {
+                        // Claim the pid once this walk's slot is released.
+                        std::thread::spawn(move || loop {
+                            let mut workers = state_capture_workers();
+                            if let std::collections::hash_map::Entry::Vacant(slot) =
+                                workers.entry(pid)
+                            {
+                                slot.insert(Worker::Running);
+                                return;
+                            }
+                            drop(workers);
+                            std::thread::sleep(Duration::from_millis(1));
+                        });
+                        None
+                    }
+                }
+            });
+            let capture = capture_state_with_retry(
+                &hook,
+                None,
+                Some(pid),
+                StateCaptureBudget { timeout_ms: 100 },
+                Duration::from_millis(200),
+            );
+            (state_status(&capture, true), calls.load(Ordering::SeqCst))
+        }
+        let captured = serde_json::json!({"status": "captured"});
+        let unavailable = |classification: &str| serde_json::json!({"status": "unavailable", "classification": classification});
+        let retried = |mut status: Value, reasons: &[&str]| {
+            let object = status.as_object_mut().unwrap();
+            object.insert("attempts".into(), serde_json::json!(reasons.len() + 1));
+            object.insert("retried_after".into(), serde_json::json!(reasons));
+            status
+        };
+
+        // No walk ran: a deliberate skip, or no hook installed.
+        assert_eq!(
+            state_status(&StateCapture::skipped(STATE_SKIPPED_DISABLED), true),
+            serde_json::json!({"status": "not_applicable", "classification": STATE_SKIPPED_DISABLED})
+        );
+        assert_eq!(
+            state_status(&StateCapture::default(), true),
+            unavailable("capture_failed")
+        );
+
+        const PID: i64 = 990_301;
+        state_capture_workers().insert(PID, Worker::Running);
+        let immediate_busy = run(PID, &[]);
+        state_capture_workers().remove(&PID);
+        assert_eq!(immediate_busy, (unavailable("state_capture_busy"), 0));
+
+        for (pid, walks, expected) in [
+            (PID + 1, &[Walk::Tree][..], (captured.clone(), 1)),
+            (
+                PID + 2,
+                &[Walk::Empty, Walk::Tree],
+                (retried(captured.clone(), &["capture_failed"]), 2),
+            ),
+            (
+                PID + 3,
+                &[Walk::Empty, Walk::Empty, Walk::Tree],
+                (
+                    retried(captured.clone(), &["capture_failed", "capture_failed"]),
+                    3,
+                ),
+            ),
+            (
+                PID + 5,
+                &[Walk::Empty, Walk::Empty, Walk::Empty],
+                (
+                    retried(
+                        unavailable("capture_failed"),
+                        &["capture_failed", "capture_failed"],
+                    ),
+                    3,
+                ),
+            ),
+            (
+                PID + 6,
+                &[Walk::Hang],
+                (unavailable("state_capture_timeout"), 1),
+            ),
+            (
+                PID + 7,
+                &[Walk::Empty, Walk::Hang],
+                (
+                    retried(unavailable("state_capture_timeout"), &["capture_failed"]),
+                    2,
+                ),
+            ),
+            (
+                PID + 8,
+                &[Walk::EmptyThenBusy(PID + 8)],
+                (
+                    retried(unavailable("state_capture_busy"), &["capture_failed"]),
+                    1,
+                ),
+            ),
+        ] {
+            assert_eq!(run(pid, walks), expected, "pid {pid}");
+        }
+        state_capture_workers().remove(&(PID + 8));
+    }
+
+    #[test]
     fn state_hook_admits_one_running_walk_per_pid() {
         const PID: i64 = 990_101;
         let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
@@ -3202,7 +3113,6 @@ mod tests {
             turn_dir: root.to_path_buf(),
             tool_name: "click".into(),
             args: serde_json::json!({"pid": 1, "window_id": 2, "x": 0, "y": 0}),
-            native_input: None,
             start_ms: 0,
             session_start_ms: 0,
             window_id: Some(2),
@@ -3344,7 +3254,6 @@ mod tests {
             turn_dir: turn_dir.clone(),
             tool_name: "set_value".into(),
             args: serde_json::json!({"pid": 1, "value": "pa\"ss\\word"}),
-            native_input: None,
             start_ms: 0,
             session_start_ms: 0,
             window_id: None,

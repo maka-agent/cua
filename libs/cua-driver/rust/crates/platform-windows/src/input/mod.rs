@@ -16,14 +16,14 @@ pub mod delivery;
 pub mod inject;
 pub mod keyboard;
 pub mod mouse;
-pub(crate) mod owned;
 
 pub(crate) use inject::{force_foreground_assisted, force_foreground_attached};
 pub use inject::{
-    ensure_target_visible_at_point, inject_click_screen, point_in_window_bounds, point_on_virtual_desktop, window_is_iconic,
+    inject_click_screen, point_in_window_bounds, point_on_virtual_desktop, window_is_iconic,
     ForegroundLockGuard, NoActivateGuard,
 };
 pub use keyboard::{
+    exe_path_routes_as_xaml, has_xaml_descendant_window, is_packaged_exe_path, is_xaml_host_class,
     is_xaml_host_hwnd, post_char, post_key, post_type_text, post_type_text_with_delay,
     send_key_synthesized, send_key_synthesized_after_focus, send_text_synthesized,
     send_text_synthesized_after_focus, send_text_synthesized_paced_after_focus,
@@ -162,3 +162,5 @@ pub fn post_message_blocked_by_uipi(hwnd: u64) -> Option<String> {
         None
     }
 }
+
+pub use inject::ensure_target_visible_at_point;

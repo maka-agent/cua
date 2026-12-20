@@ -55,11 +55,10 @@ impl Tool for BringToFrontTool {
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
-                let windows = crate::input::owned::spawn_blocking(move || {
-                    crate::win32::list_windows(Some(pid))
-                })
-                .await
-                .unwrap_or_default();
+                let windows =
+                    tokio::task::spawn_blocking(move || crate::win32::list_windows(Some(pid)))
+                        .await
+                        .unwrap_or_default();
                 match windows.first() {
                     Some(w) => w.hwnd,
                     None => {
@@ -75,8 +74,8 @@ impl Tool for BringToFrontTool {
         // trick mirrors `send_key_synthesized` (input/keyboard.rs:313-345)
         // and is validated by `flash-repro/16-edge-launch-fg.ps1` for the
         // Edge launch focus-steal recovery case.
-        let outcome = crate::input::owned::spawn_blocking(
-            move || -> Result<(u64, u64, bool, bool), String> {
+        let outcome =
+            tokio::task::spawn_blocking(move || -> Result<(u64, u64, bool, bool), String> {
                 use windows::Win32::Foundation::HWND;
                 use windows::Win32::Graphics::Dwm::DwmFlush;
                 use windows::Win32::UI::WindowsAndMessaging::{
@@ -86,7 +85,7 @@ impl Tool for BringToFrontTool {
                 };
 
                 let target = HWND(hwnd as *mut _);
-                if !unsafe { IsWindow(target) }.as_bool() {
+                if !unsafe { IsWindow(Some(target)) }.as_bool() {
                     return Err(format!("hwnd 0x{hwnd:x} is not a valid window"));
                 }
 
@@ -121,7 +120,7 @@ impl Tool for BringToFrontTool {
                 let raised = unsafe {
                     let a = SetWindowPos(
                         target,
-                        HWND_TOPMOST,
+                        Some(HWND_TOPMOST),
                         0,
                         0,
                         0,
@@ -131,7 +130,7 @@ impl Tool for BringToFrontTool {
                     .is_ok();
                     let b = SetWindowPos(
                         target,
-                        HWND_NOTOPMOST,
+                        Some(HWND_NOTOPMOST),
                         0,
                         0,
                         0,
@@ -155,9 +154,8 @@ impl Tool for BringToFrontTool {
                     let _ = unsafe { DwmFlush() };
                 }
                 Ok((prev_fg_addr, now_fg.0 as u64, raised, was_minimized))
-            },
-        )
-        .await;
+            })
+            .await;
 
         match outcome {
             Ok(Ok((prev, now, raised, restored))) => {

@@ -57,7 +57,7 @@ impl Tool for SetValueTool {
             Some(Value::Number(number)) => number.to_string(),
             _ => {
                 return ToolResult::error("set_value: 'value' must be a string or a number.")
-                    .with_structured(json!({ "code": "invalid_arguments" }));
+                    .with_structured(json!({ "code": "invalid_arguments" }))
             }
         };
         let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
@@ -79,7 +79,7 @@ impl Tool for SetValueTool {
             _ => {
                 return ToolResult::error(
                     "set_value requires element_token to address the target element.",
-                );
+                )
             }
         };
         let idx = token.index;
@@ -100,22 +100,28 @@ impl Tool for SetValueTool {
         // 1. Focus-free accessibility write on the exact snapshot object.
         let target = token.clone();
         let ax = spawn_blocking_bounded("set_value", foreground_budget(0), move || {
-            crate::atspi::set_value_token(pid, &target, &value_for_task)
+            crate::atspi::write_token_value(pid, &target, &value_for_task)
         })
         .await;
         let ax_error = match ax {
-            Ok(Ok(())) => {
+            Ok(Ok(option)) => {
                 let target = token.clone();
                 let readback =
                     tokio::task::spawn_blocking(move || crate::atspi::read_value_token(&target))
                         .await
                         .ok()
                         .flatten();
-                return set_value_result(idx, &value, "ax", readback, None);
+                return set_value_result(
+                    idx,
+                    option.as_deref().unwrap_or(&value),
+                    "ax",
+                    readback,
+                    None,
+                );
             }
             Ok(Err(error)) if crate::atspi::native::is_no_value_route(&error) => error,
             Ok(Err(error)) if crate::atspi::native::is_no_such_option(&error) => {
-                return no_such_option_result(idx, &error);
+                return no_such_option_result(idx, &error)
             }
             Ok(Err(error)) if error.is::<OptionPickSent>() => {
                 let readback = read_back(token).await;
@@ -123,7 +129,7 @@ impl Tool for SetValueTool {
             }
             Ok(Err(error)) => {
                 return stale_observed_element("set_value", idx, &error)
-                    .unwrap_or_else(|| input_error_result(error));
+                    .unwrap_or_else(|| input_error_result(error))
             }
             Err(error) => return ToolResult::error(format!("Task error: {error}")),
         };

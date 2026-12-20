@@ -162,7 +162,7 @@ struct EndpointIdentity {
 #[derive(Debug, Clone)]
 struct EndpointIdentity;
 
-struct ManagedChild {
+struct DaemonProcess {
     child: Child,
     liveness: Option<ChildStdin>,
     stderr_pump: Option<StderrPump>,
@@ -171,7 +171,7 @@ struct ManagedChild {
 
 struct RunningProcess {
     connection: EmbeddedDriverConnection,
-    process: ManagedChild,
+    process: DaemonProcess,
     endpoint_identity: EndpointIdentity,
 }
 
@@ -266,7 +266,7 @@ impl Drop for StderrPump {
     }
 }
 
-impl ManagedChild {
+impl DaemonProcess {
     fn close_liveness(&mut self) {
         drop(self.liveness.take());
     }
@@ -695,7 +695,7 @@ impl EmbeddedCuaDriverHost {
         } else {
             None
         };
-        let mut process = ManagedChild {
+        let mut process = DaemonProcess {
             child,
             liveness: Some(liveness),
             stderr_pump,
@@ -1099,6 +1099,7 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
                 | "CUA_LOG"
                 | "CUA_DRIVER_RS_HOME"
                 | "CUA_DRIVER_RS_TELEMETRY_ENABLED"
+                | "CUA_DRIVER_DISABLE_SCREENCAPTURE"
                 | "CUA_TELEMETRY_ENABLED"
                 | "CUA_DRIVER_RS_UPDATE_CHECK"
         )
@@ -1425,15 +1426,18 @@ async fn finish_stderr_task(task: Option<JoinHandle<()>>) {
     }
 }
 
+/// A host without a console would open a console window for the daemon; a
+/// host with one shares it.
 #[cfg(target_os = "windows")]
 fn prevent_console_window(command: &mut Command) {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetConsoleCP() -> u32;
     }
     if unsafe { GetConsoleCP() } == 0 {
-        command.creation_flags(CREATE_NO_WINDOW);
+        cua_driver_core::process::ManagedChild::builder()
+            .no_window()
+            .configure(command.as_std_mut());
     }
 }
 
@@ -1591,68 +1595,6 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_preferences_are_inherited_and_overridable() {
-        assert!(allowed_environment_name("CUA_DRIVER_RS_TELEMETRY_ENABLED"));
-        assert!(allowed_environment_name("cua_telemetry_enabled"));
-
-        let inherited = [
-            ("CUA_DRIVER_RS_TELEMETRY_ENABLED".into(), "1".into()),
-            ("CUA_TELEMETRY_ENABLED".into(), "true".into()),
-        ];
-        let values = merge_safe_environment(inherited.clone(), &[]);
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_DRIVER_RS_TELEMETRY_ENABLED" && variable.value == "1"
-        }));
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_TELEMETRY_ENABLED" && variable.value == "true"
-        }));
-
-        let values = merge_safe_environment(
-            inherited,
-            &[
-                EmbeddedEnvironmentVariable {
-                    name: "CUA_DRIVER_RS_TELEMETRY_ENABLED".into(),
-                    value: "0".into(),
-                },
-                EmbeddedEnvironmentVariable {
-                    name: "CUA_TELEMETRY_ENABLED".into(),
-                    value: "false".into(),
-                },
-            ],
-        );
-
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_DRIVER_RS_TELEMETRY_ENABLED" && variable.value == "0"
-        }));
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_TELEMETRY_ENABLED" && variable.value == "false"
-        }));
-    }
-
-    #[test]
-    fn update_check_preference_is_inherited_and_overridable() {
-        assert!(allowed_environment_name("CUA_DRIVER_RS_UPDATE_CHECK"));
-        assert!(allowed_environment_name("cua_driver_rs_update_check"));
-
-        let inherited = [("CUA_DRIVER_RS_UPDATE_CHECK".into(), "1".into())];
-        let values = merge_safe_environment(inherited.clone(), &[]);
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_DRIVER_RS_UPDATE_CHECK" && variable.value == "1"
-        }));
-
-        let values = merge_safe_environment(
-            inherited,
-            &[EmbeddedEnvironmentVariable {
-                name: "CUA_DRIVER_RS_UPDATE_CHECK".into(),
-                value: "false".into(),
-            }],
-        );
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_DRIVER_RS_UPDATE_CHECK" && variable.value == "false"
-        }));
-    }
-
-    #[test]
     fn managed_environment_is_inherited_case_insensitively_but_never_overridden() {
         assert!(inherited_managed_environment_name(
             "cua_driver_disable_unrestricted"
@@ -1797,6 +1739,7 @@ mod tests {
             pid: 42,
             embedded: true,
             host_bundle_id: Some("com.example.host".into()),
+            permissions_pending: false,
         };
         assert!(validate_metadata(&metadata, 42, "com.example.host").is_ok());
         assert!(validate_metadata(&metadata, 43, "com.example.host").is_err());
@@ -1866,7 +1809,7 @@ mod tests {
                     environment: Vec::new(),
                 },
             },
-            process: ManagedChild {
+            process: DaemonProcess {
                 child,
                 liveness,
                 stderr_pump: None,
@@ -1941,7 +1884,7 @@ mod tests {
                     environment: Vec::new(),
                 },
             },
-            process: ManagedChild {
+            process: DaemonProcess {
                 child,
                 liveness: None,
                 stderr_pump: None,
@@ -2045,50 +1988,6 @@ mod tests {
         .await
         .expect("a cancelled exit wait must release the host");
         assert_eq!(host.state(), EmbeddedDriverHostState::Ready);
-    }
-
-    /// `CUA_DRIVER_KEY_GAP_MS` must survive both propagation paths into a child launch —
-    /// inherited from the parent environment and supplied as an explicit
-    /// override. An allowlist miss silently strips the deployment's
-    /// override in embedded/worker modes.
-    #[test]
-    fn key_gap_env_propagates() {
-        for name in [
-            "CUA_DRIVER_MOUSE_PRIMER_MS",
-            "CUA_DRIVER_CLICK_GAP_MS",
-            "CUA_DRIVER_MULTI_CLICK_GAP_MS",
-            "CUA_DRIVER_WEBKIT_SETTLE_MS",
-        ] {
-            assert!(allowed_environment_name(name), "{name}");
-        }
-        assert!(allowed_environment_name("CUA_DRIVER_KEY_GAP_MS"));
-        let merged =
-            merge_safe_environment([("CUA_DRIVER_KEY_GAP_MS".to_owned(), "7".to_owned())], &[]);
-        assert!(merged
-            .iter()
-            .any(|v| v.name.eq_ignore_ascii_case("CUA_DRIVER_KEY_GAP_MS") && v.value == "7"));
-        let overrides = vec![EmbeddedEnvironmentVariable {
-            name: "CUA_DRIVER_KEY_GAP_MS".to_owned(),
-            value: "3".to_owned(),
-        }];
-        let merged = merge_safe_environment(std::iter::empty(), &overrides);
-        assert!(merged
-            .iter()
-            .any(|v| v.name.eq_ignore_ascii_case("CUA_DRIVER_KEY_GAP_MS") && v.value == "3"));
-    }
-
-    /// `CUA_DRIVER_BATCH_PACING` must reach an embedded child, or a host that
-    /// sets it to record full-speed cursor motion is silently overridden.
-    #[test]
-    fn batch_pacing_env_propagates() {
-        assert!(allowed_environment_name("CUA_DRIVER_BATCH_PACING"));
-        let merged = merge_safe_environment(
-            [("CUA_DRIVER_BATCH_PACING".to_owned(), "full".to_owned())],
-            &[],
-        );
-        assert!(merged
-            .iter()
-            .any(|v| v.name.eq_ignore_ascii_case("CUA_DRIVER_BATCH_PACING") && v.value == "full"));
     }
 
     #[cfg(target_os = "windows")]

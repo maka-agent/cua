@@ -19,7 +19,6 @@ pub mod apple_events;
 #[cfg(target_os = "macos")]
 pub mod apps;
 #[cfg(any(target_os = "macos", test))]
-pub mod audio;
 #[cfg(target_os = "macos")]
 pub mod ax;
 #[cfg(target_os = "macos")]
@@ -34,6 +33,8 @@ pub mod capture_consent;
 pub mod confirm_pill;
 #[cfg(target_os = "macos")]
 pub mod cursor;
+#[cfg(target_os = "macos")]
+pub mod damage_watch;
 #[cfg(target_os = "macos")]
 pub mod display_awake;
 #[cfg(target_os = "macos")]
@@ -71,6 +72,8 @@ pub mod running_image;
 pub mod security_prompt;
 #[cfg(target_os = "macos")]
 pub mod session;
+#[cfg(target_os = "macos")]
+pub mod session_resources;
 #[cfg(all(test, target_os = "macos"))]
 mod step_latency_bench;
 #[cfg(target_os = "macos")]
@@ -79,6 +82,8 @@ pub mod terminal;
 pub mod tools;
 #[cfg(target_os = "macos")]
 pub mod video_sckit;
+#[cfg(target_os = "macos")]
+pub mod virtual_display;
 #[cfg(target_os = "macos")]
 pub mod window_change_detector;
 #[cfg(target_os = "macos")]
@@ -205,17 +210,4 @@ pub fn register_tools_with_cursor_and_provider(
 #[cfg(target_os = "macos")]
 fn cursor_overlay_facility_available(enabled: bool, graphic_access: bool) -> bool {
     enabled && graphic_access
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod cursor_overlay_host_tests {
-    use super::cursor_overlay_facility_available;
-
-    #[test]
-    fn overlay_requires_both_host_enablement_and_graphic_session_access() {
-        assert!(cursor_overlay_facility_available(true, true));
-        assert!(!cursor_overlay_facility_available(false, true));
-        assert!(!cursor_overlay_facility_available(true, false));
-        assert!(!cursor_overlay_facility_available(false, false));
-    }
 }

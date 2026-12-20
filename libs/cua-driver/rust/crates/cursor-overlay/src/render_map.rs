@@ -294,6 +294,13 @@ impl<S: RenderEntry, P> RenderMap<S, P> {
             .unwrap_or_default()
     }
 
+    /// Whether `key`'s cursor (or the `"default"` cursor) may show its
+    /// session label text.
+    pub fn show_session_label(&self, key: &str) -> bool {
+        self.cursor_or_default(key)
+            .is_none_or(|cursor| cursor.core().show_session_label)
+    }
+
     /// The theme and visual state `key`'s cursor (or the `"default"`
     /// cursor) is painting.
     pub fn theme_state(&self, key: &str) -> Option<CursorThemeState> {
@@ -370,20 +377,10 @@ impl<S: RenderEntry, P> RenderMap<S, P> {
 
     /// Advance every cursor; returns the keys whose planned path just ended.
     pub fn tick_all(&mut self, dt: f64) -> Vec<CursorKey> {
-        self.tick_frame(dt, &HashSet::new())
-    }
-
-    /// Advance existing motion by elapsed wall time. Moves received this frame
-    /// start at zero so they cannot consume time before their command.
-    pub fn tick_frame(&mut self, elapsed: f64, new_moves: &HashSet<CursorKey>) -> Vec<CursorKey> {
         update_peer_presence(self.cursors.values_mut().map(S::core_mut));
         let mut arrived = Vec::new();
         for (key, cursor) in self.cursors.iter_mut() {
-            if cursor.tick(if new_moves.contains(key) {
-                0.0
-            } else {
-                elapsed
-            }) {
+            if cursor.tick(dt) {
                 arrived.push(key.clone());
             }
         }
@@ -583,6 +580,35 @@ mod tests {
     }
 
     #[test]
+    fn session_label_visibility_is_per_session_and_ends_with_it() {
+        let mut map = map();
+        let hide = |key: &str| {
+            OverlayMsg::Cmd(KeyedOverlayCommand {
+                key: key.to_owned(),
+                cmd: OverlayCommand::SetSessionLabelVisible(false),
+            })
+        };
+        map.apply_msg(hide("sessA"));
+        map.apply_msg(move_msg("sessB", 10.0, 10.0));
+        assert!(!map.show_session_label("sessA"));
+        assert!(
+            map.show_session_label("sessB"),
+            "another session keeps its label"
+        );
+        assert!(map.show_session_label("sessC"), "the default shows it");
+
+        map.apply_msg(OverlayMsg::Remove("sessA".to_owned()));
+        map.apply_msg(hide("sessA"));
+        assert!(map.show_session_label("sessA"), "an ended session drops it");
+        map.apply_msg(OverlayMsg::Revive("sessA".to_owned()));
+        map.apply_msg(move_msg("sessA", 30.0, 30.0));
+        assert!(
+            map.show_session_label("sessA"),
+            "a recreated session shows it"
+        );
+    }
+
+    #[test]
     fn default_and_empty_keys_are_guarded() {
         let mut map = map();
         for msg in [
@@ -610,29 +636,6 @@ mod tests {
         assert!(!map.cursor_or_default("sessA").unwrap().visible);
         map.cursor_mut("sessA");
         assert!(map.cursor_or_default("sessA").unwrap().visible);
-    }
-
-    #[test]
-    fn negative_display_position_is_not_an_uninitialized_cursor() {
-        let mut map = Map::new(CursorConfig::default(), ());
-        let frame = Some(ScreenFrame::new(-1470.0, -800.0, 1280.0, 800.0));
-        assert!(map.seed_start_if_unplaced("negative", -200.0, -200.0, frame));
-        let core = map.cursors.get_mut("negative").unwrap();
-        core.apply_command_base(
-            OverlayCommand::SnapTo {
-                x: -200.0,
-                y: -200.0,
-                heading_radians: None,
-            },
-            true,
-            true,
-        );
-        assert!(core.is_revealed());
-        let mut pixels = tiny_skia::Pixmap::new(256, 256).unwrap();
-        crate::paint_cursor(&mut pixels, core, -320.0, -320.0, None, 1.0);
-        assert!(pixels.pixels().iter().any(|pixel| pixel.alpha() > 0));
-        assert!(!map.seed_start_if_unplaced("negative", -600.0, -500.0, frame));
-        assert_eq!(map.cursors["negative"].pos, (-200.0, -200.0));
     }
 
     #[test]

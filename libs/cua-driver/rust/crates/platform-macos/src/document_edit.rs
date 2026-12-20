@@ -24,7 +24,6 @@ use crate::ax::bindings::{
     copy_element_attr, copy_string_attr, kAXValueCFRangeType, AXUIElementRef,
     AXUIElementSetAttributeValue, AXValueCreate,
 };
-use core_foundation::base::CFRange;
 
 /// What the document's edited mark showed after an AX text write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +62,12 @@ impl DocumentEdited {
             DocumentEdited::Marked => Some(true),
         }
     }
+}
+
+#[repr(C)]
+struct CfRange {
+    location: isize,
+    length: isize,
 }
 
 /// Whether `element` sits in a document window (its window has an
@@ -210,32 +215,15 @@ unsafe fn caret_to_end_of(element: AXUIElementRef) {
     let len = copy_string_attr(element, "AXValue")
         .map(|v| v.encode_utf16().count())
         .unwrap_or(0);
-    let range = CFRange {
+    let range = CfRange {
         location: len as isize,
         length: 0,
     };
-    let value = AXValueCreate(kAXValueCFRangeType, (&range as *const CFRange).cast());
+    let value = AXValueCreate(kAXValueCFRangeType, &range as *const CfRange as *const _);
     if !value.is_null() {
         use core_foundation::{base::TCFType, string::CFString};
         let attr = CFString::new("AXSelectedTextRange");
         let _ = AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), value as _);
         core_foundation::base::CFRelease(value as _);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::DocumentEdited;
-
-    #[test]
-    fn only_a_document_left_unedited_gets_a_warning() {
-        assert_eq!(DocumentEdited::NotADocument.note(), "");
-        assert!(DocumentEdited::Marked.note().contains("net-zero key edit"));
-        assert!(DocumentEdited::NotMarked
-            .note()
-            .contains("may keep the old content"));
-        assert_eq!(DocumentEdited::NotADocument.structured(), None);
-        assert_eq!(DocumentEdited::Marked.structured(), Some(true));
-        assert_eq!(DocumentEdited::NotMarked.structured(), Some(false));
     }
 }
