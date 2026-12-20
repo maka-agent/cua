@@ -507,7 +507,7 @@ fn resolve_owning_window<E>(
     window_id: impl Fn(&E) -> Option<u32>,
 ) -> Option<AxWindowId> {
     let own = window_id(&start);
-    let started_as_sheet = matches!(role(&start).as_deref(), Some("AXSheet"));
+    let mut started_as_sheet = false;
     let mut current = start;
     let mut root = None;
     // A Go-to-Folder field belongs to the Open panel between it and the
@@ -516,7 +516,9 @@ fn resolve_owning_window<E>(
     for depth in 0..=max_nesting.min(MAX_SHEET_NESTING) {
         match role(&current).as_deref() {
             Some("AXSheet") => {
-                if depth > 0 {
+                if depth == 0 {
+                    started_as_sheet = true;
+                } else {
                     enclosing_sheets[depth - 1] = window_id(&current).unwrap_or_default();
                 }
             }

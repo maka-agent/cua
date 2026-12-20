@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use cursor_overlay::{
     CursorConfig, CursorKey, KeyedOverlayCommand, MotionConfig, MsgOutcome, OverlayCommand,
-    OverlayMsg, RenderEntry, RenderStateCore, ScreenFrame, SurfaceGeometry, ZOrderEnforcer,
+    OverlayMsg, RenderEntry, RenderStateCore, ScreenFrame, SurfaceGeometry,
 };
 
 // ── Arrival-signal channels (one waiter slot per cursor key) ──────────────
@@ -101,10 +101,29 @@ struct CursorArrival {
     tx: tokio::sync::oneshot::Sender<ArrivalOutcome>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FrameZOrder {
+    PinAbove {
+        windows: Vec<usize>,
+        target_wid: u64,
+        raise_front: bool,
+        request: Option<u64>,
+    },
+    OrderFront {
+        windows: Vec<usize>,
+        request: Option<u64>,
+    },
+    OrderOut {
+        windows: Vec<usize>,
+    },
+}
+
 struct PendingFrame {
     layers: Vec<LayerContents>,
     arrivals: Vec<CursorArrival>,
     painted_keys: HashMap<CursorKey, u64>,
+    z_order: Option<FrameZOrder>,
+    pin_rejected: bool,
     generation: u64,
 }
 
@@ -1492,15 +1511,17 @@ fn render_loop(
         // change pixels. A final frame is emitted as animations/fades finish so
         // the layer is left in the completed/cleared state before blocking.
         // The windows' visibility follows the composed pixels.
-        let mut has_pixels = painted;
-        if had_msg
+        let should_paint = had_msg
             || refit
             || hover_changed
             || frame_tick_needed
             || next_frame_tick_needed
-            || !ready_arrivals.is_empty()
-        {
-            let (tiles, arrival_positions) = {
+            || !ready_arrivals.is_empty();
+        let mut has_pixels = painted;
+        let mut layers: Vec<LayerContents> = Vec::new();
+        let mut painted_keys: HashMap<CursorKey, u64> = HashMap::new();
+        if should_paint {
+            let (tiles, arrival_hotspots) = {
                 let guard = RENDER.lock().unwrap();
                 let Some(map) = guard.as_ref() else {
                     break;
@@ -1516,17 +1537,26 @@ fn render_loop(
                         )
                     })
                     .collect();
-                let arrival_positions: Vec<(CursorKey, u64, (f64, f64))> = ready_arrivals
+                let arrival_hotspots: Vec<(CursorKey, u64, (f64, f64))> = ready_arrivals
                     .iter()
                     .filter_map(|arrival| {
                         let rs = map.cursors.get(&arrival.key)?;
-                        cursor_is_externally_visible(rs)
-                            .then_some((arrival.key.clone(), arrival.move_seq, rs.core.pos))
+                        cursor_is_externally_visible(rs).then(|| {
+                            (
+                                arrival.key.clone(),
+                                arrival.move_seq,
+                                cursor_overlay::pointer_for_anchor(
+                                    rs.core.pos.0,
+                                    rs.core.pos.1,
+                                    rs.core.heading,
+                                ),
+                            )
+                        })
                     })
                     .collect();
-                (tiles, arrival_positions)
+                (tiles, arrival_hotspots)
             };
-            let mut layers = Vec::with_capacity(tiles.len());
+            layers.reserve(tiles.len());
             let mut painted_frames: Vec<ScreenFrame> = Vec::new();
             for (layer_ptr, geom, tile) in tiles {
                 let (image, frame, scale) = match tile {
@@ -1548,26 +1578,26 @@ fn render_loop(
             }
             has_pixels = !painted_frames.is_empty();
             painted = has_pixels;
-            let mut painted_keys = HashMap::new();
-            for (key, seq, pos) in arrival_positions {
-                if painted_frames.iter().any(|frame| contains(*frame, pos)) {
+            for (key, seq, hotspot) in arrival_hotspots {
+                if painted_frames
+                    .iter()
+                    .any(|frame| contains(*frame, hotspot))
+                {
                     painted_keys.insert(key, seq);
                 }
             }
-            dispatch_pending_frame(PendingFrame {
-                layers,
-                arrivals: ready_arrivals,
-                painted_keys,
-                generation: frame_generation,
-            });
         }
 
         let ordered_in = order_state() != ORDERED_OUT;
+        let mut z_order: Option<FrameZOrder> = None;
+        let mut pin_rejected = false;
         if (ordered_in || may_be_ordered_in) && !has_pixels {
             OVERLAY_ORDER.store(ORDERED_OUT, Ordering::Release);
             may_be_ordered_in = false;
             frame_generation = frame_generation.wrapping_add(1);
-            dispatch_visibility(win_ptrs(&surfaces), false, None);
+            z_order = Some(FrameZOrder::OrderOut {
+                windows: win_ptrs(&surfaces),
+            });
         }
         // A pinned show waits until its target is in the window stack, and is
         // retried on every wake until AppKit confirms it.
@@ -1608,10 +1638,9 @@ fn render_loop(
         }
 
         // Repin: immediately on target change, then defensive every ~1 s while
-        // the render loop is active. When quiescent, z-order is left unchanged
-        // until the next command wakes the loop. The pin is tracked on hidden
-        // frames too: a cursor can take its target before it moves onto a
-        // display, and ordering the windows in follows it.
+        // the render loop is active. Z-order is bundled with the frame so the
+        // main queue applies window ordering before flushing layers and
+        // acknowledging arrivals.
         let pin_changed = pinned_wid != last_pinned;
         last_pinned = pinned_wid;
         if show_pending || (has_pixels && (frame_tick_needed || had_msg || refit)) {
@@ -1624,24 +1653,57 @@ fn render_loop(
                 requested,
                 repin_frames,
             ) {
-                MacZOrderEnforcer {
-                    win_ptrs: win_ptrs(&surfaces),
-                    request,
+                match pinned_wid {
+                    Some(target_wid) => {
+                        let windows = stack_without_overlays();
+                        if !target_in_stack(target_wid, &windows) {
+                            settle_show(request, false);
+                            pin_rejected = true;
+                        } else {
+                            let raise_front = target_is_frontmost_visible_window(
+                                target_wid,
+                                crate::apps::frontmost_pid(),
+                                &windows,
+                            );
+                            z_order = Some(FrameZOrder::PinAbove {
+                                windows: win_ptrs(&surfaces),
+                                target_wid,
+                                raise_front,
+                                request,
+                            });
+                            may_be_ordered_in = true;
+                        }
+                    }
+                    None => {
+                        z_order = Some(FrameZOrder::OrderFront {
+                            windows: win_ptrs(&surfaces),
+                            request,
+                        });
+                        may_be_ordered_in = true;
+                    }
                 }
-                .reassert(pinned_wid);
-                may_be_ordered_in = true;
                 repin_frames = 0;
             } else if raise_unpinned || show_pending {
-                // A direct move_cursor has no target window to pin against.
-                // Raise the normal-level, click-through overlay without
-                // activating the driver so a later foreground application
-                // cannot cover a standalone session cursor.
-                dispatch_visibility(win_ptrs(&surfaces), true, request);
+                z_order = Some(FrameZOrder::OrderFront {
+                    windows: win_ptrs(&surfaces),
+                    request,
+                });
                 may_be_ordered_in = true;
                 repin_frames = 0;
             } else if repin_frames >= 60 {
                 repin_frames = 0;
             }
+        }
+
+        if should_paint || z_order.is_some() {
+            dispatch_pending_frame(PendingFrame {
+                layers,
+                arrivals: ready_arrivals,
+                painted_keys,
+                z_order,
+                pin_rejected,
+                generation: frame_generation,
+            });
         }
 
         frame_tick_needed = next_frame_tick_needed;
@@ -1688,20 +1750,54 @@ fn release_layer_images(layers: Vec<LayerContents>) {
     }
 }
 
+/// True when the cursor's arrival hotspot (tip) lies on `frame`.
+#[cfg(test)]
+fn cursor_hotspot_on_frame(rs: &RenderState, frame: ScreenFrame) -> bool {
+    let (tip_x, tip_y) =
+        cursor_overlay::pointer_for_anchor(rs.core.pos.0, rs.core.pos.1, rs.core.heading);
+    contains(frame, (tip_x, tip_y))
+}
+
+fn resolve_arrival_outcome(
+    z_order_ok: bool,
+    pin_rejected: bool,
+    painted_match: bool,
+) -> ArrivalOutcome {
+    if z_order_ok && !pin_rejected && painted_match {
+        ArrivalOutcome::Presented
+    } else {
+        ArrivalOutcome::NotPresented
+    }
+}
+
 /// Coalesce queued frames that carry no live arrival waiters on the same
-/// topology generation, freeing superseded CGImages immediately. Frames with
-/// live arrival waiters remain distinct until presented on the main queue.
+/// topology generation, freeing superseded CGImages immediately and preserving
+/// any pending z-order update. Frames with live arrival waiters remain distinct
+/// until presented on the main queue.
 fn enqueue_pending_frame(queue: &Mutex<PendingFrameQueue>, mut next: PendingFrame) -> bool {
     next.arrivals.retain(|arrival| !arrival.tx.is_closed());
     let mut guard = queue.lock().unwrap();
+    let mut carried_z_order: Option<FrameZOrder> = None;
     let mut compacted = VecDeque::with_capacity(guard.frames.len() + 1);
+    let can_replace_layers = !next.layers.is_empty();
     for mut frame in guard.frames.drain(..) {
         frame.arrivals.retain(|arrival| !arrival.tx.is_closed());
-        if frame.arrivals.is_empty() && frame.generation == next.generation {
+        if can_replace_layers && frame.arrivals.is_empty() && frame.generation == next.generation {
             release_layer_images(frame.layers);
+            if frame.z_order.is_some() {
+                carried_z_order = frame.z_order;
+            }
         } else {
+            if let Some(z_order) = carried_z_order.take() {
+                if frame.z_order.is_none() {
+                    frame.z_order = Some(z_order);
+                }
+            }
             compacted.push_back(frame);
         }
+    }
+    if next.z_order.is_none() {
+        next.z_order = carried_z_order;
     }
     compacted.push_back(next);
     guard.frames = compacted;
@@ -1717,6 +1813,58 @@ fn pop_pending_frame(queue: &Mutex<PendingFrameQueue>) -> Option<PendingFrame> {
     let mut guard = queue.lock().unwrap();
     guard.scheduled_callbacks = guard.scheduled_callbacks.saturating_sub(1);
     guard.frames.pop_front()
+}
+
+/// Apply window ordering on the AppKit main queue immediately before layer
+/// contents are flushed so a frame can never overtake its own pin or confirm
+/// arrival for a rejected pin. Returns whether the overlay windows are ordered
+/// in and visible after this step.
+unsafe fn apply_frame_z_order(z_order: Option<FrameZOrder>) -> bool {
+    use objc2::runtime::AnyObject;
+
+    match z_order {
+        Some(FrameZOrder::PinAbove {
+            windows,
+            target_wid,
+            raise_front,
+            request,
+        }) => {
+            let target_live = u32::try_from(target_wid)
+                .ok()
+                .and_then(crate::windows::describe_window)
+                .is_some_and(|window| window.layer == 0 && window.is_on_screen);
+            if !target_live {
+                settle_show(request, false);
+                return false;
+            }
+            for win_ptr in windows {
+                let win = win_ptr as *mut AnyObject;
+                // NSWindowAbove = 1; relativeTo: takes NSInteger (i64 on 64-bit)
+                let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target_wid as i64];
+                if raise_front {
+                    let _: () = objc2::msg_send![win, orderFrontRegardless];
+                }
+            }
+            settle_show(request, true);
+            true
+        }
+        Some(FrameZOrder::OrderFront { windows, request }) => {
+            for win_ptr in windows {
+                let win = win_ptr as *mut AnyObject;
+                let _: () = objc2::msg_send![win, orderFrontRegardless];
+            }
+            settle_show(request, true);
+            true
+        }
+        Some(FrameZOrder::OrderOut { windows }) => {
+            for win_ptr in windows {
+                let win = win_ptr as *mut AnyObject;
+                let _: () = objc2::msg_send![win, orderOut: std::ptr::null::<AnyObject>()];
+            }
+            false
+        }
+        None => order_state() == ORDERED_IN,
+    }
 }
 
 /// Enqueue one composed frame for all displays and schedule a main-queue commit.
@@ -1743,35 +1891,36 @@ fn dispatch_pending_frame(frame: PendingFrame) {
         let Some(frame) = pop_pending_frame(pending_frames()) else {
             return;
         };
-        let _: () = msg_send![class!(CATransaction), begin];
-        let _: () = msg_send![class!(CATransaction), setDisableActions: true];
-        for contents in &frame.layers {
-            let layer = contents.layer_ptr as *mut AnyObject;
-            if contents.image != 0 {
-                let [x, top, w, h] = contents.frame;
-                let root: *mut AnyObject = msg_send![layer, superlayer];
-                let flipped: bool = msg_send![root, isGeometryFlipped];
-                let bounds: NSRect = msg_send![root, bounds];
-                let y = if flipped {
-                    top
-                } else {
-                    bounds.size.height - top - h
-                };
-                let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
-                let _: () = msg_send![layer, setContentsScale: contents.scale];
-                let _: () = msg_send![layer, setFrame: rect];
+        let z_order_ok = apply_frame_z_order(frame.z_order);
+        if !frame.layers.is_empty() {
+            let _: () = msg_send![class!(CATransaction), begin];
+            let _: () = msg_send![class!(CATransaction), setDisableActions: true];
+            for contents in &frame.layers {
+                let layer = contents.layer_ptr as *mut AnyObject;
+                if contents.image != 0 {
+                    let [x, top, w, h] = contents.frame;
+                    let root: *mut AnyObject = msg_send![layer, superlayer];
+                    let flipped: bool = msg_send![root, isGeometryFlipped];
+                    let bounds: NSRect = msg_send![root, bounds];
+                    let y = if flipped {
+                        top
+                    } else {
+                        bounds.size.height - top - h
+                    };
+                    let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+                    let _: () = msg_send![layer, setContentsScale: contents.scale];
+                    let _: () = msg_send![layer, setFrame: rect];
+                }
+                let cg_id = contents.image as *mut AnyObject;
+                let _: () = msg_send![layer, setContents: cg_id];
             }
-            let cg_id = contents.image as *mut AnyObject;
-            let _: () = msg_send![layer, setContents: cg_id];
+            let _: () = msg_send![class!(CATransaction), commit];
+            let _: () = msg_send![class!(CATransaction), flush];
+            release_layer_images(frame.layers);
         }
-        let _: () = msg_send![class!(CATransaction), commit];
-        release_layer_images(frame.layers);
         for arrival in frame.arrivals {
-            let outcome = if frame.painted_keys.get(&arrival.key) == Some(&arrival.move_seq) {
-                ArrivalOutcome::Presented
-            } else {
-                ArrivalOutcome::NotPresented
-            };
+            let painted_match = frame.painted_keys.get(&arrival.key) == Some(&arrival.move_seq);
+            let outcome = resolve_arrival_outcome(z_order_ok, frame.pin_rejected, painted_match);
             let _ = arrival.tx.send(outcome);
         }
     }
@@ -1782,54 +1931,6 @@ fn dispatch_pending_frame(frame: PendingFrame) {
     }
 }
 
-/// Change overlay visibility without activating the driver application.
-/// Order every overlay window in or out in one main-queue operation, so a
-/// show settles once for all displays.
-fn dispatch_visibility(win_ptrs: Vec<usize>, visible: bool, request: Option<u64>) {
-    use std::ffi::c_void;
-
-    #[link(name = "System", kind = "framework")]
-    extern "C" {
-        static _dispatch_main_q: u8;
-        fn dispatch_async_f(
-            queue: *const c_void,
-            context: *mut c_void,
-            work: unsafe extern "C" fn(*mut c_void),
-        );
-    }
-
-    unsafe extern "C" fn visibility_cb(ctx: *mut c_void) {
-        let (win_ptrs, visible, request) =
-            *Box::from_raw(ctx as *mut (Vec<usize>, bool, Option<u64>));
-        for win_ptr in win_ptrs {
-            let win = win_ptr as *mut objc2::runtime::AnyObject;
-            if visible {
-                let _: () = objc2::msg_send![win, orderFrontRegardless];
-            } else {
-                let _: () =
-                    objc2::msg_send![win, orderOut: std::ptr::null::<objc2::runtime::AnyObject>()];
-            }
-        }
-        if visible {
-            settle_show(request, true);
-        }
-    }
-
-    let payload = Box::new((win_ptrs, visible, request));
-    unsafe {
-        let main_queue = &raw const _dispatch_main_q as *const c_void;
-        dispatch_async_f(
-            main_queue,
-            Box::into_raw(payload) as *mut c_void,
-            visibility_cb,
-        );
-    }
-}
-
-/// Whether window `target_wid` is the frontmost visible window of the
-/// frontmost app: on screen at the normal level, its app frontmost, no other
-/// app's window over it, and its app's topmost window. Also used by scroll to
-/// decide whether a wheel event reaches the window.
 pub(crate) fn target_is_frontmost_visible_window(
     target_wid: u64,
     frontmost_pid: Option<i32>,
@@ -1885,101 +1986,6 @@ fn stack_without_overlays() -> Vec<crate::windows::WindowInfo> {
     let mut windows = crate::windows::visible_windows();
     windows.retain(|window| !is_overlay_window(window.window_id));
     windows
-}
-
-/// Order every overlay window above `target_wid` in one main-queue
-/// operation, so a show settles once for all displays.
-fn dispatch_pin_above(win_ptrs: Vec<usize>, target_wid: u64, request: Option<u64>) {
-    use std::ffi::c_void;
-
-    #[link(name = "System", kind = "framework")]
-    extern "C" {
-        static _dispatch_main_q: u8;
-        fn dispatch_async_f(
-            queue: *const c_void,
-            context: *mut c_void,
-            work: unsafe extern "C" fn(*mut c_void),
-        );
-    }
-
-    unsafe extern "C" fn reorder_cb(ctx: *mut c_void) {
-        let (win_ptrs, target_wid, raise_front, request): (Vec<usize>, u64, bool, Option<u64>) =
-            *Box::from_raw(ctx as *mut (Vec<usize>, u64, bool, Option<u64>));
-        // The target can close between the render thread's snapshot and this
-        // callback; ordering against its stale number would still lift the
-        // overlay above the user's front app.
-        let target_live = u32::try_from(target_wid)
-            .ok()
-            .and_then(crate::windows::describe_window)
-            .is_some_and(|window| window.layer == 0 && window.is_on_screen);
-        if !target_live {
-            settle_show(request, false);
-            return;
-        }
-        for win_ptr in win_ptrs {
-            let win = win_ptr as *mut objc2::runtime::AnyObject;
-            // NSWindowAbove = 1; relativeTo: takes NSInteger (i64 on 64-bit)
-            let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target_wid as i64];
-
-            // Tahoe can leave a normal-level transparent window behind an
-            // already-frontmost cross-process target even after the relative
-            // ordering request. `orderFrontRegardless` does not activate the
-            // driver app. Use it only when the exact target is already the
-            // frontmost visible normal window, so background browser actions
-            // do not put the overlay above the user's foreground app.
-            if raise_front {
-                let _: () = objc2::msg_send![win, orderFrontRegardless];
-            }
-        }
-        settle_show(request, true);
-    }
-
-    let windows = stack_without_overlays();
-    // A target that closed or left the screen (a dialog the action dismissed)
-    // has no place in the stack: AppKit orders a window relative to an unknown
-    // window number above every window of its level, which put the agent
-    // cursor over the user's front app. Keep the current order instead.
-    if !target_in_stack(target_wid, &windows) {
-        settle_show(request, false);
-        return;
-    }
-    let raise_front =
-        target_is_frontmost_visible_window(target_wid, crate::apps::frontmost_pid(), &windows);
-    let payload = Box::new((win_ptrs, target_wid, raise_front, request));
-    unsafe {
-        let main_queue = &raw const _dispatch_main_q as *const c_void;
-        dispatch_async_f(
-            main_queue,
-            Box::into_raw(payload) as *mut c_void,
-            reorder_cb,
-        );
-    }
-}
-
-// ── Z-order enforcer (macOS impl of cursor_overlay::ZOrderEnforcer) ──────
-
-/// macOS implementation of [`cursor_overlay::ZOrderEnforcer`].
-///
-/// Holds the NSWindow pointer as a `usize` and dispatches the
-/// `orderWindow:relativeTo:` call to the main queue (AppKit must run on
-/// the main thread).
-///
-/// `target = None` is treated as a no-op here. Direct unpinned cursor commands
-/// raise the overlay once in the render loop, while this enforcer remains
-/// responsible only for target-relative ordering.
-struct MacZOrderEnforcer {
-    win_ptrs: Vec<usize>,
-    /// The show request this ordering settles; `None` for a repin.
-    request: Option<u64>,
-}
-
-impl ZOrderEnforcer for MacZOrderEnforcer {
-    fn reassert(&self, target: Option<u64>) {
-        if let Some(wid) = target {
-            dispatch_pin_above(self.win_ptrs.clone(), wid, self.request);
-        }
-        // target = None → no-op; see struct doc comment.
-    }
 }
 
 /// Create a `CGImage` from a `tiny_skia::Pixmap` (premultiplied RGBA).
@@ -2825,38 +2831,92 @@ mod tests {
     }
 
     #[test]
-    fn pending_frame_queue_coalesces_plain_frames_and_preserves_arrivals() {
+    fn cursor_hotspot_on_frame_uses_pointer_tip_not_body_anchor() {
+        let mut map = empty_map();
+        let frame = ScreenFrame::new(0.0, 0.0, 1440.0, 900.0);
+        let cursor = placed(&mut map, "sessA");
+        // Tip at (1435, 500) with 45 deg heading places body anchor outside the 1440px screen.
+        cursor.core.heading = std::f64::consts::FRAC_PI_4;
+        cursor.core.pos = cursor_overlay::anchor_for_pointer(1435.0, 500.0, cursor.core.heading);
+        assert!(cursor.core.pos.0 > 1440.0);
+        assert!(cursor_hotspot_on_frame(cursor, frame));
+
+        // Body anchor inside screen while tip points outside must NOT count as on-frame.
+        cursor.core.heading = 5.0 * std::f64::consts::FRAC_PI_4;
+        cursor.core.pos = (1435.0, 500.0);
+        let (tip_x, _) = cursor_overlay::pointer_for_anchor(
+            cursor.core.pos.0,
+            cursor.core.pos.1,
+            cursor.core.heading,
+        );
+        assert!(tip_x > 1440.0);
+        assert!(!cursor_hotspot_on_frame(cursor, frame));
+    }
+
+    #[test]
+    fn pending_frame_queue_coalesces_plain_frames_preserves_z_order_and_gates_arrivals() {
         let queue = Mutex::new(PendingFrameQueue::default());
-        let plain = |gen: u64| PendingFrame {
-            layers: vec![],
+        let dummy_layer = || LayerContents {
+            layer_ptr: 1,
+            image: 0,
+            frame: [0.0; 4],
+            scale: 1.0,
+        };
+        let pin = FrameZOrder::PinAbove {
+            windows: vec![1],
+            target_wid: 42,
+            raise_front: false,
+            request: Some(7),
+        };
+        let plain_with_pin = PendingFrame {
+            layers: vec![dummy_layer()],
             arrivals: vec![],
             painted_keys: HashMap::new(),
-            generation: gen,
+            z_order: Some(pin.clone()),
+            pin_rejected: false,
+            generation: 1,
         };
-        assert!(enqueue_pending_frame(&queue, plain(1)));
-        assert!(!enqueue_pending_frame(&queue, plain(1)));
-        assert_eq!(queue.lock().unwrap().frames.len(), 1);
+        assert!(enqueue_pending_frame(&queue, plain_with_pin));
 
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let with_arrival = PendingFrame {
-            layers: vec![],
+            layers: vec![dummy_layer()],
             arrivals: vec![CursorArrival {
                 key: "s1".into(),
                 move_seq: 1,
                 tx,
             }],
             painted_keys: HashMap::from([("s1".into(), 1)]),
+            z_order: None,
+            pin_rejected: false,
             generation: 1,
         };
+        // Coalescing carries the superseded plain frame's PinAbove onto the arrival frame.
         assert!(!enqueue_pending_frame(&queue, with_arrival));
         assert_eq!(queue.lock().unwrap().frames.len(), 1);
-        assert!(enqueue_pending_frame(&queue, plain(1)));
+
+        let plain_after = PendingFrame {
+            layers: vec![dummy_layer()],
+            arrivals: vec![],
+            painted_keys: HashMap::new(),
+            z_order: None,
+            pin_rejected: false,
+            generation: 1,
+        };
+        assert!(enqueue_pending_frame(&queue, plain_after));
         assert_eq!(queue.lock().unwrap().frames.len(), 2);
 
         let first = pop_pending_frame(&queue).unwrap();
         assert_eq!(first.arrivals.len(), 1);
+        assert_eq!(first.z_order, Some(pin));
         let second = pop_pending_frame(&queue).unwrap();
         assert!(second.arrivals.is_empty());
+
+        // Arrival is Presented only when z-order succeeded, pin wasn't rejected, and hotspot painted.
+        assert_eq!(resolve_arrival_outcome(true, false, true), ArrivalOutcome::Presented);
+        assert_eq!(resolve_arrival_outcome(false, false, true), ArrivalOutcome::NotPresented);
+        assert_eq!(resolve_arrival_outcome(true, true, true), ArrivalOutcome::NotPresented);
+        assert_eq!(resolve_arrival_outcome(true, false, false), ArrivalOutcome::NotPresented);
     }
 
     #[test]
