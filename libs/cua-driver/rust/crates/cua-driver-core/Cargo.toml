@@ -67,7 +67,7 @@ jsonschema = { version = "0.46", default-features = false }
 # Private per-request working directory for the optional perception worker.
 tempfile = "3"
 # Match NSH so the Maka desktop binary links a single QuickJS implementation.
-rquickjs = { package = "quickjs-jit", version = "=0.14.2", default-features = false, features = ["std"], optional = true }
+rquickjs = { package = "quickjs-jit", version = "=0.15.1", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
