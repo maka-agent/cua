@@ -28,10 +28,8 @@ pub fn is_still_launching(pid: i32) -> bool {
     use objc2_app_kit::NSRunningApplication;
     // SAFETY: both calls are plain Objective-C messages on a retained
     // NSRunningApplication; neither requires the main thread.
-    unsafe {
-        NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-            .is_some_and(|app| !app.isFinishedLaunching())
-    }
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .is_some_and(|app| !app.isFinishedLaunching())
 }
 
 /// What the walker does after a window-scoped resolution found nothing.

@@ -56,7 +56,7 @@ pub fn window_geometry_on_main_thread(
     let screens = NSScreen::screens(main_thread);
     let winner = selection::largest_area_index((0..screens.count()).map(|index| {
         // SAFETY: this range comes from the retained immutable array's count.
-        let screen = unsafe { screens.objectAtIndex(index) };
+        let screen = screens.objectAtIndex(index);
         let frame = screen.frame();
         // Intentionally keep AppKit's raw frame here. Normalizing its Y axis
         // would change the screen chosen for WindowServer bounds.
@@ -76,7 +76,7 @@ pub fn window_geometry_on_main_thread(
         Some(index) => {
             // SAFETY: selection preserves an index from this retained,
             // immutable array's count range.
-            unsafe { screens.objectAtIndex(index) }.backingScaleFactor()
+            screens.objectAtIndex(index).backingScaleFactor()
         }
         None => 2.0,
     };

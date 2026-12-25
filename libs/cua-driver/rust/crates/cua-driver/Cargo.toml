@@ -81,7 +81,7 @@ dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 platform-windows = { path = "../platform-windows" }
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Threading",
@@ -115,7 +115,7 @@ embed-resource = "2"
 # Shared integration-test harness (MCP/CLI transports, child reaping, paths,
 # response accessors). Dev-only — never linked into the shipped driver.
 cua-driver-testkit = { path = "../cua-driver-testkit" }
-jsonschema = { version = "0.46", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 tokio = { workspace = true, features = ["full"] }
 base64 = { workspace = true }
 # Isolated HOME / cache directories for `version_check` unit tests so they
@@ -132,7 +132,7 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 platform-windows = { path = "../platform-windows" }
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Foundation",
     # Job Object: assign every spawned test child to a KILL_ON_JOB_CLOSE job so

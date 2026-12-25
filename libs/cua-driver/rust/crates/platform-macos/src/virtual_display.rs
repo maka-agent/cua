@@ -3,14 +3,14 @@
 
 use crate::tools::set_window_frame::parking;
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use core_graphics::display::CGDisplayBounds;
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Sel};
-use objc2::{msg_send, msg_send_id, sel};
+use objc2::{msg_send, sel};
 use objc2_foundation::{NSArray, NSPoint, NSSize, NSString};
 
 const MAX_DISPLAYS: usize = 8;
@@ -164,13 +164,14 @@ impl Drop for DisplayLifetime {
 // CGVirtualDisplay* are private CoreGraphics classes. Check every class and
 // selector before messaging them, so a macOS release that renames or drops one
 // returns an error instead of raising an Objective-C exception.
-fn class(name: &str, selectors: &[Sel]) -> Result<&'static AnyClass, String> {
+fn class(name: &CStr, selectors: &[Sel]) -> Result<&'static AnyClass, String> {
+    let name_str = name.to_string_lossy();
     let class = AnyClass::get(name)
-        .ok_or_else(|| format!("{name} is not available on this macOS build"))?;
+        .ok_or_else(|| format!("{name_str} is not available on this macOS build"))?;
     match selectors.iter().find(|sel| !class.responds_to(**sel)) {
         Some(missing) => Err(format!(
-            "{name} does not respond to {} on this macOS build",
-            missing.name()
+            "{name_str} does not respond to {} on this macOS build",
+            missing.name().to_string_lossy()
         )),
         None => Ok(class),
     }
@@ -186,7 +187,7 @@ struct Classes {
 fn classes() -> Result<Classes, String> {
     Ok(Classes {
         descriptor: class(
-            "CGVirtualDisplayDescriptor",
+            c"CGVirtualDisplayDescriptor",
             &[
                 sel!(setName:),
                 sel!(setMaxPixelsWide:),
@@ -203,15 +204,15 @@ fn classes() -> Result<Classes, String> {
             ],
         )?,
         settings: class(
-            "CGVirtualDisplaySettings",
+            c"CGVirtualDisplaySettings",
             &[sel!(setHiDPI:), sel!(setModes:)],
         )?,
         mode: class(
-            "CGVirtualDisplayMode",
+            c"CGVirtualDisplayMode",
             &[sel!(initWithWidth:height:refreshRate:)],
         )?,
         display: class(
-            "CGVirtualDisplay",
+            c"CGVirtualDisplay",
             &[
                 sel!(initWithDescriptor:),
                 sel!(applySettings:),
@@ -229,7 +230,7 @@ unsafe fn build(width: u32, height: u32, name: &str, serial: u32) -> Result<Hand
         display: display_class,
     } = classes()?;
 
-    let descriptor: Retained<AnyObject> = msg_send_id![descriptor_class, new];
+    let descriptor: Retained<AnyObject> = msg_send![descriptor_class, new];
     let ns_name = NSString::from_str(name);
     let queue = dispatch_get_global_queue(GLOBAL_QUEUE_PRIORITY_HIGH, 0) as *mut AnyObject;
     let size_mm = NSSize::new(
@@ -249,20 +250,22 @@ unsafe fn build(width: u32, height: u32, name: &str, serial: u32) -> Result<Hand
     let _: () = msg_send![&*descriptor, setSerialNum: serial];
     let _: () = msg_send![&*descriptor, setQueue: queue];
 
+    let display_alloc: Allocated<AnyObject> = msg_send![display_class, alloc];
     let display: Option<Retained<AnyObject>> =
-        msg_send_id![msg_send_id![display_class, alloc], initWithDescriptor: &*descriptor];
+        msg_send![display_alloc, initWithDescriptor: &*descriptor];
     let display = display.ok_or("CGVirtualDisplay initWithDescriptor failed")?;
 
-    let settings: Retained<AnyObject> = msg_send_id![settings_class, new];
+    let settings: Retained<AnyObject> = msg_send![settings_class, new];
     let hidpi: u32 = 0;
     let _: () = msg_send![&*settings, setHiDPI: hidpi];
-    let mode: Retained<AnyObject> = msg_send_id![
-        msg_send_id![mode_class, alloc],
+    let mode_alloc: Allocated<AnyObject> = msg_send![mode_class, alloc];
+    let mode: Retained<AnyObject> = msg_send![
+        mode_alloc,
         initWithWidth: width,
         height: height,
         refreshRate: REFRESH_HZ
     ];
-    let modes = NSArray::from_vec(vec![mode]);
+    let modes = NSArray::from_retained_slice(&[mode]);
     let _: () = msg_send![&*settings, setModes: &*modes];
     let applied: bool = msg_send![&*display, applySettings: &*settings];
     if !applied {
@@ -284,10 +287,10 @@ mod tests {
 
     #[test]
     fn a_missing_private_class_or_selector_is_an_error() {
-        assert!(class("CGVirtualDisplayNoSuchClass", &[]).is_err());
-        let err = class("NSObject", &[sel!(applySettings:)]).unwrap_err();
+        assert!(class(c"CGVirtualDisplayNoSuchClass", &[]).is_err());
+        let err = class(c"NSObject", &[sel!(applySettings:)]).unwrap_err();
         assert!(err.contains("applySettings:"), "{err}");
-        assert!(class("NSObject", &[sel!(description)]).is_ok());
+        assert!(class(c"NSObject", &[sel!(description)]).is_ok());
     }
 
     #[test]

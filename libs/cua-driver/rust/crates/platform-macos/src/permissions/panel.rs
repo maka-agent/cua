@@ -177,7 +177,7 @@ pub fn pump_run_loop_briefly(seconds: f64) {
             return;
         }
         let default_mode = ns_string("NSDefaultRunLoopMode");
-        let _: bool = msg_send![run_loop, runMode: default_mode beforeDate: date];
+        let _: bool = msg_send![run_loop, runMode: default_mode, beforeDate: date];
     }
 }
 
@@ -461,12 +461,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
     let style_mask: u64 = 1 | 2;
     let window: *mut AnyObject = {
         let allocated: *mut AnyObject = msg_send![class!(NSPanel), alloc];
-        msg_send![allocated,
-            initWithContentRect: content_rect
-            styleMask: style_mask
-            backing: 2u64
-            defer: false
-        ]
+        msg_send![allocated, initWithContentRect: content_rect, styleMask: style_mask, backing: 2u64, defer: false]
     };
     if window.is_null() {
         return None;
@@ -567,11 +562,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
         msg_send![check, initWithFrame: rect((WIN_W - 56.0) / 2.0, 110.0, 56.0, 56.0)];
     let check_img = symbol("checkmark.circle.fill");
     if !check_img.is_null() {
-        let config: *mut AnyObject = msg_send![
-            class!(NSImageSymbolConfiguration),
-            configurationWithPointSize: 48.0_f64
-            weight: 0.0_f64
-        ];
+        let config: *mut AnyObject = msg_send![class!(NSImageSymbolConfiguration), configurationWithPointSize: 48.0_f64, weight: 0.0_f64];
         let sized: *mut AnyObject = if config.is_null() {
             check_img
         } else {
@@ -828,7 +819,7 @@ unsafe fn place_docked(
     };
     let current: NSRect = msg_send![window, frame];
     if !same_rect(current, target) {
-        let _: () = msg_send![window, setFrame: target display: true];
+        let _: () = msg_send![window, setFrame: target, display: true];
     }
 }
 
@@ -843,7 +834,7 @@ unsafe fn undock(views: &Views, dock_state: &mut DockState, step: GuideStep) {
         .home
         .take()
         .map_or(current.origin, |home| home.origin);
-    let _: () = msg_send![window, setFrame: NSRect { origin, size } display: true];
+    let _: () = msg_send![window, setFrame: NSRect { origin, size }, display: true];
     let _: () = msg_send![window, setMovable: true];
 }
 
@@ -876,15 +867,9 @@ fn same_rect(a: NSRect, b: NSRect) -> bool {
 unsafe fn schedule_timer(target: *mut AnyObject, interval: f64, selector: Sel) -> *mut AnyObject {
     // `runModalForWindow:` runs the loop in NSModalPanelRunLoopMode, which a
     // default-scheduled timer never fires in, so add it to that mode.
-    let timer: *mut AnyObject = msg_send![class!(NSTimer),
-        timerWithTimeInterval: interval
-        target: target
-        selector: selector
-        userInfo: std::ptr::null::<AnyObject>()
-        repeats: true
-    ];
+    let timer: *mut AnyObject = msg_send![class!(NSTimer), timerWithTimeInterval: interval, target: target, selector: selector, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
     let run_loop: *mut AnyObject = msg_send![class!(NSRunLoop), currentRunLoop];
-    let _: () = msg_send![run_loop, addTimer: timer forMode: ns_string("NSModalPanelRunLoopMode")];
+    let _: () = msg_send![run_loop, addTimer: timer, forMode: ns_string("NSModalPanelRunLoopMode")];
     timer
 }
 
@@ -1011,19 +996,9 @@ fn stop_modal() {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let _: () = msg_send![app, stopModal];
         // NSEventTypeApplicationDefined = 15.
-        let event: *mut AnyObject = msg_send![class!(NSEvent),
-            otherEventWithType: 15u64
-            location: NSPoint { x: 0.0, y: 0.0 }
-            modifierFlags: 0u64
-            timestamp: 0.0_f64
-            windowNumber: 0i64
-            context: std::ptr::null::<AnyObject>()
-            subtype: 0i16
-            data1: 0i64
-            data2: 0i64
-        ];
+        let event: *mut AnyObject = msg_send![class!(NSEvent), otherEventWithType: 15u64, location: NSPoint { x: 0.0, y: 0.0 }, modifierFlags: 0u64, timestamp: 0.0_f64, windowNumber: 0i64, context: std::ptr::null::<AnyObject>(), subtype: 0i16, data1: 0i64, data2: 0i64];
         if !event.is_null() {
-            let _: () = msg_send![app, postEvent: event atStart: true];
+            let _: () = msg_send![app, postEvent: event, atStart: true];
         }
     }
 }
@@ -1042,7 +1017,7 @@ fn target_class() -> &'static objc2::runtime::AnyClass {
 
     static CLASS: OnceLock<&'static objc2::runtime::AnyClass> = OnceLock::new();
     CLASS.get_or_init(|| {
-        let mut builder = ClassBuilder::new("CuaDriverPermissionGuideTarget", class!(NSObject))
+        let mut builder = ClassBuilder::new(c"CuaDriverPermissionGuideTarget", class!(NSObject))
             .expect("CuaDriverPermissionGuideTarget already registered");
         unsafe {
             builder.add_method(
@@ -1191,9 +1166,9 @@ fn tile_class() -> &'static objc2::runtime::AnyClass {
 
     static CLASS: OnceLock<&'static objc2::runtime::AnyClass> = OnceLock::new();
     CLASS.get_or_init(|| {
-        let mut builder = ClassBuilder::new("CuaDriverDragTile", class!(NSView))
+        let mut builder = ClassBuilder::new(c"CuaDriverDragTile", class!(NSView))
             .expect("CuaDriverDragTile already registered");
-        if let Some(protocol) = objc2::runtime::AnyProtocol::get("NSDraggingSource") {
+        if let Some(protocol) = objc2::runtime::AnyProtocol::get(c"NSDraggingSource") {
             builder.add_protocol(protocol);
         }
         unsafe {
@@ -1287,13 +1262,10 @@ extern "C" fn tile_mouse_down(this: *mut AnyObject, _cmd: Sel, event: *mut AnyOb
             },
         };
         let icon = app_icon(Some(&bundle));
-        let _: () = msg_send![item, setDraggingFrame: drag_frame contents: icon];
+        let _: () = msg_send![item, setDraggingFrame: drag_frame, contents: icon];
         let items: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: item];
-        let _: *mut AnyObject = msg_send![this,
-            beginDraggingSessionWithItems: items
-            event: event
-            source: this
-        ];
+        let _: *mut AnyObject =
+            msg_send![this, beginDraggingSessionWithItems: items, event: event, source: this];
     }
 }
 
@@ -1317,10 +1289,7 @@ unsafe fn ns_string(text: &str) -> *mut AnyObject {
 }
 
 unsafe fn symbol(name: &str) -> *mut AnyObject {
-    msg_send![class!(NSImage),
-        imageWithSystemSymbolName: ns_string(name)
-        accessibilityDescription: std::ptr::null::<AnyObject>()
-    ]
+    msg_send![class!(NSImage), imageWithSystemSymbolName: ns_string(name), accessibilityDescription: std::ptr::null::<AnyObject>()]
 }
 
 unsafe fn new_view(frame: NSRect) -> *mut AnyObject {

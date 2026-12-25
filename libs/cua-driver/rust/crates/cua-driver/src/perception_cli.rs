@@ -171,7 +171,10 @@ fn run_inner(args: &[String]) -> Result<(), CliError> {
     let (width, height) = validate_png(&png).map_err(|error| {
         CliError::with_detail("invalid_png", "PNG image is invalid", format!("{error:#}"))
     })?;
-    let digest = format!("{:x}", Sha256::digest(&png));
+    let digest: String = Sha256::digest(&png)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let capture_id = local_capture_id(&digest);
     let input = ParseVisualRegionsInput {
         capture_id: capture_id.clone(),

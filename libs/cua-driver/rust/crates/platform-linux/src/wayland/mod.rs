@@ -5695,13 +5695,17 @@ mod tests {
     #[test]
     fn punctuation_shortcuts_preserve_modifiers_without_implicit_shift() {
         for (keys, expected_mods, physical_key) in [
-            (vec!["Ctrl", ","], vec!["ctrl"], evdev::Key::KEY_COMMA),
-            (vec!["Ctrl", "Comma"], vec!["ctrl"], evdev::Key::KEY_COMMA),
-            (vec!["Ctrl", "/"], vec!["ctrl"], evdev::Key::KEY_SLASH),
+            (vec!["Ctrl", ","], vec!["ctrl"], evdev::KeyCode::KEY_COMMA),
+            (
+                vec!["Ctrl", "Comma"],
+                vec!["ctrl"],
+                evdev::KeyCode::KEY_COMMA,
+            ),
+            (vec!["Ctrl", "/"], vec!["ctrl"], evdev::KeyCode::KEY_SLASH),
             (
                 vec!["Ctrl", "Shift", "/"],
                 vec!["ctrl", "shift"],
-                evdev::Key::KEY_SLASH,
+                evdev::KeyCode::KEY_SLASH,
             ),
         ] {
             let keys = keys.into_iter().map(String::from).collect::<Vec<_>>();

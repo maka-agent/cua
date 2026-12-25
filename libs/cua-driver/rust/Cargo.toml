@@ -37,10 +37,10 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 anyhow = "1"
-thiserror = "1"
+thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-base64 = "0.22"
+base64 = "0.23"
 uuid = { version = "1", features = ["v4"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # zune-jpeg 0.5.15 accepts zune-core ^0.5, but zune-core 0.5.2 changed its
@@ -49,20 +49,20 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 zune-core = "=0.5.1"
 uniffi = "=0.31.0"
 postcard = { version = "1", features = ["alloc"] }
-sha2 = "0.10"
+sha2 = "0.11"
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"] }
 serde_yaml = "0.9"
 libloading = "0.8"
-zstd = "0.13"
+zstd = "0.14"
 chacha20poly1305 = { version = "0.11", features = ["rand_core", "zeroize"] }
-hkdf = "0.12"
+hkdf = "0.13"
 zeroize = { version = "1", features = ["derive"] }
 coset = "0.4.2"
 ciborium = "0.2.2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 getrandom = "0.4"
 fs2 = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 
 # Release binaries ship inside the PyPI wheels (cua-driver: the CLI plus the
 # UniFFI library, one pair per platform per version). PyPI caps a project at

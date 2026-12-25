@@ -17,8 +17,8 @@
 //! bridge; its local failures never become remote CDP rejections.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Weak;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -886,7 +886,7 @@ impl CdpWriter {
     ) -> anyhow::Result<()> {
         match self {
             Self::WebSocket(writer) => writer
-                .send(Message::Text(message.to_string()))
+                .send(Message::Text(message.to_string().into()))
                 .await
                 .map_err(anyhow::Error::from),
             Self::Extension(writer) => writer
@@ -1010,11 +1010,9 @@ impl CdpConnection {
             anyhow::bail!("CDP message budget must be positive");
         }
         validate_loopback_ws_url(ws_url).map_err(|e| anyhow::anyhow!(e))?;
-        let config = WebSocketConfig {
-            max_frame_size: Some(max_message_bytes),
-            max_message_size: Some(max_message_bytes),
-            ..Default::default()
-        };
+        let config = WebSocketConfig::default()
+            .max_frame_size(Some(max_message_bytes))
+            .max_message_size(Some(max_message_bytes));
         let (ws, _resp) = tokio::time::timeout(
             timeout,
             tokio_tungstenite::connect_async_with_config(ws_url, Some(config), false),
@@ -2700,7 +2698,9 @@ mod tests {
             }
             for id in ids.iter().rev() {
                 let reply = json!({ "id": id, "result": { "for_id": id } });
-                ws.send(Message::Text(reply.to_string())).await.unwrap();
+                ws.send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
             }
         });
 
@@ -3109,14 +3109,20 @@ mod tests {
             let legacy = ids["Fixture.legacy"];
             let metadata = ids["DOM.describeNode"];
             let barrier = ids["Fixture.barrier"];
-            ws.send(Message::Text(format!(
-                r#"{{"id":{legacy},"result":{{"title":"\udc00"}}}}"#
-            )))
+            ws.send(Message::Text(
+                format!(r#"{{"id":{legacy},"result":{{"title":"\udc00"}}}}"#).into(),
+            ))
             .await
             .unwrap();
-            ws.send(Message::Text(format!(r#"{{"id":{metadata},"result":{{"node":{{"backendNodeId":17,"attributes":["title","\ud800"]}}}}}}"#))).await.unwrap();
             ws.send(Message::Text(
-                json!({"id":barrier,"result":{"earlierFramesRead":true}}).to_string(),
+                format!(r#"{{"id":{metadata},"result":{{"node":{{"backendNodeId":17,"attributes":["title","\ud800"]}}}}}}"#).into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"id":barrier,"result":{"earlierFramesRead":true}})
+                    .to_string()
+                    .into(),
             ))
             .await
             .unwrap();

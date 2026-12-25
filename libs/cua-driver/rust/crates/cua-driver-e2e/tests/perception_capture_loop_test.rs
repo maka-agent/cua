@@ -79,7 +79,10 @@ fn current_target() -> String {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn worker_file_name() -> &'static str {
@@ -871,7 +874,13 @@ fn file_sha256(path: &Path) -> Option<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Some(format!("{:x}", hasher.finalize()))
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
 }
 
 /// Download one release asset unless a copy with the pinned digest is cached.

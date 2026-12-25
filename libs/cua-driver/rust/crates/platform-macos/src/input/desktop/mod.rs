@@ -197,11 +197,11 @@ impl DesktopBatch<'_> {
 
     fn activate(&mut self, pid: i32, id: u32) -> Result<()> {
         // SAFETY: NSRunningApplication's activation API is thread-safe.
-        let app = unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(pid) }
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
             .context("application exited")?;
         if super::appkit_activation::ax_frontmost(pid) != Some(true) {
             ensure!(
-                unsafe { app.activateWithOptions(NSApplicationActivationOptions::empty()) },
+                app.activateWithOptions(NSApplicationActivationOptions::empty()),
                 "application activation refused"
             );
             self.pace()?;

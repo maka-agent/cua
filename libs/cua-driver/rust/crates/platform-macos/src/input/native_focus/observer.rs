@@ -1,12 +1,17 @@
 //! Owned NSWorkspace activation notifications with explicit callback drainage.
 
 use block2::RcBlock;
-use objc2::{msg_send, rc::Retained, runtime::AnyObject, ClassType};
+use objc2::{
+    msg_send,
+    rc::Retained,
+    runtime::{AnyObject, ProtocolObject},
+    ClassType,
+};
 use objc2_app_kit::{
     NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey,
     NSWorkspaceDidActivateApplicationNotification,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
 use std::{
     collections::HashMap,
     panic::{self, AssertUnwindSafe},
@@ -254,7 +259,7 @@ impl Drop for ActivationObserver {
 struct Registration {
     shared: Arc<Shared>,
     center: Retained<NSNotificationCenter>,
-    token: Retained<NSObject>,
+    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     // Keep our own block until removeObserver and the admitted-callback drain finish.
     _block: RcBlock<dyn Fn(NonNull<NSNotification>)>,
     registered: bool,
@@ -266,7 +271,7 @@ impl Registration {
         if self.registered {
             // SAFETY: the same retained center and token own this registration.
             // No gate/policy lock is held while AppKit removes the observer.
-            unsafe { self.center.removeObserver(&self.token) };
+            unsafe { self.center.removeObserver(self.token.as_ref()) };
             self.registered = false;
         }
         self.shared.wait_drained();
@@ -288,8 +293,8 @@ fn run_observer(
 ) -> Outcome {
     // SAFETY: these are the same NSWorkspace notification interfaces used by the
     // platform adapter. All owned AppKit handles remain on this worker.
-    let workspace = unsafe { NSWorkspace::sharedWorkspace() };
-    let center = unsafe { workspace.notificationCenter() };
+    let workspace = NSWorkspace::sharedWorkspace();
+    let center = workspace.notificationCenter();
     let callback_shared = Arc::clone(&shared);
     let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
         // The outer catch also covers payload decoding: no Rust unwind crosses
@@ -345,7 +350,7 @@ fn run_observer(
 
 fn activation_pid(note: &NSNotification) -> Option<i32> {
     // SAFETY: this native notification's userInfo is borrowed for this callback.
-    let info = unsafe { note.userInfo() }?;
+    let info = note.userInfo()?;
     // SAFETY: NSWorkspaceApplicationKey is the documented notification key.
     let app: *mut AnyObject = unsafe { msg_send![&*info, objectForKey: NSWorkspaceApplicationKey] };
     if app.is_null() {

@@ -79,24 +79,24 @@ pub fn appkit_cursors_available() -> bool {
 /// the image goes through here so a missing image degrades to `Unknown` or
 /// `None`, never a crash in the embedder.
 fn cursor_image(cursor: &NSCursor) -> Option<Retained<NSImage>> {
-    unsafe { objc2::msg_send_id![cursor, image] }
+    unsafe { objc2::msg_send![cursor, image] }
 }
 
 /// `-[NSImage TIFFRepresentation]` as an `Option`. Nil for an image with no
 /// bitmap representation.
 fn tiff_data(image: &NSImage) -> Option<Retained<NSData>> {
-    unsafe { objc2::msg_send_id![image, TIFFRepresentation] }
+    unsafe { objc2::msg_send![image, TIFFRepresentation] }
 }
 
 fn tiff_bytes(cursor: &NSCursor) -> Option<Vec<u8>> {
     let image = cursor_image(cursor)?;
     let data = tiff_data(&image)?;
-    Some(data.bytes().to_vec())
+    Some(data.to_vec())
 }
 
 fn fingerprint(cursor: &NSCursor) -> Option<Fingerprint> {
     let bytes = tiff_bytes(cursor)?;
-    let spot = unsafe { cursor.hotSpot() };
+    let spot = cursor.hotSpot();
     Some((
         spot.x.round() as i64,
         spot.y.round() as i64,
@@ -188,7 +188,8 @@ fn standard_table() -> &'static HashMap<Fingerprint, SystemCursorShape> {
 
 /// Read the shape the Window Server is currently drawing.
 pub fn current_shape() -> SystemCursorShape {
-    let Some(cursor) = (unsafe { NSCursor::currentSystemCursor() }) else {
+    #[allow(deprecated)]
+    let Some(cursor) = NSCursor::currentSystemCursor() else {
         // No Window Server session, or AppKit declined to describe the
         // cursor. "I cannot tell" -- not "it is an arrow".
         return SystemCursorShape::Unknown;
@@ -223,20 +224,20 @@ fn custom_shape(cursor: &NSCursor) -> Option<SystemCursorShape> {
         let image = cursor_image(cursor)?;
         let tiff = tiff_data(&image)?;
         // NSBitmapImageRep -> PNG. NSBitmapImageFileTypePNG = 4.
-        let rep: Option<Retained<objc2::runtime::AnyObject>> = objc2::msg_send_id![
+        let rep: Option<Retained<objc2::runtime::AnyObject>> = objc2::msg_send![
             objc2::class!(NSBitmapImageRep),
             imageRepWithData: &*tiff
         ];
         let rep = rep?;
         let empty: Option<Retained<objc2_foundation::NSDictionary>> =
-            objc2::msg_send_id![objc2::class!(NSDictionary), dictionary];
+            objc2::msg_send![objc2::class!(NSDictionary), dictionary];
         let empty = empty?;
-        let png: Option<Retained<NSData>> = objc2::msg_send_id![
+        let png: Option<Retained<NSData>> = objc2::msg_send![
             &*rep,
             representationUsingType: 4usize,
             properties: &*empty
         ];
-        let png = png?.bytes().to_vec();
+        let png = png?.to_vec();
         let spot = cursor.hotSpot();
         let size = image.size();
         let pixels_wide: i64 = objc2::msg_send![&*rep, pixelsWide];

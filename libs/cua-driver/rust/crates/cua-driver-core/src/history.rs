@@ -1213,7 +1213,7 @@ impl HistoryManager {
         let key = key
             .as_ref()
             .ok_or_else(|| HistoryError::new(HistoryHealthCategory::KeyUnavailable))?;
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_slice())
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.as_slice())
             .map_err(|_| HistoryError::new(HistoryHealthCategory::KeyCorrupt))?;
         mac.update(value.as_bytes());
         Ok(hex_128(&mac.finalize().into_bytes()[..16]))

@@ -232,9 +232,12 @@ fn pipe_lock(socket: &str, env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
         let base = env("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let digest = sha2::Sha256::digest(socket.to_uppercase().as_bytes());
+        let digest: String = sha2::Sha256::digest(socket.to_uppercase().as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         base.join("cua-driver-pipe-locks")
-            .join(format!("{digest:x}.lock"))
+            .join(format!("{digest}.lock"))
     }
     #[cfg(not(target_os = "windows"))]
     {

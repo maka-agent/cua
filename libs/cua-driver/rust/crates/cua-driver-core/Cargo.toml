@@ -42,11 +42,11 @@ zune-core = { workspace = true }
 # Same versions platform-macos already depends on, to avoid duplicate
 # crate versions in the workspace graph. No TLS features: the endpoint
 # contract is loopback ws:// only.
-tokio-tungstenite = "0.24"
+tokio-tungstenite = "0.30"
 futures-util = "0.3"
 uuid = { workspace = true, features = ["serde"] }
 base64 = { workspace = true }
-sha2 = "0.10"
+sha2 = { workspace = true }
 indexmap = "2"
 url = "2.5"
 # Canonical (NFD) comparison of app names (`app_names`), as macOS stores
@@ -63,11 +63,11 @@ keyring = { version = "4.1.6", default-features = false, features = ["v1"], opti
 fs2 = { workspace = true }
 hmac = { workspace = true }
 # Validate the raw wire payload; serde permits some shapes the schema rejects.
-jsonschema = { version = "0.46", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 # Private per-request working directory for the optional perception worker.
 tempfile = "3"
 # Match NSH so the Maka desktop binary links a single QuickJS implementation.
-rquickjs = { package = "quickjs-jit", version = "=0.15.1", default-features = false, features = ["std"], optional = true }
+rquickjs = { package = "quickjs-jit", version = "=0.15.3", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -79,7 +79,7 @@ rustix = { version = "1.1", features = ["fs", "net", "shm"] }
 # worker's Job Object, and by `ipc` for named-pipe I/O. Same version as
 # platform-windows uses to avoid a duplicate crate version.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

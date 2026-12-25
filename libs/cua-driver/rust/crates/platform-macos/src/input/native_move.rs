@@ -162,13 +162,11 @@ pub fn prepare_native_move(
     let event_number = allocate_event_number(&NEXT_EVENT_NUMBER)?;
     // SAFETY: these are NSEvent's native mouse factory argument types. The
     // event and its conversion stay on this worker; no NSEvent crosses await.
-    let native = unsafe {
-        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+    let native = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
             NSEventType::MouseMoved, NSPoint::new(point.x, point.y),
             NSEventModifierFlags::empty(), 0.0, request.window_id as isize,
             None, event_number as isize, 1, 1.0,
-        )
-    }.ok_or(NativeMoveError::EventUnavailable)?;
+        ).ok_or(NativeMoveError::EventUnavailable)?;
     let event = retained_cg_event(&native).ok_or(NativeMoveError::CgEventUnavailable)?;
     event.set_flags(CGEventFlags::empty());
     super::set_event_location(&event, point);
@@ -255,13 +253,11 @@ pub fn prepare_other_event(
     let subtype = i16::from_ne_bytes(subtype.to_ne_bytes());
     // SAFETY: these are the native otherEvent factory's argument types, with
     // no graphics context. The NSEvent and conversion stay on this worker.
-    let native = unsafe {
-        NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+    let native = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
             NSEventType(event_type as usize), NSPoint::new(0.0, 0.0),
             NSEventModifierFlags(flags as usize), 0.0,
             window_id as isize, None, subtype, 0, 0,
-        )
-    }.ok_or(NativeEventError::EventUnavailable)?;
+        ).ok_or(NativeEventError::EventUnavailable)?;
     let event = retained_cg_event(&native).ok_or(NativeEventError::CgEventUnavailable)?;
     Ok(PreparedNativeEvent { event, timebase })
 }
@@ -330,13 +326,11 @@ fn prepare_activation_mouse(
         super::page_scroll::uptime_timebase().map_err(|_| NativeEventError::UptimeUnavailable)?;
     // SAFETY: these are AppKit's native mouse factory arguments. No event or
     // borrowed AppKit reference leaves this worker's autorelease pool.
-    let native = unsafe {
-        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+    let native = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
             NSEventType(event_type as usize), NSPoint::new(point[0], point[1]),
             NSEventModifierFlags::empty(), 0.0, window_id as isize,
             None, event_number, 1, 1.0,
-        )
-    }.ok_or(NativeEventError::EventUnavailable)?;
+        ).ok_or(NativeEventError::EventUnavailable)?;
     let event = retained_cg_event(&native).ok_or(NativeEventError::CgEventUnavailable)?;
     event.set_flags(CGEventFlags::empty());
     super::set_event_location(&event, CGPoint::new(point[0], point[1]));
@@ -516,14 +510,12 @@ fn prepare_click_event(
     // SAFETY: these are AppKit's native mouse factory argument types on the
     // supported 64-bit platforms. NSEvent stays in this worker's autorelease
     // pool; its nullable CGEvent is retained before the NSEvent is released.
-    let native = unsafe {
-        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+    let native = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
             NSEventType(event_type as usize), NSPoint::new(point.x, point.y),
             NSEventModifierFlags::empty(), 0.0,
             request.window_id.unwrap_or(0) as isize, None,
             event_number as isize, click_count as isize, 1.0,
-        )
-    }.ok_or(NativeEventError::EventUnavailable)?;
+        ).ok_or(NativeEventError::EventUnavailable)?;
     let event = retained_cg_event(&native).ok_or(NativeEventError::CgEventUnavailable)?;
     event.set_flags(CGEventFlags::from_bits_retain(request.flags));
     super::set_event_location(&event, point);

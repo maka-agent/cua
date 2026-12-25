@@ -57,23 +57,19 @@ pub fn ordered_window_ids_on_main_thread(
 /// Query exactly the requested PID, including non-regular helper applications.
 pub fn running_process_on_main_thread(_main: MainThreadMarker, pid: i32) -> Option<RunningProcess> {
     // SAFETY: native read-only queries; the retained application stays local.
-    unsafe {
-        NSRunningApplication::runningApplicationWithProcessIdentifier(pid).map(|app| {
-            RunningProcess {
-                finished_launching: app.isFinishedLaunching(),
-                activation_policy: app.activationPolicy().0 as i64,
-                terminated: app.isTerminated(),
-                bundle_identifier: app.bundleIdentifier().map(|value| value.to_string()),
-            }
-        })
-    }
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid).map(|app| RunningProcess {
+        finished_launching: app.isFinishedLaunching(),
+        activation_policy: app.activationPolicy().0 as i64,
+        terminated: app.isTerminated(),
+        bundle_identifier: app.bundleIdentifier().map(|value| value.to_string()),
+    })
 }
 
 /// Return the first native process for the bundle, preserving AppKit order.
 pub fn first_bundle_process_on_main_thread(_main: MainThreadMarker, bundle: &str) -> Option<i32> {
     let bundle = NSString::from_str(bundle);
     // SAFETY: the array is retained and index zero is read only when present.
-    unsafe {
+    {
         let applications = NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle);
         (applications.count() > 0).then(|| applications.objectAtIndex(0).processIdentifier())
     }
@@ -94,14 +90,13 @@ pub fn global_window_at_point_on_main_thread(
     let screens = NSScreen::screens(main);
     for index in 0..screens.count() {
         // SAFETY: the index is bounded by this retained immutable array.
-        let frame = unsafe { screens.objectAtIndex(index) }.frame();
+        let frame = screens.objectAtIndex(index).frame();
         let native_point = NSPoint::new(point[0], point[1]);
         if unsafe { NSMouseInRect(native_point, frame, Bool::NO) }.as_bool() {
             let converted = NSPoint::new(point[0], frame.size.height - point[1]);
             // SAFETY: the caller supplies the AppKit main-thread marker.
-            let window = unsafe {
-                NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(converted, 0, main)
-            };
+            let window =
+                NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(converted, 0, main);
             return if window == 0 {
                 Ok(None)
             } else {

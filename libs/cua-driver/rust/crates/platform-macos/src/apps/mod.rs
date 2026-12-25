@@ -333,7 +333,7 @@ fn enumerate_running_apps() -> (Vec<AppInfo>, RunningAppStates) {
 
     let mut standalone = Vec::new();
     let mut states = std::collections::HashMap::new();
-    unsafe {
+    {
         let workspace = NSWorkspace::sharedWorkspace();
         let running = workspace.runningApplications();
         for index in 0..running.count() {
@@ -548,10 +548,10 @@ fn select_finder_folders(urls: &[String]) -> anyhow::Result<()> {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::NSString;
 
-    let workspace = unsafe { NSWorkspace::sharedWorkspace() };
+    let workspace = NSWorkspace::sharedWorkspace();
     for folder in urls {
         let folder = NSString::from_str(folder);
-        if !unsafe { workspace.selectFile_inFileViewerRootedAtPath(None, &folder) } {
+        if !workspace.selectFile_inFileViewerRootedAtPath(None, &folder) {
             anyhow::bail!("Finder refused to open folder: {folder}");
         }
     }
@@ -637,7 +637,7 @@ impl AppLocator {
 pub(crate) fn resolve_bundle_id_to_locator(bundle_id: &str) -> Option<AppLocator> {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::NSString;
-    unsafe {
+    {
         let ws = NSWorkspace::sharedWorkspace();
         let ns = NSString::from_str(bundle_id);
         // We only care about presence here — the live NSURL is
@@ -726,7 +726,7 @@ pub fn resolve_app_info(name: &str) -> anyhow::Result<AppInfo> {
         AppLocator::Path(path) => std::path::PathBuf::from(path),
         AppLocator::BundleId(bundle_id) => {
             use objc2_app_kit::NSWorkspace;
-            let path = unsafe {
+            let path = {
                 let workspace = NSWorkspace::sharedWorkspace();
                 let url = nsworkspace::resolve_application_url(&workspace, &bundle_id)?;
                 url.path()
@@ -736,7 +736,8 @@ pub fn resolve_app_info(name: &str) -> anyhow::Result<AppInfo> {
             std::path::PathBuf::from(path)
         }
     };
-    let mut info = load_app_identity(&path.join("Contents/Info.plist")).map_err(anyhow::Error::msg)?;
+    let mut info =
+        load_app_identity(&path.join("Contents/Info.plist")).map_err(anyhow::Error::msg)?;
     info.launch_path = Some(path.to_string_lossy().into_owned());
     info.kind = Some("desktop".to_owned());
     info.last_used = fs_last_used(&path);
@@ -1090,11 +1091,9 @@ pub fn activate_pid(pid: i32) -> bool {
 /// background process.
 pub fn reactivate_app(pid: i32) -> bool {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
-    unsafe {
-        match NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-            Some(app) => app.activateWithOptions(NSApplicationActivationOptions(0)),
-            None => false,
-        }
+    match NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+        Some(app) => app.activateWithOptions(NSApplicationActivationOptions(0)),
+        None => false,
     }
 }
 
@@ -1111,7 +1110,7 @@ pub fn reactivate_app(pid: i32) -> bool {
 /// the AX path when the target window belongs to a terminal emulator.
 pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
     use objc2_app_kit::NSRunningApplication;
-    unsafe {
+    {
         let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
         let ns = app.bundleIdentifier()?;
         Some(ns.to_string())
@@ -1121,7 +1120,7 @@ pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
 /// The `.app` bundle path of the running process `pid`, if it has one.
 pub fn bundle_path_for_pid(pid: i32) -> Option<std::path::PathBuf> {
     use objc2_app_kit::NSRunningApplication;
-    unsafe {
+    {
         let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
         let path = app.bundleURL()?.path()?;
         Some(std::path::PathBuf::from(path.to_string()))

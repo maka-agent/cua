@@ -252,17 +252,7 @@ fn post_appkit_event(pid: i32, window_id: u32, subtype: i16) {
     use objc2_foundation::NSPoint;
     unsafe {
         objc2::rc::autoreleasepool(|_| {
-            let event: *mut AnyObject = msg_send![class!(NSEvent),
-                otherEventWithType: APPKIT_DEFINED
-                location: NSPoint { x: 0.0, y: 0.0 }
-                modifierFlags: 0u64
-                timestamp: 0.0_f64
-                windowNumber: window_id as isize
-                context: std::ptr::null::<AnyObject>()
-                subtype: subtype
-                data1: 0isize
-                data2: 0isize
-            ];
+            let event: *mut AnyObject = msg_send![class!(NSEvent), otherEventWithType: APPKIT_DEFINED, location: NSPoint { x: 0.0, y: 0.0 }, modifierFlags: 0u64, timestamp: 0.0_f64, windowNumber: window_id as isize, context: std::ptr::null::<AnyObject>(), subtype: subtype, data1: 0isize, data2: 0isize];
             if event.is_null() {
                 return;
             }
@@ -402,17 +392,7 @@ fn post_ns_mouse_event(
         objc2::rc::autoreleasepool(|_| {
             let process_info: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
             let uptime: f64 = msg_send![process_info, systemUptime];
-            let ns_event: *mut AnyObject = msg_send![class!(NSEvent),
-                mouseEventWithType: event.kind.ns_type()
-                location: NSPoint { x: event.window_point.0, y: event.window_point.1 }
-                modifierFlags: 0u64
-                timestamp: uptime
-                windowNumber: window_id as isize
-                context: std::ptr::null::<AnyObject>()
-                eventNumber: 0isize
-                clickCount: event.click_count as isize
-                pressure: event.pressure
-            ];
+            let ns_event: *mut AnyObject = msg_send![class!(NSEvent), mouseEventWithType: event.kind.ns_type(), location: NSPoint { x: event.window_point.0, y: event.window_point.1 }, modifierFlags: 0u64, timestamp: uptime, windowNumber: window_id as isize, context: std::ptr::null::<AnyObject>(), eventNumber: 0isize, clickCount: event.click_count as isize, pressure: event.pressure];
             if ns_event.is_null() {
                 return false;
             }

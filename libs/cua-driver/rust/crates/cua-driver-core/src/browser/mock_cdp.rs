@@ -162,7 +162,11 @@ impl MockCdpServer {
                             if let Some(sid) = event.session_id {
                                 frame["sessionId"] = json!(sid);
                             }
-                            if ws.send(Message::Text(frame.to_string())).await.is_err() {
+                            if ws
+                                .send(Message::Text(frame.to_string().into()))
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                         }
@@ -188,7 +192,7 @@ impl MockCdpServer {
                             Some(raw) => format!("{{\"id\":{id},\"result\":{raw}}}"),
                             None => response.to_string(),
                         };
-                        if ws.send(Message::Text(response)).await.is_err() {
+                        if ws.send(Message::Text(response.into())).await.is_err() {
                             return;
                         }
                     }

@@ -117,7 +117,7 @@ fn pack() -> &'static Pack {
             let uri = format!("{URI_PREFIX}{name}");
             manifest.push(json!({
                 "uri": uri,
-                "digest": format!("sha256:{:x}", Sha256::digest(text.as_bytes())),
+                "digest": format!("sha256:{}", Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>()),
                 "size": text.len(),
             }));
             let mut resource = json!({
@@ -267,7 +267,13 @@ mod tests {
             assert_eq!(manifest[index]["size"], text.len());
             assert_eq!(
                 manifest[index]["digest"],
-                format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
+                format!(
+                    "sha256:{}",
+                    Sha256::digest(text.as_bytes())
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                )
             );
             assert_eq!(resources["resources"][index]["uri"], uri);
             let read = call("resources/read", Some(json!({"uri": uri})));

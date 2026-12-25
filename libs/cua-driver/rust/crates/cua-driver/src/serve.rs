@@ -1416,10 +1416,13 @@ async fn serve_claimed_socket(
     #[cfg(target_os = "macos")]
     let _displays = {
         use sha2::{Digest, Sha256};
-        let key = Sha256::digest(socket_path.as_bytes());
+        let key: String = Sha256::digest(socket_path.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let path = crate::bundle::app_paths()
             .state_dir
-            .join(format!("parked-windows-{key:x}.json"));
+            .join(format!("parked-windows-{key}.json"));
         platform_macos::virtual_display::start_daemon(path)
     };
 

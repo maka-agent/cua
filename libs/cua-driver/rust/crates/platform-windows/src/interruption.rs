@@ -278,10 +278,10 @@ mod native {
                 })?,
             );
             pointer = Some(
-                unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), Some(HINSTANCE(module.0)), 0) }
-                    .map_err(|error| {
-                        format!("install native mouse interruption monitor: {error}")
-                    })?,
+                unsafe {
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), Some(HINSTANCE(module.0)), 0)
+                }
+                .map_err(|error| format!("install native mouse interruption monitor: {error}"))?,
             );
             let mut message = MSG::default();
             // SAFETY: establish the installing thread's message queue before ready.
@@ -313,7 +313,7 @@ mod native {
                     if event == WAIT_FAILED {
                         break Err(format!(
                             "native interruption message wait: {}",
-                            windows::core::Error::from_win32()
+                            windows::core::Error::from_thread()
                         ));
                     }
                     if event.0 != WAIT_OBJECT_0.0 + 1 {

@@ -3,7 +3,7 @@
 
 use core_graphics::event::EventField;
 use dispatch2::DispatchQueue;
-use objc2::{declare_class, msg_send_id, mutability, rc::Retained, ClassType, DeclaredClass};
+use objc2::{define_class, msg_send, rc::Retained, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSBackingStoreType, NSBezelStyle, NSButton, NSColor, NSEvent, NSFont,
     NSLineBreakMode, NSPanel, NSScreen, NSStatusWindowLevel, NSTextField, NSView,
@@ -137,7 +137,7 @@ impl ConfirmPill {
             }
             let panel = new_panel(mtm);
             // SAFETY: a non-deferred NSPanel has a WindowServer number before ordering.
-            let id = u32::try_from(unsafe { panel.windowNumber() })?;
+            let id = u32::try_from(panel.windowNumber())?;
             let mut windows = WINDOWS
                 .try_write()
                 .map_err(|_| anyhow::anyhow!("display capture in progress"))?;
@@ -176,7 +176,7 @@ impl ConfirmPill {
             panel.setFrame_display(frame, false);
             panel.setContentView(Some(&card));
             // SAFETY: order on main without making the panel key or activating NSApp.
-            unsafe { panel.orderFrontRegardless() };
+            panel.orderFrontRegardless();
             VISIBLE.set(Some(Visible {
                 panel,
                 finished,
@@ -286,42 +286,37 @@ impl ButtonState {
     }
 }
 
-declare_class!(
-    struct PillButton;
-
+define_class!(
     // SAFETY: NSButton and all its ivars are confined to the AppKit main thread.
-    unsafe impl ClassType for PillButton {
-        type Super = NSButton;
-        type Mutability = mutability::MainThreadOnly;
-        const NAME: &'static str = "MakaConfirmPillButton";
-    }
-
-    impl DeclaredClass for PillButton {
-        type Ivars = ButtonState;
-    }
+    #[unsafe(super(NSButton))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MakaConfirmPillButton"]
+    #[ivars = ButtonState]
+    struct PillButton;
 
     // SAFETY: signatures match NSView/NSResponder. No target/action is installed:
     // AXPress and performClick: must not settle an approval.
-    unsafe impl PillButton {
-        #[method(acceptsFirstMouse:)]
+    impl PillButton {
+        #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _: Option<&NSEvent>) -> bool { true }
 
-        #[method(mouseDown:)]
+        #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let pressed = user_mouse(event);
             self.ivars().press(pressed);
             // SAFETY: AppKit dispatches mouse events on main.
-            unsafe { self.highlight(pressed) };
+            self.highlight(pressed);
         }
 
-        #[method(mouseUp:)]
+        #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
             let state = self.ivars();
             // SAFETY: the event belongs to this button's window on main.
-            let inside = unsafe {
-                self.highlight(false);
-                self.mouse_inRect(self.convertPoint_fromView(event.locationInWindow(), None), self.bounds())
-            };
+            self.highlight(false);
+            let inside = self.mouse_inRect(
+                self.convertPoint_fromView(event.locationInWindow(), None),
+                self.bounds(),
+            );
             if let Some(outcome) = state.release(user_mouse(event), inside) {
                 finish(&state.ticket, outcome);
             }
@@ -350,11 +345,11 @@ fn new_panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
             mtm.alloc(),
             NSRect::new(NSPoint::ZERO, NSSize::new(1., 1.)),
             NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-            NSBackingStoreType::NSBackingStoreBuffered,
+            NSBackingStoreType::Buffered,
             false,
         );
         panel.setReleasedWhenClosed(false);
-        panel.setSharingType(NSWindowSharingType::NSWindowSharingNone);
+        panel.setSharingType(NSWindowSharingType::None);
         panel.setFloatingPanel(true);
         panel.setBecomesKeyOnlyIfNeeded(true);
         panel.setHidesOnDeactivate(false);
@@ -411,7 +406,7 @@ fn make_card(
                 ticket: ticket.clone(),
                 pressed: Cell::new(false),
             });
-            let b: Retained<PillButton> = msg_send_id![super(this), initWithFrame: NSRect::ZERO];
+            let b: Retained<PillButton> = msg_send![super(this), initWithFrame: NSRect::ZERO];
             b.setBezelStyle(NSBezelStyle::Push);
             b.setTitle(&NSString::from_str(label));
             b.sizeToFit();
@@ -471,7 +466,7 @@ fn make_card(
         let label = |text: &str, y, font: &NSFont| {
             let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
             field.setUsesSingleLineMode(true);
-            field.setLineBreakMode(NSLineBreakMode::NSLineBreakByTruncatingTail);
+            field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
             field.setFont(Some(font));
             field.setFrame(NSRect::new(NSPoint::new(16., y), NSSize::new(234., 18.)));
             card.addSubview(&field);

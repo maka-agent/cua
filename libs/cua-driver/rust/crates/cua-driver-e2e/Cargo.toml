@@ -38,10 +38,10 @@ base64 = { workspace = true }
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 tokio = { workspace = true, features = ["full"] }
-jsonschema = { version = "0.46", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 tempfile = "3"
 futures-util = "0.3"
-tokio-tungstenite = "0.24"
+tokio-tungstenite = "0.30"
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
@@ -57,7 +57,7 @@ core-foundation = "0.10"
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 platform-windows = { path = "../platform-windows" }
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Threading",

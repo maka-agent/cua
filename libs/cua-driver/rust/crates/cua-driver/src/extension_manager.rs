@@ -3872,7 +3872,11 @@ fn stream_archive_file_at<R: Read>(
         bail!("archive entry declared {expected} bytes but contained {copied}");
     }
     file.sync_all()?;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 fn hash_file_at(directory: &Dir, path: &Path, limit: u64) -> Result<String> {
@@ -3903,7 +3907,11 @@ fn hash_file_at(directory: &Dir, path: &Path, limit: u64) -> Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 fn read_small_file_at(directory: &Dir, path: &Path) -> Result<Vec<u8>> {
@@ -5033,7 +5041,10 @@ fn validate_version_segment(version: &str) -> Result<()> {
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn validate_sha256(label: &str, value: &str) -> Result<()> {
@@ -5079,7 +5090,11 @@ fn hash_open_file(file: &mut fs::File, limit: u64) -> Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 fn unique_name(id: &str) -> String {

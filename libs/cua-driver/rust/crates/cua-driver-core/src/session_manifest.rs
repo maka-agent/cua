@@ -1201,7 +1201,11 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
         digest.update(&bytes);
         Ok(SessionManifest {
             version,
-            sha256: format!("{:x}", digest.finalize()),
+            sha256: digest
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
             expires_unix_ms: expires_after.map(|duration| now_unix_ms() + duration.as_millis()),
             idle_timeout,
             allow,

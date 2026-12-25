@@ -18,7 +18,7 @@ cua-driver-contract = { path = "../cua-driver-contract" }
 cursor-overlay = { path = "../cursor-overlay" }
 sha2 = { workspace = true }
 # tiny-skia for cursor rendering (shared cross-platform)
-tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 clipboard-rs = { version = "0.3.5", features = ["wayland"] }
@@ -47,7 +47,7 @@ atspi = { version = "0.30", default-features = false, features = ["proxies", "wr
 # services. The session a11y bus is what gdbus/pyatspi use and is the only
 # route this crate takes; the CI feature-graph guard keeps `p2p` out.
 atspi-connection = { version = "0.14", default-features = false, features = ["wrappers"] }
-evdev = "0.12"
+evdev = "0.13"
 # Math-expression evaluator for parallel_mouse_drag `fn` paths (y = f(x)).
 meval = "0.2"
 # Native Wayland backend (window enumeration via wlr-foreign-toplevel-management;
@@ -128,7 +128,7 @@ xkeysym = "0.2"
 # Resolve `$XDG_STATE_HOME` (with platform fallback) for persisting the
 # ScreenCast and RemoteDesktop `restore_token`s so users see the consent
 # dialog only once per install, not once per process.
-dirs = "5"
+dirs = "7"
 
 [features]
 default = []

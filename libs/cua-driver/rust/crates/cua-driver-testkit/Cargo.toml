@@ -24,7 +24,7 @@ async-trait = "0.1"
 tokio = { workspace = true }
 # Same version `cua-driver-core` already uses in its own tests, so the fuzz
 # schema-agreement check reuses that build.
-jsonschema = { version = "0.46", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -34,7 +34,7 @@ x11rb = "0.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
-objc2-app-kit = { version = "0.2", features = [
+objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
     "NSRunningApplication",
     "NSWorkspace",
@@ -42,7 +42,7 @@ objc2-app-kit = { version = "0.2", features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     # Job Object: assign every spawned test child to a KILL_ON_JOB_CLOSE job so

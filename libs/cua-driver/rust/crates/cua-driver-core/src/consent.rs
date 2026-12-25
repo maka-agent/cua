@@ -650,7 +650,10 @@ fn digest_resource(adapter_id: &str, resource: &Value) -> String {
         "resource": resource,
     });
     let bytes = serde_json::to_vec(&canonical).expect("serialize protected resource");
-    format!("{:x}", Sha256::digest(bytes))
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn now_unix_ms() -> u128 {
@@ -690,7 +693,10 @@ fn digest_request(request: &ConsentRequest) -> String {
         "expires_unix_ms": request.expires_unix_ms,
     });
     let bytes = serde_json::to_vec(&canonical).expect("serialize protected consent request");
-    format!("{:x}", Sha256::digest(bytes))
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[cfg(test)]

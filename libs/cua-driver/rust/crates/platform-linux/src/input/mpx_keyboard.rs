@@ -288,13 +288,13 @@ impl KeyboardDeliveryReport {
 
 fn create_uinput_keyboard(name: &str) -> Result<VirtualDevice> {
     guarded_uinput_creation(name, |name| {
-        let mut keys = AttributeSet::<Key>::new();
+        let mut keys = AttributeSet::<KeyCode>::new();
         // Every KEY_* code the X keycode range can address, so any keycode the
         // server's keymap resolves to can be emitted, including the modifiers.
         for code in 1..=MAX_EVDEV_KEY {
-            keys.insert(Key::new(code));
+            keys.insert(KeyCode::new(code));
         }
-        Ok(evdev::uinput::VirtualDeviceBuilder::new()?
+        Ok(evdev::uinput::VirtualDevice::builder()?
             .name(name)
             .with_keys(&keys)?
             .build()?)
@@ -552,7 +552,7 @@ impl<'a> Delivery<'a> {
 
     fn write(&mut self, step: KeyStep) -> Result<()> {
         let event = [InputEvent::new(
-            EventType::KEY,
+            EventType::KEY.0,
             step.evdev_code,
             i32::from(step.press),
         )];

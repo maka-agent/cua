@@ -59,15 +59,21 @@ fn fixture_archive_with_legal_bindings(
     } else {
         "bin/cua-perception"
     };
-    let digest = format!("{:x}", Sha256::digest(payload));
+    let hex = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let digest = hex(payload);
     let model = b"fixture-model";
-    let model_digest = format!("{:x}", Sha256::digest(model));
+    let model_digest = hex(model);
     let model_license = b"Fixture model license\n";
-    let model_license_digest = format!("{:x}", Sha256::digest(model_license));
+    let model_license_digest = hex(model_license);
     let notice = b"Copyright Cua contributors\n";
-    let notice_digest = format!("{:x}", Sha256::digest(notice));
+    let notice_digest = hex(notice);
     let corresponding_source = b"source revision integration-fixture\n";
-    let corresponding_source_digest = format!("{:x}", Sha256::digest(corresponding_source));
+    let corresponding_source_digest = hex(corresponding_source);
     let mut manifest_value = json!({
         "schema_version": 1,
         "id": "cua-perception",
@@ -205,8 +211,14 @@ fn review_catalog(
         target,
         archive: archive.file_name().unwrap().to_str().unwrap().to_owned(),
         archive_size: archive_bytes.len() as u64,
-        archive_sha256: format!("{:x}", Sha256::digest(&archive_bytes)),
-        manifest_sha256: format!("{:x}", Sha256::digest(&manifest)),
+        archive_sha256: Sha256::digest(&archive_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        manifest_sha256: Sha256::digest(&manifest)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
         license: "Apache-2.0".to_owned(),
         source: "https://github.com/trycua/cua".to_owned(),
         corresponding_source_uri: "https://github.com/trycua/cua".to_owned(),
@@ -422,7 +434,7 @@ fn signed_catalog_rejects_forgery_before_state_creation() {
             "version": "1.2.3", "target": current_target(),
             "archive": archive.file_name().unwrap().to_str().unwrap(),
             "archive_size": archive_bytes.len(),
-            "archive_sha256": format!("{:x}", Sha256::digest(&archive_bytes)),
+            "archive_sha256": Sha256::digest(&archive_bytes).iter().map(|b| format!("{b:02x}")).collect::<String>(),
             "manifest_sha256": "00".repeat(32), "license": "Apache-2.0",
             "source": "https://github.com/trycua/cua",
             "corresponding_source_uri": "https://github.com/trycua/cua",

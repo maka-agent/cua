@@ -250,7 +250,7 @@ fn install_activation_repin_observer() {
     let block = RcBlock::new(move |note: NonNull<NSNotification>| {
         // SAFETY: AppKit lends the notification for the duration of the block.
         let note = unsafe { note.as_ref() };
-        let Some(info) = (unsafe { note.userInfo() }) else {
+        let Some(info) = note.userInfo() else {
             return;
         };
         let app: *mut AnyObject =
@@ -698,7 +698,10 @@ pub fn send_command(key: CursorKey, cmd: OverlayCommand) {
         return;
     }
     if let Some(tx) = CMD_TX.get() {
-        let _ = tx.try_send(MacMsg::Overlay(OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd })));
+        let _ = tx.try_send(MacMsg::Overlay(OverlayMsg::Cmd(KeyedOverlayCommand {
+            key,
+            cmd,
+        })));
     }
 }
 
@@ -1109,12 +1112,7 @@ unsafe fn create_surface(
         let allocated: *mut AnyObject = msg_send![class!(NSWindow), alloc];
         // NSWindowStyleMaskBorderless = 0
         // NSBackingStoreBuffered = 2
-        let w: *mut AnyObject = msg_send![allocated,
-            initWithContentRect: screen_frame
-            styleMask: 0u64
-            backing: 2u64
-            defer: false
-        ];
+        let w: *mut AnyObject = msg_send![allocated, initWithContentRect: screen_frame, styleMask: 0u64, backing: 2u64, defer: false];
         w
     };
     if win.is_null() {
@@ -1280,8 +1278,10 @@ fn render_loop(
     let mut repin_frames: u32 = 0;
     let mut last_display_check = Instant::now();
     let mut move_seq: HashMap<CursorKey, u64> = HashMap::new();
-    let mut arrival_waiters: HashMap<CursorKey, (u64, tokio::sync::oneshot::Sender<ArrivalOutcome>)> =
-        HashMap::new();
+    let mut arrival_waiters: HashMap<
+        CursorKey,
+        (u64, tokio::sync::oneshot::Sender<ArrivalOutcome>),
+    > = HashMap::new();
     let mut frame_generation: u64 = 0;
 
     loop {
@@ -1361,56 +1361,57 @@ fn render_loop(
                             rs.core.advance_cadence_clock(idle_dt);
                         }
                     }
-                    let mut handle_mac_msg = |map: &mut RenderMap, msg: MacMsg| -> Option<CursorKey> {
-                        match msg {
-                            MacMsg::MoveWithArrival { key, cmd, arrival } => {
-                                let seq = {
-                                    let entry = move_seq.entry(key.clone()).or_default();
-                                    *entry = entry.wrapping_add(1);
-                                    *entry
-                                };
-                                if let Some((_, old_tx)) = arrival_waiters.remove(&key) {
-                                    let _ = old_tx.send(ArrivalOutcome::NotPresented);
-                                }
-                                let applied = apply_msg(
-                                    map,
-                                    OverlayMsg::Cmd(KeyedOverlayCommand {
-                                        key: key.clone(),
-                                        cmd,
-                                    }),
-                                );
-                                if applied.is_some() {
-                                    arrival_waiters.insert(key, (seq, arrival));
-                                } else {
-                                    let _ = arrival.send(ArrivalOutcome::NotPresented);
-                                }
-                                applied
-                            }
-                            MacMsg::Overlay(overlay_msg) => {
-                                match &overlay_msg {
-                                    OverlayMsg::Cmd(KeyedOverlayCommand {
-                                        key,
-                                        cmd:
-                                            OverlayCommand::MoveTo { .. }
-                                            | OverlayCommand::SetEnabled(false),
-                                    }) => {
+                    let mut handle_mac_msg =
+                        |map: &mut RenderMap, msg: MacMsg| -> Option<CursorKey> {
+                            match msg {
+                                MacMsg::MoveWithArrival { key, cmd, arrival } => {
+                                    let seq = {
                                         let entry = move_seq.entry(key.clone()).or_default();
                                         *entry = entry.wrapping_add(1);
-                                        if let Some((_, old_tx)) = arrival_waiters.remove(key) {
-                                            let _ = old_tx.send(ArrivalOutcome::NotPresented);
-                                        }
+                                        *entry
+                                    };
+                                    if let Some((_, old_tx)) = arrival_waiters.remove(&key) {
+                                        let _ = old_tx.send(ArrivalOutcome::NotPresented);
                                     }
-                                    OverlayMsg::Remove(key) => {
-                                        if let Some((_, old_tx)) = arrival_waiters.remove(key) {
-                                            let _ = old_tx.send(ArrivalOutcome::NotPresented);
-                                        }
+                                    let applied = apply_msg(
+                                        map,
+                                        OverlayMsg::Cmd(KeyedOverlayCommand {
+                                            key: key.clone(),
+                                            cmd,
+                                        }),
+                                    );
+                                    if applied.is_some() {
+                                        arrival_waiters.insert(key, (seq, arrival));
+                                    } else {
+                                        let _ = arrival.send(ArrivalOutcome::NotPresented);
                                     }
-                                    _ => {}
+                                    applied
                                 }
-                                apply_msg(map, overlay_msg)
+                                MacMsg::Overlay(overlay_msg) => {
+                                    match &overlay_msg {
+                                        OverlayMsg::Cmd(KeyedOverlayCommand {
+                                            key,
+                                            cmd:
+                                                OverlayCommand::MoveTo { .. }
+                                                | OverlayCommand::SetEnabled(false),
+                                        }) => {
+                                            let entry = move_seq.entry(key.clone()).or_default();
+                                            *entry = entry.wrapping_add(1);
+                                            if let Some((_, old_tx)) = arrival_waiters.remove(key) {
+                                                let _ = old_tx.send(ArrivalOutcome::NotPresented);
+                                            }
+                                        }
+                                        OverlayMsg::Remove(key) => {
+                                            if let Some((_, old_tx)) = arrival_waiters.remove(key) {
+                                                let _ = old_tx.send(ArrivalOutcome::NotPresented);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    apply_msg(map, overlay_msg)
+                                }
                             }
-                        }
-                    };
+                        };
                     // Drain via get-or-create; track the last-touched key so we
                     // can read its pinned_wid after ticking.
                     let mut last_key: Option<CursorKey> = None;
@@ -1597,10 +1598,7 @@ fn render_loop(
             has_pixels = !painted_frames.is_empty();
             painted = has_pixels;
             for (key, seq, hotspot) in arrival_hotspots {
-                if painted_frames
-                    .iter()
-                    .any(|frame| contains(*frame, hotspot))
-                {
+                if painted_frames.iter().any(|frame| contains(*frame, hotspot)) {
                     painted_keys.insert(key, seq);
                 }
             }
@@ -1869,7 +1867,7 @@ unsafe fn apply_frame_z_order(z_order: Option<FrameZOrder>) -> bool {
             for win_ptr in windows {
                 let win = win_ptr as *mut AnyObject;
                 // NSWindowAbove = 1; relativeTo: takes NSInteger (i64 on 64-bit)
-                let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target_wid as i64];
+                let _: () = objc2::msg_send![win, orderWindow: 1i64, relativeTo: target_wid as i64];
                 if raise_front {
                     let _: () = objc2::msg_send![win, orderFrontRegardless];
                 }
@@ -2856,7 +2854,12 @@ mod tests {
         theme.id = "org.apache.maka.cursor.custom".into();
         map.cursors.get_mut("sessA").unwrap().core.theme = Some(std::sync::Arc::new(theme));
         let [l, t, r, b] = paint_bounds(&map).expect("custom theme bounds");
-        assert!(r - l < 400.0 && b - t < 400.0, "got width={} height={}", r - l, b - t);
+        assert!(
+            r - l < 400.0 && b - t < 400.0,
+            "got width={} height={}",
+            r - l,
+            b - t
+        );
     }
 
     #[test]
@@ -2942,10 +2945,22 @@ mod tests {
         assert!(second.arrivals.is_empty());
 
         // Arrival is Presented only when z-order succeeded, pin wasn't rejected, and hotspot painted.
-        assert_eq!(resolve_arrival_outcome(true, false, true), ArrivalOutcome::Presented);
-        assert_eq!(resolve_arrival_outcome(false, false, true), ArrivalOutcome::NotPresented);
-        assert_eq!(resolve_arrival_outcome(true, true, true), ArrivalOutcome::NotPresented);
-        assert_eq!(resolve_arrival_outcome(true, false, false), ArrivalOutcome::NotPresented);
+        assert_eq!(
+            resolve_arrival_outcome(true, false, true),
+            ArrivalOutcome::Presented
+        );
+        assert_eq!(
+            resolve_arrival_outcome(false, false, true),
+            ArrivalOutcome::NotPresented
+        );
+        assert_eq!(
+            resolve_arrival_outcome(true, true, true),
+            ArrivalOutcome::NotPresented
+        );
+        assert_eq!(
+            resolve_arrival_outcome(true, false, false),
+            ArrivalOutcome::NotPresented
+        );
     }
 
     #[test]

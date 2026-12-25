@@ -869,12 +869,9 @@ pub mod macos {
         let Ok(pid) = i32::try_from(pid) else {
             return false;
         };
-        // SAFETY: plain Objective-C messages on a retained
-        // NSRunningApplication; neither requires the main thread.
-        let finished = unsafe {
+        let finished =
             objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-                .is_some_and(|app| app.isFinishedLaunching())
-        };
+                .is_some_and(|app| app.isFinishedLaunching());
         finished
             && window_rows()
                 .iter()
@@ -882,13 +879,11 @@ pub mod macos {
     }
 
     fn frontmost_pid() -> Option<u64> {
-        unsafe {
-            Some(
-                NSWorkspace::sharedWorkspace()
-                    .frontmostApplication()?
-                    .processIdentifier() as u64,
-            )
-        }
+        Some(
+            NSWorkspace::sharedWorkspace()
+                .frontmostApplication()?
+                .processIdentifier() as u64,
+        )
     }
 
     fn main_display_bounds() -> Bounds {

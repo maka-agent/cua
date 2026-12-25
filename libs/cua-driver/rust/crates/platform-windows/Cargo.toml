@@ -21,13 +21,13 @@ getrandom = { workspace = true }
 # insertion-ordered iteration = stable per-session cursor z-order frame to
 # frame (mirrors platform-macos's per-session overlay).
 # tiny-skia for cross-platform cursor rendering (used in overlay.rs on all targets)
-tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 clipboard-rs = "0.3.5"
 cua-driver-core = { path = "../cua-driver-core", features = ["keyring"] }
 image = { workspace = true }
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_UI_Accessibility",
     "Win32_UI_WindowsAndMessaging",

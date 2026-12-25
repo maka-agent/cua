@@ -317,7 +317,7 @@ async fn loopback_audio_captures_generated_output_and_settles_its_session() {
     .expect("SDK close must settle the session-owned recorder");
     eprintln!(
         "AUDIO_LOOPBACK_RESULT {}",
-        json!({"bytes":bytes.len(),"sha256":format!("{:x}",Sha256::digest(&bytes)),
+        json!({"bytes":bytes.len(),"sha256":Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>(),
         "channels":2,"sample_rate":24000,"bits":16,"duration_seconds":duration,
         "tone_hz":frequency,"tone_correlation":tone_correlation,"identical_generated_stereo_channels":true,"duplicate_start_refused":true,"idle_stop_refused":true,"session_cleanup":true,
         "sdk_session_close_cleanup":true,"host_discard_cleanup":true,"same_session_restart_after_discard":true,"capture_policy_preserved_after_discard":true,"start_seconds":start_seconds,"playback_seconds":playback_seconds,"completion_seconds":completion_seconds,"automatic_completion_observed":true,"host_native_completion_observed":true,"new_epoch_cannot_stop_old_capture":true})

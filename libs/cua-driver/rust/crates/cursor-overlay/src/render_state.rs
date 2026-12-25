@@ -1309,6 +1309,7 @@ fn paint_effects_under(
         };
         if let Some(shader) = RadialGradient::new(
             Point::from_xy(gx, gy),
+            0.0,
             Point::from_xy(gx, gy),
             r,
             vec![

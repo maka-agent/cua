@@ -66,12 +66,7 @@ mod native {
 
     unsafe fn window(title: &str, x: f64) -> *mut AnyObject {
         let allocated: *mut AnyObject = msg_send![class!(NSWindow), alloc];
-        let window: *mut AnyObject = msg_send![allocated,
-            initWithContentRect: NSRect::new(NSPoint::new(x, 200.0), NSSize::new(360.0, 240.0))
-            styleMask: 15u64
-            backing: 2u64
-            defer: false
-        ];
+        let window: *mut AnyObject = msg_send![allocated, initWithContentRect: NSRect::new(NSPoint::new(x, 200.0), NSSize::new(360.0, 240.0)), styleMask: 15u64, backing: 2u64, defer: false];
         assert!(!window.is_null());
         let _: () = msg_send![window, setReleasedWhenClosed: false];
         let _: () = msg_send![window, setTitle: &*NSString::from_str(title)];
@@ -82,12 +77,7 @@ mod native {
     unsafe fn pump(app: *mut AnyObject) {
         let until: *mut AnyObject =
             msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.01f64];
-        let event: *mut AnyObject = msg_send![app,
-            nextEventMatchingMask: u64::MAX
-            untilDate: until
-            inMode: &*NSString::from_str("kCFRunLoopDefaultMode")
-            dequeue: true
-        ];
+        let event: *mut AnyObject = msg_send![app, nextEventMatchingMask: u64::MAX, untilDate: until, inMode: &*NSString::from_str("kCFRunLoopDefaultMode"), dequeue: true];
         if !event.is_null() {
             let _: () = msg_send![app, sendEvent: event];
         }
@@ -105,11 +95,7 @@ mod native {
         let submenu: *mut AnyObject = msg_send![class!(NSMenu), new];
         let _: () = msg_send![submenu, setTitle: &*NSString::from_str("Window")];
         let allocated: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
-        let item: *mut AnyObject = msg_send![allocated,
-            initWithTitle: &*NSString::from_str("Minimize")
-            action: sel!(performMiniaturize:)
-            keyEquivalent: &*NSString::from_str("")
-        ];
+        let item: *mut AnyObject = msg_send![allocated, initWithTitle: &*NSString::from_str("Minimize"), action: sel!(performMiniaturize:), keyEquivalent: &*NSString::from_str("")];
         let _: () = msg_send![submenu, addItem: item];
         let _: () = msg_send![root, setSubmenu: submenu];
         let _: () = msg_send![menu, addItem: root];

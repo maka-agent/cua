@@ -253,6 +253,7 @@ pub fn paint_halo(
     }
     let Some(shader) = RadialGradient::new(
         Point::from_xy(cx, cy),
+        0.0,
         Point::from_xy(cx, cy),
         radius,
         HALO_STOPS

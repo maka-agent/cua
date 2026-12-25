@@ -75,7 +75,7 @@ impl SuspendedThread {
 
     fn resume(self) -> windows::core::Result<()> {
         if unsafe { Threading::ResumeThread(*self.0) } == u32::MAX {
-            return Err(Error::from_win32());
+            return Err(Error::from_thread());
         }
         drop(unsafe { std::ptr::read(&std::mem::ManuallyDrop::new(self).0) });
         Ok(())

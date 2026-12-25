@@ -32,13 +32,13 @@ core-graphics = { version = "0.24", features = ["highsierra", "elcapitan"] }
 foreign-types = "0.5"
 libc = "0.2"
 mach2 = "0.6"
-block2 = "0.5"
+block2 = "0.6"
 dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 # objc2 and its AppKit/CoreFoundation bindings
 # Swift-backed NSScreen arrays can encode count as signed NSInteger. The
 # ABI is identical to NSUInteger; retain all other message encoding checks.
-objc2 = { version = "0.5", features = ["relax-sign-encoding"] }
-objc2-foundation = { version = "0.2", features = [
+objc2 = { version = "0.6", features = ["relax-sign-encoding"] }
+objc2-foundation = { version = "0.3", features = [
     "NSArray", "NSEnumerator", "NSString", "NSDictionary", "NSRunLoop",
     "NSThread", "NSObject", "NSValue",
     "NSAppleEventDescriptor", "NSNotification", "NSOperation",
@@ -47,7 +47,7 @@ objc2-foundation = { version = "0.2", features = [
     "NSData",
     "block2", "libc",
 ] }
-objc2-app-kit = { version = "0.2", features = [
+objc2-app-kit = { version = "0.3", features = [
     "NSApplication", "NSWindow", "NSScreen", "NSColor",
     "NSPanel", "NSGraphics", "NSVisualEffectView", "objc2-quartz-core",
     "NSButton", "NSButtonCell", "NSFont", "NSParagraphStyle", "NSAccessibilityProtocols",
@@ -64,7 +64,7 @@ objc2-app-kit = { version = "0.2", features = [
 ] }
 
 # QuartzCore for CALayer
-objc2-quartz-core = { version = "0.2", features = ["CALayer"] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 
 # Native ScreenCaptureKit bindings — used by `video_sckit` to replace the
 # ffmpeg subprocess on macOS. `macos_15_0` enables the `SCRecordingOutput`
@@ -76,10 +76,10 @@ zeroize = { workspace = true }
 getrandom = { workspace = true }
 
 # tiny-skia for cursor rendering
-tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 
 # WebSocket CDP client (used by browser/cdp_client.rs for the page tool)
-tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 futures-util = "0.3"
 
 [dev-dependencies]

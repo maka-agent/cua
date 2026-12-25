@@ -24,7 +24,6 @@ pub use manifest::{ManifestError, ModelManifest, ValidatedManifest};
 use runtime::{InferenceRegion, OnnxBackend};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: &str = "cua-perception/1";
@@ -504,7 +503,7 @@ fn validate_image(image: &ImageInput) -> Result<ValidatedImage, WorkerError> {
         .map_err(|error| map_image_error(error, format))?
         .into_rgb8();
     Ok(ValidatedImage {
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        sha256: crate::manifest::digest(&bytes),
         decoded,
     })
 }
