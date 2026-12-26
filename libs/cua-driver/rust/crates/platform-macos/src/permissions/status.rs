@@ -122,7 +122,7 @@ fn register_with_screen_capture_kit(timeout: std::time::Duration) {
     let spawned = std::thread::Builder::new()
         .name("cua-sr-register".into())
         .spawn(move || {
-            let _ = screencapturekit::prelude::SCShareableContent::get();
+            let _ = crate::sck::SCShareableContent::get();
             let _ = tx.send(());
         });
     if spawned.is_ok() {

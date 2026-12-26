@@ -302,7 +302,7 @@ fn screenshot_window_bytes_shell(window_id: u32) -> anyhow::Result<Vec<u8>> {
 /// Hard ceiling on capture dimensions to avoid unbounded allocations.
 const MAX_CAPTURE_DIM: u32 = 16384;
 
-fn content_rect_usable(rect: screencapturekit::cg::CGRect) -> bool {
+fn content_rect_usable(rect: crate::sck::CGRect) -> bool {
     let w = rect.size.width;
     let h = rect.size.height;
     w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0
@@ -335,8 +335,8 @@ fn checked_image_dim(value: usize, label: &str) -> anyhow::Result<u32> {
 
 /// Owned ScreenCaptureKit filter + stream config for one window id.
 struct WindowCapturePlan {
-    filter: screencapturekit::prelude::SCContentFilter,
-    config: screencapturekit::prelude::SCStreamConfiguration,
+    filter: crate::sck::SCContentFilter,
+    config: crate::sck::SCStreamConfiguration,
     identity: WindowCaptureIdentity,
 }
 
@@ -583,7 +583,7 @@ fn build_window_capture_plan(
     window_id: u32,
     expected_identity: WindowCaptureIdentity,
 ) -> anyhow::Result<std::sync::Arc<WindowCapturePlan>> {
-    use screencapturekit::prelude::SCShareableContent;
+    use crate::sck::SCShareableContent;
 
     let content = SCShareableContent::get()
         .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
@@ -620,7 +620,7 @@ fn build_window_capture_plan(
         );
     }
 
-    let (filter, source_rect) = single_window_filter_and_source_rect(&content, &window);
+    let (filter, source_rect) = single_window_filter_and_source_rect(&content, &window)?;
 
     // Pixel output size = window bounds * point_pixel_scale. When using a
     // display-scoped single-window filter, filter.content_rect() is the whole
@@ -640,7 +640,7 @@ fn build_window_capture_plan(
     let out_w = rounded_pixel_dim(width_pts * scale, "width")?;
     let out_h = rounded_pixel_dim(height_pts * scale, "height")?;
 
-    let config = window_capture_config(out_w, out_h, source_rect);
+    let config = window_capture_config(out_w, out_h, source_rect)?;
 
     Ok(std::sync::Arc::new(WindowCapturePlan {
         filter,
@@ -664,7 +664,7 @@ fn build_window_capture_plan(
 pub(super) fn display_relative_source_rect(
     window: (f64, f64, f64, f64),
     displays: &[(f64, f64, f64, f64)],
-) -> Option<(usize, screencapturekit::cg::CGRect)> {
+) -> Option<(usize, crate::sck::CGRect)> {
     let (wx, wy, ww, wh) = window;
     if !wx.is_finite()
         || !wy.is_finite()
@@ -682,10 +682,7 @@ pub(super) fn display_relative_source_rect(
             continue;
         }
         if wx >= dx && wy >= dy && wx2 <= dx + dw && wy2 <= dy + dh {
-            return Some((
-                idx,
-                screencapturekit::cg::CGRect::new(wx - dx, wy - dy, ww, wh),
-            ));
+            return Some((idx, crate::sck::CGRect::new(wx - dx, wy - dy, ww, wh)));
         }
     }
     None
@@ -697,13 +694,10 @@ pub(super) fn display_relative_source_rect(
 /// affordances or popovers) into the captured frame, which otherwise shrink and
 /// offset the image inside width x height and break pixel coordinate mapping.
 pub(super) fn single_window_filter_and_source_rect(
-    content: &screencapturekit::prelude::SCShareableContent,
-    window: &screencapturekit::prelude::SCWindow,
-) -> (
-    screencapturekit::prelude::SCContentFilter,
-    Option<screencapturekit::cg::CGRect>,
-) {
-    use screencapturekit::prelude::SCContentFilter;
+    content: &crate::sck::SCShareableContent,
+    window: &crate::sck::SCWindow,
+) -> anyhow::Result<(crate::sck::SCContentFilter, Option<crate::sck::CGRect>)> {
+    use crate::sck::SCContentFilter;
 
     let frame = window.frame();
     let displays = content.displays();
@@ -715,33 +709,41 @@ pub(super) fn single_window_filter_and_source_rect(
         })
         .collect();
     if let Some((idx, rect)) = display_relative_source_rect(
-        (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height),
+        (
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        ),
         &display_rects,
     ) {
-        let filter = SCContentFilter::create()
-            .with_display(&displays[idx])
-            .with_including_windows(&[window])
-            .build();
-        return (filter, Some(rect));
+        let filter = SCContentFilter::with_display_including_windows(&displays[idx], &[window])
+            .map_err(|e| {
+                anyhow::anyhow!("SCContentFilter::with_display_including_windows failed: {e}")
+            })?;
+        return Ok((filter, Some(rect)));
     }
-    (SCContentFilter::create().with_window(window).build(), None)
+    let filter = SCContentFilter::with_window(window)
+        .map_err(|e| anyhow::anyhow!("SCContentFilter::with_window failed: {e}"))?;
+    Ok((filter, None))
 }
 
 fn window_capture_config(
     out_w: u32,
     out_h: u32,
-    source_rect: Option<screencapturekit::cg::CGRect>,
-) -> screencapturekit::prelude::SCStreamConfiguration {
-    let config = screencapturekit::prelude::SCStreamConfiguration::new()
+    source_rect: Option<crate::sck::CGRect>,
+) -> anyhow::Result<crate::sck::SCStreamConfiguration> {
+    let config = crate::sck::SCStreamConfiguration::try_new()
+        .map_err(|e| anyhow::anyhow!("SCStreamConfiguration::try_new failed: {e}"))?
         .with_width(out_w)
         .with_height(out_h)
         .with_shows_cursor(false)
         .with_ignores_shadows_single_window(true)
         .with_ignores_shadows_display(true);
-    match source_rect {
+    Ok(match source_rect {
         Some(rect) => config.with_source_rect(rect),
         None => config,
-    }
+    })
 }
 
 /// Single-frame capture from an existing plan, kept as raw RGBA pixels.
@@ -751,9 +753,7 @@ fn capture_window_from_plan(
     window_id: u32,
     plan: &WindowCapturePlan,
 ) -> anyhow::Result<CapturedImage> {
-    use screencapturekit::screenshot_manager::SCScreenshotManager;
-
-    let image = SCScreenshotManager::capture_image(&plan.filter, &plan.config).map_err(|e| {
+    let image = crate::sck::capture_image(&plan.filter, &plan.config).map_err(|e| {
         anyhow::anyhow!("SCScreenshotManager::capture_image failed for window {window_id}: {e}")
     })?;
 
@@ -761,19 +761,13 @@ fn capture_window_from_plan(
 }
 
 /// Encode a ScreenCaptureKit `CGImage` as PNG after checking its geometry.
-fn cgimage_to_png(
-    image: &screencapturekit::screenshot_manager::CGImage,
-    label: &str,
-) -> anyhow::Result<Vec<u8>> {
+fn cgimage_to_png(image: &crate::sck::OwnedCGImage, label: &str) -> anyhow::Result<Vec<u8>> {
     let frame = cgimage_to_rgba(image, label)?;
     cua_driver_core::image_utils::encode_rgba_to_png(&frame.rgba, frame.width, frame.height)
 }
 
 /// Read a ScreenCaptureKit `CGImage`'s RGBA pixels after checking its geometry.
-fn cgimage_to_rgba(
-    image: &screencapturekit::screenshot_manager::CGImage,
-    label: &str,
-) -> anyhow::Result<RgbaFrame> {
+fn cgimage_to_rgba(image: &crate::sck::OwnedCGImage, label: &str) -> anyhow::Result<RgbaFrame> {
     let width = checked_image_dim(image.width(), "CGImage width")?;
     let height = checked_image_dim(image.height(), "CGImage height")?;
     let rgba = cgimage_premultiplied_rgba(image.as_ptr(), width, height, label)?;
@@ -1382,12 +1376,12 @@ pub fn screenshot_display_bytes_excluding_overlay() -> anyhow::Result<(
 }
 
 pub(crate) fn display_filter(
-    content: &screencapturekit::prelude::SCShareableContent,
-    display: &screencapturekit::prelude::SCDisplay,
+    content: &crate::sck::SCShareableContent,
+    display: &crate::sck::SCDisplay,
     pills: crate::confirm_pill::PillWindows,
     overlay: Option<u32>,
-) -> anyhow::Result<screencapturekit::prelude::SCContentFilter> {
-    use screencapturekit::prelude::SCContentFilter;
+) -> anyhow::Result<crate::sck::SCContentFilter> {
+    use crate::sck::SCContentFilter;
 
     let mut excluded = Vec::new();
     let windows;
@@ -1404,10 +1398,8 @@ pub(crate) fn display_filter(
             );
         }
     }
-    Ok(SCContentFilter::create()
-        .with_display(display)
-        .with_excluding_windows(&excluded)
-        .build())
+    SCContentFilter::with_display_excluding_windows(display, &excluded)
+        .map_err(|e| anyhow::anyhow!("SCContentFilter::with_display_excluding_windows failed: {e}"))
 }
 
 /// Main display at native pixel size through a ScreenCaptureKit display
@@ -1421,9 +1413,8 @@ fn screenshot_main_display_sck(
     target: Option<u32>,
     pills: crate::confirm_pill::PillWindows,
 ) -> anyhow::Result<Vec<u8>> {
+    use crate::sck::{capture_image, SCShareableContent, SCStreamConfiguration};
     use core_graphics::display::CGMainDisplayID;
-    use screencapturekit::prelude::{SCShareableContent, SCStreamConfiguration};
-    use screencapturekit::screenshot_manager::SCScreenshotManager;
 
     let content = SCShareableContent::get()
         .map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
@@ -1447,13 +1438,14 @@ fn screenshot_main_display_sck(
         let frame = display.frame();
         (frame.size.width, frame.size.height)
     };
-    let config = SCStreamConfiguration::new()
+    let config = SCStreamConfiguration::try_new()
+        .map_err(|e| anyhow::anyhow!("SCStreamConfiguration::try_new failed: {e}"))?
         .with_width(rounded_pixel_dim(width_pts * scale, "width")?)
         .with_height(rounded_pixel_dim(height_pts * scale, "height")?)
         // `screencapture -x` leaves the hardware pointer out too.
         .with_shows_cursor(false);
 
-    let image = SCScreenshotManager::capture_image(&filter, &config)
+    let image = capture_image(&filter, &config)
         .map_err(|e| anyhow::anyhow!("SCScreenshotManager::capture_image failed: {e}"))?;
     cgimage_to_png(&image, "main display")
 }
@@ -1474,8 +1466,7 @@ fn refuse_without_direct_capture_consent() -> anyhow::Result<()> {
 /// the consent appears there, while the user expects system prompts, and not
 /// later over their window. Returns whether the frame came back.
 pub fn capture_probe_frame() -> bool {
-    use screencapturekit::prelude::{SCShareableContent, SCStreamConfiguration};
-    use screencapturekit::screenshot_manager::SCScreenshotManager;
+    use crate::sck::{capture_image, SCShareableContent, SCStreamConfiguration};
 
     if crate::display_awake::wake_for_capture().is_err() {
         return false;
@@ -1490,11 +1481,14 @@ pub fn capture_probe_frame() -> bool {
     let Ok(filter) = display_filter(&content, &display, guard.windows(), None) else {
         return false;
     };
-    let config = SCStreamConfiguration::new()
+    let Ok(config) = SCStreamConfiguration::try_new() else {
+        return false;
+    };
+    let config = config
         .with_width(16)
         .with_height(16)
         .with_shows_cursor(false);
-    SCScreenshotManager::capture_image(&filter, &config).is_ok()
+    capture_image(&filter, &config).is_ok()
 }
 
 /// Capture the main display and return (base64-encoded PNG, width, height).
@@ -1620,7 +1614,7 @@ mod tests {
     /// still sized like the window, so clicks aimed from it missed by ~37 px.
     #[test]
     fn window_capture_config_leaves_the_pointer_out_at_the_planned_size() {
-        let config = window_capture_config(1240, 900, None);
+        let config = window_capture_config(1240, 900, None).unwrap();
         assert!(!config.shows_cursor());
         assert_eq!((config.width(), config.height()), (1240, 900));
     }
@@ -2165,19 +2159,22 @@ mod tests {
 
     #[test]
     fn display_relative_source_rect_crops_window_on_primary_and_secondary_displays() {
-        let displays = [
-            (0.0, 0.0, 1728.0, 1117.0),
-            (1728.0, -200.0, 2560.0, 1440.0),
-        ];
+        let displays = [(0.0, 0.0, 1728.0, 1117.0), (1728.0, -200.0, 2560.0, 1440.0)];
         let (idx0, r0) =
             display_relative_source_rect((214.0, 112.0, 586.0, 488.0), &displays).unwrap();
         assert_eq!(idx0, 0);
-        assert_eq!((r0.origin.x, r0.origin.y, r0.size.width, r0.size.height), (214.0, 112.0, 586.0, 488.0));
+        assert_eq!(
+            (r0.origin.x, r0.origin.y, r0.size.width, r0.size.height),
+            (214.0, 112.0, 586.0, 488.0)
+        );
 
         let (idx1, r1) =
             display_relative_source_rect((1928.0, 0.0, 800.0, 600.0), &displays).unwrap();
         assert_eq!(idx1, 1);
-        assert_eq!((r1.origin.x, r1.origin.y, r1.size.width, r1.size.height), (200.0, 200.0, 800.0, 600.0));
+        assert_eq!(
+            (r1.origin.x, r1.origin.y, r1.size.width, r1.size.height),
+            (200.0, 200.0, 800.0, 600.0)
+        );
 
         assert!(display_relative_source_rect((1500.0, 100.0, 500.0, 400.0), &displays).is_none());
         assert!(display_relative_source_rect((100.0, 100.0, 0.0, 400.0), &displays).is_none());

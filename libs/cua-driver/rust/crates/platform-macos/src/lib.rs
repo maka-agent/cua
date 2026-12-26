@@ -28,6 +28,8 @@ pub mod browser;
 #[cfg(target_os = "macos")]
 pub mod capture;
 #[cfg(target_os = "macos")]
+pub(crate) mod sck;
+#[cfg(target_os = "macos")]
 pub mod capture_consent;
 #[cfg(target_os = "macos")]
 pub mod confirm_pill;

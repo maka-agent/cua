@@ -6,12 +6,8 @@
 //! Keep native start/stop, both blocking, off the async runtime.
 
 use super::{build_window_capture_plan, current_window_capture_identity, lock_window_plan_cache};
+use crate::sck::{CMTime, SCFrameStatus, SCStream, SCStreamConfiguration, SampleBufferRef};
 use anyhow::{ensure, Context, Result};
-use screencapturekit::cm::SCFrameStatus;
-use screencapturekit::prelude::{
-    CMSampleBuffer, CMSampleBufferExt, CMTime, ErrorHandler, SCStream, SCStreamConfiguration,
-    SCStreamOutputType,
-};
 use std::sync::{mpsc, Once};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
@@ -73,7 +69,7 @@ fn start(
         f64::from_bits(identity.width),
         f64::from_bits(identity.height),
     )?;
-    let config = SCStreamConfiguration::new()
+    let config = SCStreamConfiguration::try_new()?
         .with_width(w)
         .with_height(h)
         .with_queue_depth(3)
@@ -82,39 +78,32 @@ fn start(
         .with_captures_audio(false)
         .with_captures_microphone(false);
     let failed = stop.clone();
-    let mut stream = SCStream::new_with_delegate(
-        &plan.filter,
-        &config,
-        ErrorHandler::new(move |_| {
-            let _ = failed.try_send(());
-        }),
-    );
+    let stream = SCStream::new_with_error_handler(&plan.filter, &config, move |_| {
+        let _ = failed.try_send(());
+    })?;
     let first = Once::new();
     stream
-        .add_output_handler(
-            move |sample: CMSampleBuffer, _: SCStreamOutputType| {
-                // A static window can send a single Started image followed
-                // by Idle markers. A status alone is never proof of pixels.
-                let status = super::frame_status(&sample);
-                let content = status.is_some_and(SCFrameStatus::has_content)
-                    && sample.is_data_ready()
-                    && sample.image_buffer().is_some();
-                first.call_once(|| {
-                    if !content {
-                        eprintln!("cua-driver live: ScreenCaptureKit first sample has no usable image ({status:?})");
-                    }
-                });
-                if content {
-                    paint.send_modify(|n| *n += 1);
-                } else if matches!(
-                    status,
-                    Some(SCFrameStatus::Stopped | SCFrameStatus::Suspended | SCFrameStatus::Blank)
-                ) {
-                    let _ = stop.try_send(());
+        .add_screen_output_handler(move |sample: &SampleBufferRef| {
+            // A static window can send a single Started image followed
+            // by Idle markers. A status alone is never proof of pixels.
+            let status = super::frame_status(sample);
+            let content = status.is_some_and(SCFrameStatus::has_content)
+                && sample.is_data_ready()
+                && sample.image_buffer().is_some();
+            first.call_once(|| {
+                if !content {
+                    eprintln!("cua-driver live: ScreenCaptureKit first sample has no usable image ({status:?})");
                 }
-            },
-            SCStreamOutputType::Screen,
-        )
+            });
+            if content {
+                paint.send_modify(|n| *n += 1);
+            } else if matches!(
+                status,
+                Some(SCFrameStatus::Stopped | SCFrameStatus::Suspended | SCFrameStatus::Blank)
+            ) {
+                let _ = stop.try_send(());
+            }
+        })
         .context("window stream handler refused")?;
     ensure!(
         !ready.is_closed() && current_window_capture_identity(window)? == identity,

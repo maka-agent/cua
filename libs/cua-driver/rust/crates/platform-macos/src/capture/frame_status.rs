@@ -2,18 +2,17 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! ScreenCaptureKit supplies SCStreamFrameInfoStatus as an NSNumber.
-//! screencapturekit 8.0.1's Swift bridge tries to cast it directly to the
-//! enum, which yields nil even for a complete sample. Decode the numeric
-//! value as in Apple's "Capturing screen content in macOS" example.
+//! Decode the numeric value directly as in Apple's "Capturing screen
+//! content in macOS" example.
 
+use crate::sck::{cua_sc_frame_info_status_key, SCFrameStatus, SampleBufferRef};
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     base::{CFType, TCFType},
     dictionary::CFDictionary,
     number::CFNumber,
-    string::{CFString, CFStringRef},
+    string::CFString,
 };
-use screencapturekit::{cm::SCFrameStatus, prelude::CMSampleBuffer};
 use std::ffi::c_void;
 
 #[link(name = "CoreMedia", kind = "framework")]
@@ -21,14 +20,9 @@ extern "C" {
     fn CMSampleBufferGetSampleAttachmentsArray(sample: *mut c_void, create: u8) -> CFArrayRef;
 }
 
-#[link(name = "ScreenCaptureKit", kind = "framework")]
-extern "C" {
-    static SCStreamFrameInfoStatus: CFStringRef;
-}
-
 type Attachments = CFArray<CFDictionary<CFString, CFType>>;
 
-pub(crate) fn frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
+pub(crate) fn frame_status(sample: &SampleBufferRef) -> Option<SCFrameStatus> {
     // SAFETY: the sample owns the array throughout this call. CoreMedia
     // returns null or one attachment dictionary per sample, under Get
     // ownership. Never create or mutate attachments on the callback thread.
@@ -44,8 +38,13 @@ pub(crate) fn frame_status(sample: &CMSampleBuffer) -> Option<SCFrameStatus> {
 
 fn status(attachments: &Attachments) -> Option<SCFrameStatus> {
     let first = attachments.get(0)?;
-    // SAFETY: public, immutable CFString constant on every supported macOS.
-    let value = first.find(unsafe { SCStreamFrameInfoStatus })?;
+    // SAFETY: cua_sc_frame_info_status_key returns SCStreamFrameInfoStatus on
+    // macOS 12.3+ (immutable framework constant) or NULL on older macOS.
+    let key = unsafe { cua_sc_frame_info_status_key() };
+    if key.is_null() {
+        return None;
+    }
+    let value = first.find(key)?;
     SCFrameStatus::from_raw(value.downcast::<CFNumber>()?.to_i32()?)
 }
 
@@ -55,7 +54,9 @@ mod tests {
 
     #[test]
     fn read_numeric_screen_frame_attachments_without_guessing_unknown_status() {
-        let key = unsafe { CFString::wrap_under_get_rule(SCStreamFrameInfoStatus) };
+        let raw_key = unsafe { cua_sc_frame_info_status_key() };
+        assert!(!raw_key.is_null(), "ScreenCaptureKit requires macOS 12.3+");
+        let key = unsafe { CFString::wrap_under_get_rule(raw_key) };
         let decode = |value| {
             let frame = CFDictionary::from_CFType_pairs(&[(key.clone(), value)]);
             status(&CFArray::from_CFTypes(&[frame]))

@@ -3,14 +3,10 @@
 
 use super::{rounded_pixel_dim, window_capture_config, RgbaFrame};
 use crate::confirm_pill::{DisplayCapture, PillWindows};
+use crate::sck::{SCContentFilter, SCShareableContent, SCStream, SampleBufferRef};
 use crate::windows::{window_bounds_by_id, WindowBounds};
 use anyhow::{anyhow, ensure, Context, Result};
 use core_graphics::display::CGDisplay;
-use screencapturekit::{
-    cm::{CMSampleBuffer, CMSampleBufferExt, CMSampleBufferSCExt},
-    prelude::{SCContentFilter, SCShareableContent, SCStream, SCStreamOutputType},
-    stream::StreamCallbacks,
-};
 use std::{
     sync::{Arc, Mutex, Weak},
     time::Instant,
@@ -196,7 +192,7 @@ impl FrameTarget {
                     .into_iter()
                     .find(|w| w.window_id() == id)
                     .with_context(|| format!("window {id} unavailable"))?;
-                Ok((SCContentFilter::create().with_window(&window).build(), None))
+                Ok((SCContentFilter::with_window(&window)?, None))
             }
             Self::Display(id) => {
                 let guard = DisplayCapture::begin();
@@ -239,30 +235,25 @@ fn run(
     super::refuse_without_direct_capture_consent()?;
     let (filter, guard) = target.filter()?;
     let mut size = dimensions(&target.bounds()?)?;
-    let config = |(w, h)| {
-        window_capture_config(w, h, None)
+    let config = |(w, h)| -> Result<_> {
+        Ok(window_capture_config(w, h, None)?
             .with_includes_child_windows(false)
-            .with_fps(10)
+            .with_fps(10))
     };
     let (tx, mut samples) = watch::channel(None);
     let (stop, mut stopped) = watch::channel(None);
-    let delegate = StreamCallbacks::new().on_error(move |error| {
-        stop.send_replace(Some(error.to_string()));
-    });
-    let mut stream = SCStream::new_with_delegate(&filter, &config(size), delegate);
+    let stream = SCStream::new_with_error_handler(&filter, &config(size)?, move |error| {
+        stop.send_replace(Some(error));
+    })?;
     stream
-        .add_output_handler(
-            move |sample: CMSampleBuffer, _| {
-                // The Swift bridge can miss the status attachment on a valid BGRA sample.
-                if sample.frame_status().is_some_and(|s| !s.has_content()) {
-                    return;
-                }
-                if let Some(image) = sample.image_buffer() {
-                    tx.send_replace(Some((Instant::now(), image, sample.scale_factor())));
-                }
-            },
-            SCStreamOutputType::Screen,
-        )
+        .add_screen_output_handler(move |sample: &SampleBufferRef| {
+            if super::frame_status(sample).is_some_and(|s| !s.has_content()) {
+                return;
+            }
+            if let Some(image) = sample.image_buffer() {
+                tx.send_replace(Some((Instant::now(), image, sample.scale_factor())));
+            }
+        })
         .context("cannot attach screen output")?;
     stream.start_capture()?;
     let stream = Arc::new(stream);
@@ -286,7 +277,7 @@ fn run(
             let current = dimensions(&bounds)?;
             if size != current {
                 size = current;
-                stream.update_configuration(&config(size))?;
+                stream.update_configuration(&config(size)?)?;
                 continue;
             }
             let geometry = FrameGeometry {

@@ -27,12 +27,11 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use cua_driver_core::damage_settle::{frame_digest, Armed, DamageSignal, Region};
-use screencapturekit::cm::SCFrameStatus;
-use screencapturekit::prelude::{
-    CGRect, CMSampleBuffer, CMSampleBufferExt, CMSampleBufferSCExt, CMTime, ErrorHandler,
-    SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamOutputType,
+use crate::sck::{
+    CGRect, CMTime, SCContentFilter, SCFrameStatus, SCShareableContent, SCStream,
+    SCStreamConfiguration, SampleBufferRef,
 };
+use cua_driver_core::damage_settle::{frame_digest, Armed, DamageSignal, Region};
 
 use crate::windows::WindowBounds;
 
@@ -173,15 +172,16 @@ fn start(display_id: u32) -> anyhow::Result<Watcher> {
         .into_iter()
         .filter(|app| app.process_id() == own_pid)
         .collect();
-    let filter = SCContentFilter::create()
-        .with_display(&display)
-        .with_excluding_applications(&own_app.iter().collect::<Vec<_>>(), &[])
-        .build();
+    let filter = SCContentFilter::with_display_excluding_applications(
+        &display,
+        &own_app.iter().collect::<Vec<_>>(),
+        &[],
+    )?;
 
     let height = (u64::from(WATCH_WIDTH) * u64::from(display.height())
         / u64::from(display.width().max(1)))
     .max(1) as u32;
-    let config = SCStreamConfiguration::new()
+    let config = SCStreamConfiguration::try_new()?
         .with_width(WATCH_WIDTH)
         .with_height(height)
         .with_shows_cursor(false)
@@ -190,21 +190,14 @@ fn start(display_id: u32) -> anyhow::Result<Watcher> {
 
     let signal = Arc::new(DamageSignal::new());
     let on_error = Arc::clone(&signal);
-    let mut stream = SCStream::new_with_delegate(
-        &filter,
-        &config,
-        ErrorHandler::new(move |error| {
-            tracing::debug!(%error, "damage watch stream stopped");
-            on_error.fail();
-        }),
-    );
+    let stream = SCStream::new_with_error_handler(&filter, &config, move |error| {
+        tracing::debug!(%error, "damage watch stream stopped");
+        on_error.fail();
+    })?;
     let on_frame = Arc::clone(&signal);
     stream
-        .add_output_handler(
-            move |sample: CMSampleBuffer, _: SCStreamOutputType| record_frame(&on_frame, &sample),
-            SCStreamOutputType::Screen,
-        )
-        .ok_or_else(|| anyhow::anyhow!("SCStream did not take the frame handler"))?;
+        .add_screen_output_handler(move |sample: &SampleBufferRef| record_frame(&on_frame, sample))
+        .map_err(|e| anyhow::anyhow!("SCStream did not take the frame handler: {e}"))?;
     stream
         .start_capture()
         .map_err(|e| anyhow::anyhow!("SCStream::start_capture failed: {e}"))?;
@@ -217,7 +210,7 @@ fn start(display_id: u32) -> anyhow::Result<Watcher> {
 
 /// Feed a complete frame's digest and dirty rectangles (frame pixels) to the
 /// signal. Idle frames (nothing changed) carry no image and are skipped.
-fn record_frame(signal: &DamageSignal, sample: &CMSampleBuffer) {
+fn record_frame(signal: &DamageSignal, sample: &SampleBufferRef) {
     if crate::capture::frame_status(sample) != Some(SCFrameStatus::Complete) {
         return;
     }

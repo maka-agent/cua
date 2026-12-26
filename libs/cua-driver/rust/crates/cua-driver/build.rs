@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-// Bake Swift runtime rpaths into the cua-driver binary on macOS.
-//
-// The `screencapturekit` dep ships a small Swift-bridge shim that links
-// against the Swift Concurrency runtime (`@rpath/libswift_Concurrency.dylib`
-// and friends). Its own build.rs emits `cargo:rustc-link-arg=-Wl,-rpath,…`
-// directives, but those only flow through to the binary linker when the
-// emitting crate is the final binary crate — for transitive deps Cargo
-// silently drops them. So we re-emit the same rpaths from here.
 //
 // On Windows, embed the Per-Monitor V2 DPI-awareness manifest so the
 // process sees physical pixels (no DWM coordinate virtualization) at
@@ -28,7 +20,6 @@ fn main() {
         return;
     }
     emit_sdk_framework_search_path();
-    emit_swift_runtime_link_args();
 }
 
 /// Embeds the source revision as `CUA_DRIVER_GIT_SHA` (read by `main` and
@@ -140,68 +131,6 @@ fn emit_sdk_framework_search_path() {
             "cargo:rustc-link-search=framework={}",
             sdk_root.join("System/Library/Frameworks").display()
         );
-    }
-}
-
-fn emit_swift_runtime_link_args() {
-    use std::collections::BTreeSet;
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-
-    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
-
-    let mut dirs = BTreeSet::new();
-
-    // `swiftc` links against the SDK's Swift TBDs on current Xcode releases.
-    // The toolchain runtime directories below contain compatibility libraries,
-    // but are not guaranteed to contain the full Swift runtime surface.
-    if let Some(sdk_root) = active_macos_sdk_root() {
-        let sdk_swift_dir = sdk_root.join("usr/lib/swift");
-        if sdk_swift_dir.is_dir() {
-            println!("cargo:rustc-link-search=native={}", sdk_swift_dir.display());
-        }
-    }
-
-    if let Ok(out) = std::process::Command::new("xcode-select")
-        .arg("-p")
-        .output()
-    {
-        if out.status.success() {
-            let xcode_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let developer_dir = PathBuf::from(xcode_path);
-            for sub in [
-                "Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx",
-                "Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.5/macosx",
-                "Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-6.2/macosx",
-                "usr/lib/swift/macosx",
-                "usr/lib/swift-5.5/macosx",
-                "usr/lib/swift-6.2/macosx",
-            ] {
-                dirs.insert(developer_dir.join(sub));
-            }
-        }
-    }
-
-    if let Ok(out) = Command::new("xcrun").args(["--find", "swiftc"]).output() {
-        if out.status.success() {
-            let swiftc = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim().to_string());
-            if let Some(usr_dir) = swiftc.parent().and_then(Path::parent) {
-                for sub in [
-                    "lib/swift/macosx",
-                    "lib/swift-5.5/macosx",
-                    "lib/swift-6.2/macosx",
-                ] {
-                    dirs.insert(usr_dir.join(sub));
-                }
-            }
-        }
-    }
-
-    for dir in dirs {
-        if dir.is_dir() {
-            println!("cargo:rustc-link-search=native={}", dir.display());
-            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
-        }
     }
 }
 

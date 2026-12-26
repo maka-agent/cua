@@ -66,11 +66,6 @@ objc2-app-kit = { version = "0.3", features = [
 # QuartzCore for CALayer
 objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 
-# Native ScreenCaptureKit bindings — used by `video_sckit` to replace the
-# ffmpeg subprocess on macOS. `macos_15_0` enables the `SCRecordingOutput`
-# convenience that finalises an mp4 in-process, removing the per-binary
-# Screen Recording TCC prompt that subprocess capture would otherwise trip.
-screencapturekit = { version = "8.0.1", features = ["macos_15_0"] }
 security-framework = { version = "3.7.0", default-features = false, features = ["OSX_10_15"] }
 zeroize = { workspace = true }
 getrandom = { workspace = true }
@@ -81,6 +76,9 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 # WebSocket CDP client (used by browser/cdp_client.rs for the page tool)
 tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 futures-util = "0.3"
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 cua-cursor-motion = { path = "../cua-cursor-motion" }

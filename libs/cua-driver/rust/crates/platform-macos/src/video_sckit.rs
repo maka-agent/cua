@@ -38,10 +38,9 @@ use std::time::{Duration, Instant};
 
 use cua_driver_core::video::{VideoBackend, VideoBackendFactory, VideoMetadata};
 
-use screencapturekit::prelude::{SCShareableContent, SCStream, SCStreamConfiguration};
-use screencapturekit::recording_output::{
-    SCRecordingOutput, SCRecordingOutputCodec, SCRecordingOutputConfiguration,
-    SCRecordingOutputDelegate, SCRecordingOutputFileType,
+use crate::sck::{
+    CMTime, SCRecordingOutput, SCRecordingOutputDelegate, SCShareableContent, SCStream,
+    SCStreamConfiguration,
 };
 
 /// Upper bound on how long `stop()` waits for SCRecordingOutput to finish
@@ -193,30 +192,27 @@ impl SckitVideoBackend {
         // gives a native-resolution capture.
         let pixel_width = display.width();
         let pixel_height = display.height();
-        let frame_interval = screencapturekit::cm::CMTime::new(1, 30);
-        let config = SCStreamConfiguration::new()
+        let frame_interval = CMTime::new(1, 30);
+        let config = SCStreamConfiguration::try_new()
+            .map_err(|e| anyhow::anyhow!("SCStreamConfiguration::try_new failed: {e}"))?
             .with_width(pixel_width)
             .with_height(pixel_height)
             .with_minimum_frame_interval(&frame_interval)
             .with_shows_cursor(true);
 
-        let rec_config = SCRecordingOutputConfiguration::new()
-            .with_output_url(output_path)
-            .with_video_codec(SCRecordingOutputCodec::H264)
-            .with_output_file_type(SCRecordingOutputFileType::MP4);
-
         let finish = Arc::new(RecordingFinishSignal::default());
         let recording =
-            SCRecordingOutput::new_with_delegate(&rec_config, FinishDelegate(finish.clone()))
+            SCRecordingOutput::new_mp4_h264(output_path, FinishDelegate(finish.clone()))
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                "SCRecordingOutput::new_with_delegate returned nil — macOS 15.0+ is required for \
-                 native ScreenCaptureKit video; older macOS needs to use the ffmpeg \
-                 backend (currently disabled on macOS)."
-            )
+                        "SCRecordingOutput::new_mp4_h264 returned nil — macOS 15.0+ is required for                          native ScreenCaptureKit video; older macOS needs to use the ffmpeg                          backend (currently disabled on macOS)."
+                    )
                 })?;
 
-        let stream = Arc::new(SCStream::new(&filter, &config));
+        let stream = Arc::new(
+            SCStream::new(&filter, &config)
+                .map_err(|e| anyhow::anyhow!("SCStream::new failed: {e}"))?,
+        );
         stream
             .add_recording_output(&recording)
             .map_err(|e| anyhow::anyhow!("SCStream::add_recording_output failed: {e}"))?;
