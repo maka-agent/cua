@@ -289,7 +289,7 @@ impl InstalledCatalog {
             ));
         }
         for entry in &self.entries {
-            if entry.config.adapter == config.adapter && entry.config != *config {
+            if entry.config.adapter == config.adapter && !entry.config.matches_normalized(config) {
                 return Err(CatalogError::Refused(
                     "selected adapter installation differs".into(),
                 ));

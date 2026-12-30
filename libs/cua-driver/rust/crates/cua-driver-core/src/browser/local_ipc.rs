@@ -27,6 +27,89 @@ mod platform;
 pub(crate) use platform::LocalListener;
 pub use platform::LocalStream;
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WindowsDirectoryPolicy {
+    CurrentUserOnly,
+    UserProfileParent,
+}
+
+#[cfg(any(windows, test))]
+pub(super) const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+#[cfg(any(windows, test))]
+pub(super) const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+#[cfg(any(windows, test))]
+pub(super) const INHERIT_ONLY_ACE: u8 = 0x08;
+#[cfg(any(windows, test))]
+pub(super) const INHERITED_ACE: u8 = 0x10;
+#[cfg(windows)]
+pub(super) const SE_DACL_PROTECTED: u16 = 0x1000;
+#[cfg(any(windows, test))]
+pub(super) const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
+#[cfg(any(windows, test))]
+pub(super) const GENERIC_ALL: u32 = 0x1000_0000;
+#[cfg(any(windows, test))]
+pub(super) const DIRECTORY_WRITE_OR_MUTATE_MASK: u32 =
+    0x0002          // FILE_ADD_FILE / FILE_WRITE_DATA
+    | 0x0004        // FILE_ADD_SUBDIRECTORY / FILE_APPEND_DATA
+    | 0x0010        // FILE_WRITE_EA
+    | 0x0040        // FILE_DELETE_CHILD
+    | 0x0100        // FILE_WRITE_ATTRIBUTES
+    | 0x0001_0000   // DELETE
+    | 0x0004_0000   // WRITE_DAC
+    | 0x0008_0000   // WRITE_OWNER
+    | 0x1000_0000   // GENERIC_ALL
+    | 0x4000_0000;  // GENERIC_WRITE
+
+#[cfg(any(windows, test))]
+pub(super) fn validate_windows_owner(
+    owner_sid: &str,
+    expected_sid: &str,
+    policy: WindowsDirectoryPolicy,
+) -> bool {
+    owner_sid.eq_ignore_ascii_case(expected_sid)
+        || (matches!(policy, WindowsDirectoryPolicy::UserProfileParent)
+            && matches!(owner_sid, "S-1-5-18" | "S-1-5-32-544"))
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn should_skip_windows_ace(
+    kind: u8,
+    flags: u8,
+    policy: WindowsDirectoryPolicy,
+) -> bool {
+    matches!(policy, WindowsDirectoryPolicy::UserProfileParent)
+        && (kind == ACCESS_DENIED_ACE_TYPE || flags & INHERIT_ONLY_ACE != 0)
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn evaluate_windows_allowed_ace(
+    flags: u8,
+    mask: u32,
+    sid: &str,
+    expected_sid: &str,
+    policy: WindowsDirectoryPolicy,
+) -> Result<bool, IpcError> {
+    let grants_user_full = if sid.eq_ignore_ascii_case(expected_sid) {
+        flags & INHERIT_ONLY_ACE == 0
+            && (mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS || mask & GENERIC_ALL != 0)
+    } else if matches!(policy, WindowsDirectoryPolicy::UserProfileParent)
+        && matches!(sid, "S-1-5-18" | "S-1-5-32-544")
+    {
+        false
+    } else if matches!(policy, WindowsDirectoryPolicy::UserProfileParent)
+        && mask & DIRECTORY_WRITE_OR_MUTATE_MASK == 0
+    {
+        false
+    } else {
+        return Err(rejected("Windows private IPC ACL grants another principal"));
+    };
+    if matches!(policy, WindowsDirectoryPolicy::CurrentUserOnly) && flags & INHERITED_ACE != 0 {
+        return Err(rejected("Windows private IPC ACL inherited an ACE"));
+    }
+    Ok(grants_user_full)
+}
+
 const MAX_LOCAL_FRAME: usize = 64 * 1024 * 1024;
 const MAX_DESCRIPTOR: u64 = 64 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -483,6 +566,29 @@ pub(crate) fn replace_private_installation_file(path: &Path, bytes: &[u8]) -> Re
     }
 }
 
+pub(crate) fn replace_installation_file(path: &Path, bytes: &[u8]) -> Result<(), IpcError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| rejected("installation file lacks parent"))?;
+    platform::validate_installation_parent(parent)?;
+    let temporary = parent.join(format!(".maka-install-{}.pending", uuid::Uuid::new_v4()));
+    let mut file = platform::create_installation_file(&temporary)?;
+    let identity = platform::file_identity(&file)?;
+    let write = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok::<(), IpcError>(())
+    })();
+    drop(file);
+    match write.and_then(|()| std::fs::rename(&temporary, path).map_err(Into::into)) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = platform::remove_owned_file(&temporary, &identity);
+            Err(error)
+        }
+    }
+}
+
 pub(crate) fn create_installation_file(
     path: &Path,
     bytes: &[u8],
@@ -508,6 +614,48 @@ pub(crate) fn create_installation_file(
         return Err(error);
     }
     Ok(CreatedInstallationFile {
+        path: path.to_owned(),
+        identity,
+    })
+}
+
+pub(crate) struct CreatedExportFile {
+    path: PathBuf,
+    identity: platform::FileIdentity,
+}
+impl CreatedExportFile {
+    pub(crate) fn rollback(self) -> Result<(), IpcError> {
+        platform::remove_export_file(&self.path, &self.identity)
+    }
+}
+
+/// Atomically publish a static extension export file into a user-chosen directory
+/// without imposing private IPC DACL constraints, preserving no-overwrite atomic
+/// publication and identity-checked rollback.
+pub(crate) fn create_export_file(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<CreatedExportFile, IpcError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| rejected("export file lacks parent"))?;
+    let temporary = parent.join(format!(".maka-export-{}.pending", uuid::Uuid::new_v4()));
+    let mut file = platform::create_export_temp_file(&temporary)?;
+    let identity = platform::file_identity(&file)?;
+    let write = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok::<(), IpcError>(())
+    })();
+    drop(file);
+    let publication = write.and_then(|()| std::fs::hard_link(&temporary, path).map_err(Into::into));
+    let cleanup = platform::remove_export_file(&temporary, &identity);
+    publication?;
+    if let Err(error) = cleanup {
+        let _ = platform::remove_export_file(path, &identity);
+        return Err(error);
+    }
+    Ok(CreatedExportFile {
         path: path.to_owned(),
         identity,
     })
@@ -835,6 +983,190 @@ mod tests {
         assert!(read_json(&mut oversized).await.is_err());
         let mut partial = std::io::Cursor::new([1_u8, 2]);
         assert!(read_json(&mut partial).await.is_err());
+    }
+
+    #[test]
+    fn windows_current_user_only_policy_remains_strict() {
+        let user = "S-1-5-21-1000-2000-3000-1001";
+        assert!(validate_windows_owner(
+            user,
+            user,
+            WindowsDirectoryPolicy::CurrentUserOnly
+        ));
+        assert!(!validate_windows_owner(
+            "S-1-5-18",
+            user,
+            WindowsDirectoryPolicy::CurrentUserOnly
+        ));
+        assert!(!should_skip_windows_ace(
+            ACCESS_DENIED_ACE_TYPE,
+            0,
+            WindowsDirectoryPolicy::CurrentUserOnly
+        ));
+        assert!(!should_skip_windows_ace(
+            ACCESS_ALLOWED_ACE_TYPE,
+            INHERIT_ONLY_ACE,
+            WindowsDirectoryPolicy::CurrentUserOnly
+        ));
+        assert!(evaluate_windows_allowed_ace(
+            0,
+            FILE_ALL_ACCESS,
+            user,
+            user,
+            WindowsDirectoryPolicy::CurrentUserOnly,
+        )
+        .unwrap());
+        // Inherited ACE is rejected on CurrentUserOnly.
+        assert!(evaluate_windows_allowed_ace(
+            INHERITED_ACE,
+            FILE_ALL_ACCESS,
+            user,
+            user,
+            WindowsDirectoryPolicy::CurrentUserOnly,
+        )
+        .is_err());
+        // SYSTEM, read-only other user, and unmapped SIDs are all rejected on CurrentUserOnly.
+        assert!(evaluate_windows_allowed_ace(
+            0,
+            FILE_ALL_ACCESS,
+            "S-1-5-18",
+            user,
+            WindowsDirectoryPolicy::CurrentUserOnly,
+        )
+        .is_err());
+        assert!(evaluate_windows_allowed_ace(
+            0,
+            0x0012_0089,
+            "S-1-5-32-545",
+            user,
+            WindowsDirectoryPolicy::CurrentUserOnly,
+        )
+        .is_err());
+        assert!(evaluate_windows_allowed_ace(
+            0,
+            FILE_ALL_ACCESS,
+            "S-1-5-21-9999-1009",
+            user,
+            WindowsDirectoryPolicy::CurrentUserOnly,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn windows_user_profile_parent_policy_allows_safe_profile_aces_and_rejects_other_writers() {
+        let user = "S-1-5-21-1000-2000-3000-1001";
+        let policy = WindowsDirectoryPolicy::UserProfileParent;
+        assert!(validate_windows_owner(user, user, policy));
+        assert!(validate_windows_owner("S-1-5-18", user, policy));
+        assert!(validate_windows_owner("S-1-5-32-544", user, policy));
+        assert!(!validate_windows_owner("S-1-5-32-545", user, policy));
+
+        // Deny ACEs and inherit-only ACEs (e.g. CREATOR OWNER) are skipped.
+        assert!(should_skip_windows_ace(ACCESS_DENIED_ACE_TYPE, 0, policy));
+        assert!(should_skip_windows_ace(
+            ACCESS_ALLOWED_ACE_TYPE,
+            INHERIT_ONLY_ACE,
+            policy
+        ));
+        assert!(!should_skip_windows_ace(
+            ACCESS_ALLOWED_ACE_TYPE,
+            INHERITED_ACE,
+            policy
+        ));
+
+        // Current user full control (even inherited) satisfies user_full.
+        assert!(evaluate_windows_allowed_ace(
+            INHERITED_ACE,
+            FILE_ALL_ACCESS,
+            user,
+            user,
+            policy,
+        )
+        .unwrap());
+        // Inherit-only current user ACE never counts as active user_full.
+        assert!(!evaluate_windows_allowed_ace(
+            INHERIT_ONLY_ACE,
+            FILE_ALL_ACCESS,
+            user,
+            user,
+            policy,
+        )
+        .unwrap());
+
+        // SYSTEM and Administrators full control are allowed.
+        for admin_sid in ["S-1-5-18", "S-1-5-32-544"] {
+            assert!(!evaluate_windows_allowed_ace(
+                INHERITED_ACE,
+                FILE_ALL_ACCESS,
+                admin_sid,
+                user,
+                policy,
+            )
+            .unwrap());
+        }
+
+        // Read/execute-only ACE for non-privileged or unmapped principals (e.g. AppContainer / orphaned RX SID) is allowed.
+        let file_generic_read_execute = 0x0012_00a9;
+        for sid in ["S-1-15-2-1", "S-1-5-21-1000-2000-3000-1099"] {
+            assert!(!evaluate_windows_allowed_ace(
+                INHERITED_ACE,
+                file_generic_read_execute,
+                sid,
+                user,
+                policy,
+            )
+            .unwrap());
+        }
+
+        // Any non-privileged principal (including unmapped/AppContainer SIDs) with write/delete/ACL-mutation bits is refused.
+        for sid in ["S-1-5-32-545", "S-1-15-2-1", "S-1-5-21-1000-2000-3000-1099"] {
+            for dangerous_mask in [
+                0x0002,        // FILE_ADD_FILE
+                0x0004,        // FILE_ADD_SUBDIRECTORY
+                0x0010,        // FILE_WRITE_EA
+                0x0040,        // FILE_DELETE_CHILD
+                0x0100,        // FILE_WRITE_ATTRIBUTES
+                0x0001_0000,   // DELETE
+                0x0004_0000,   // WRITE_DAC
+                0x0008_0000,   // WRITE_OWNER
+                0x1000_0000,   // GENERIC_ALL
+                0x4000_0000,   // GENERIC_WRITE
+            ] {
+                assert!(
+                    evaluate_windows_allowed_ace(
+                        INHERITED_ACE,
+                        dangerous_mask,
+                        sid,
+                        user,
+                        policy,
+                    )
+                    .is_err(),
+                    "expected sid {sid} mask {dangerous_mask:#x} to be refused"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn create_export_file_publishes_atomically_and_refuses_rolling_back_replaced_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        let created = create_export_file(&path, br#"{"v":1}"#).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"v":1}"#);
+        // No pending temporary files remain.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // Second create on the same path refuses to overwrite.
+        assert!(create_export_file(&path, br#"{"v":2}"#).is_err());
+        // Rollback removes our own created file.
+        created.rollback().unwrap();
+        assert!(!path.exists());
+
+        // Replacing the file before rollback makes identity check refuse deletion.
+        let created2 = create_export_file(&path, br#"{"v":1}"#).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, br#"{"v":999}"#).unwrap();
+        assert!(created2.rollback().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"v":999}"#);
     }
 }
 

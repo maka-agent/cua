@@ -217,3 +217,149 @@ test('debugger.send and debugger.onEvent preserve child sessionId for OOPIF fram
   assert.equal(forwarded.payload.sessionId, 'child-session-1');
   assert.equal(forwarded.payload.method, 'DOM.documentUpdated');
 });
+
+test('onDisconnect surfaces lastError/port.error via console.error, badge, and title, then recovers on reconnect or manual disconnect', () => {
+  const badgeTexts = [];
+  const badgeColors = [];
+  const titles = [];
+  const logged = [];
+  const origConsoleError = console.error;
+  console.error = (...args) => logged.push(args.join(' '));
+
+  try {
+    let onDisconnect = null;
+    let currentPort = null;
+    let nextPortError = null;
+    const api = {
+      runtime: {
+        id: 'fnfmlnagfkpoeadlbbojdeidoapkdihk',
+        lastError: null,
+        getManifest: () => ({ version: '0.1.0' }),
+        connectNative: () => {
+          currentPort = {
+            error: nextPortError,
+            postMessage: () => {},
+            disconnect: () => {
+              // Simulate a browser invoking onDisconnect synchronously on manual disconnect.
+              onDisconnect?.();
+            },
+            onMessage: { addListener: () => {} },
+            onDisconnect: {
+              addListener: (fn) => {
+                onDisconnect = fn;
+              },
+            },
+          };
+          return currentPort;
+        },
+      },
+      action: {
+        setBadgeText: (v) => badgeTexts.push(v.text),
+        setBadgeBackgroundColor: (v) => badgeColors.push(v.color),
+        setTitle: (v) => titles.push(v.title),
+        onClicked: { addListener: () => {} },
+      },
+      debugger: {
+        detach: async () => {},
+        onEvent: { addListener: () => {} },
+        onDetach: { addListener: () => {} },
+      },
+      tabs: {
+        onRemoved: { addListener: () => {} },
+        onActivated: { addListener: () => {} },
+      },
+      downloads: {
+        onCreated: { addListener: () => {} },
+        onChanged: { addListener: () => {} },
+      },
+    };
+
+    const connector = createConnector(api);
+    connector.registerListeners();
+    connector.connect();
+    assert.equal(badgeTexts.at(-1), 'ON');
+    assert.equal(badgeColors.at(-1), '#16a34a');
+    assert.equal(titles.at(-1), 'Connect Maka browser transport');
+
+    // Unexpected disconnect reads api.runtime.lastError.message.
+    api.runtime.lastError = { message: 'Specified native messaging host not found.' };
+    onDisconnect();
+    assert.equal(badgeTexts.at(-1), '!');
+    assert.equal(badgeColors.at(-1), '#dc2626');
+    assert.match(titles.at(-1), /Specified native messaging host not found./);
+    assert.ok(logged.some((line) => line.includes('Specified native messaging host not found.')));
+
+    // Reconnecting restores connected badge and default title.
+    api.runtime.lastError = null;
+    nextPortError = { message: 'Native host has exited.' };
+    connector.connect();
+    assert.equal(badgeTexts.at(-1), 'ON');
+    assert.equal(badgeColors.at(-1), '#16a34a');
+    assert.equal(titles.at(-1), 'Connect Maka browser transport');
+
+    // Unexpected disconnect without lastError falls back to port.error.message.
+    onDisconnect();
+    assert.equal(badgeTexts.at(-1), '!');
+    assert.equal(badgeColors.at(-1), '#dc2626');
+    assert.match(titles.at(-1), /Native host has exited./);
+    assert.ok(logged.some((line) => line.includes('Native host has exited.')));
+
+    // Manual disconnect clears badge, restores default title, and does not log an error.
+    nextPortError = null;
+    connector.connect();
+    const errorCountBeforeManual = logged.length;
+    connector.disconnect();
+    assert.equal(logged.length, errorCountBeforeManual);
+    assert.equal(badgeTexts.at(-1), '');
+    assert.equal(titles.at(-1), 'Connect Maka browser transport');
+  } finally {
+    console.error = origConsoleError;
+  }
+});
+
+test('connectNative synchronous failure updates error badge/title and logs on icon click without swallowing', () => {
+  const badgeTexts = [];
+  const badgeColors = [];
+  const titles = [];
+  const logged = [];
+  let onClicked = null;
+  const origConsoleError = console.error;
+  console.error = (...args) => logged.push(args.join(' '));
+
+  try {
+    const api = {
+      runtime: {
+        id: 'fnfmlnagfkpoeadlbbojdeidoapkdihk',
+        connectNative: () => {
+          throw new Error('native messaging disabled by policy');
+        },
+      },
+      action: {
+        setBadgeText: (v) => badgeTexts.push(v.text),
+        setBadgeBackgroundColor: (v) => badgeColors.push(v.color),
+        setTitle: (v) => titles.push(v.title),
+        onClicked: {
+          addListener: (fn) => {
+            onClicked = fn;
+          },
+        },
+      },
+      debugger: { onEvent: { addListener: () => {} }, onDetach: { addListener: () => {} } },
+      tabs: { onRemoved: { addListener: () => {} }, onActivated: { addListener: () => {} } },
+      downloads: { onCreated: { addListener: () => {} }, onChanged: { addListener: () => {} } },
+    };
+
+    const connector = createConnector(api);
+    connector.registerListeners();
+
+    assert.throws(() => connector.connect(), /native messaging disabled by policy/);
+    assert.equal(badgeTexts.at(-1), '!');
+    assert.equal(badgeColors.at(-1), '#dc2626');
+    assert.match(titles.at(-1), /native messaging disabled by policy/);
+
+    onClicked();
+    assert.ok(logged.some((line) => line.includes('native messaging disabled by policy')));
+  } finally {
+    console.error = origConsoleError;
+  }
+});

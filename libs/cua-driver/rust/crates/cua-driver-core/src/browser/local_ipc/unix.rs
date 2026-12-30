@@ -208,6 +208,36 @@ pub(super) fn create_private_file(path: &Path) -> Result<File, IpcError> {
     Ok(file)
 }
 
+pub(super) fn create_export_temp_file(path: &Path) -> Result<File, IpcError> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(Into::into)
+}
+
+pub(super) fn remove_export_file(path: &Path, expected: &FileIdentity) -> Result<(), IpcError> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(rejected("export path is not a regular file"));
+    }
+    let actual = file_identity(&file)?;
+    drop(file);
+    if &actual != expected {
+        return Err(rejected("refusing to remove replaced export file"));
+    }
+    fs::remove_file(path).map_err(Into::into)
+}
+
 fn secure_new_directory(path: &Path) -> Result<(), IpcError> {
     let file = OpenOptions::new()
         .read(true)

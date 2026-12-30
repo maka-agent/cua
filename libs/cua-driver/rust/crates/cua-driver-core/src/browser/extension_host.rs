@@ -91,28 +91,45 @@ impl AdapterRegistration {
         arguments: &[OsString],
         platform: Platform,
     ) -> Result<Option<ExtensionInvocation>, HostError> {
-        if arguments.first().and_then(|arg| arg.to_str()) != Some(self.extension.origin.as_str()) {
-            return Ok(None);
-        }
+        let origin = self.extension.origin.as_str();
+        let is_origin = |arg: &OsString| arg.to_str() == Some(origin);
         let parent_window = match arguments {
-            [_] => None,
-            [_, extra] if platform == Platform::Windows => {
-                let number = extra
-                    .to_str()
-                    .and_then(|text| text.strip_prefix("--parent-window="))
-                    .filter(|number| {
-                        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-                    })
-                    .ok_or(HostError::InvalidInvocation)?;
-                Some(number.parse().map_err(|_| HostError::InvalidInvocation)?)
+            [only] if is_origin(only) => None,
+            [first, second] if is_origin(first) => {
+                if platform != Platform::Windows {
+                    return Err(HostError::InvalidInvocation);
+                }
+                Some(parse_parent_window(second).ok_or(HostError::InvalidInvocation)?)
             }
-            _ => return Err(HostError::InvalidInvocation),
+            [first, second] if is_origin(second) => {
+                if platform != Platform::Windows {
+                    return Err(HostError::InvalidInvocation);
+                }
+                Some(parse_parent_window(first).ok_or(HostError::InvalidInvocation)?)
+            }
+            args if args.iter().any(is_origin) => return Err(HostError::InvalidInvocation),
+            _ => return Ok(None),
         };
         Ok(Some(ExtensionInvocation {
             host_name: self.host_name.clone(),
             declared_origin: self.extension.origin.clone(),
             parent_window,
         }))
+    }
+}
+
+fn parse_parent_window(arg: &OsString) -> Option<i128> {
+    let number = arg.to_str()?.strip_prefix("--parent-window=")?;
+    if let Some(digits) = number.strip_prefix('-') {
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        number.parse::<i64>().ok().map(i128::from)
+    } else {
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        number.parse::<u64>().ok().map(i128::from)
     }
 }
 
@@ -138,7 +155,7 @@ pub(crate) struct ExtensionInvocation {
     pub(crate) host_name: String,
     pub(crate) declared_origin: String,
     /// Chrome's optional Windows parent-window value is metadata, not authority.
-    pub(crate) parent_window: Option<u64>,
+    pub(crate) parent_window: Option<i128>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -201,6 +218,20 @@ pub(crate) struct InstalledHostConfig {
     pub(crate) handoff: Option<super::host_handoff::BrowserFamily>,
 }
 
+impl InstalledHostConfig {
+    pub(crate) fn matches_normalized(&self, other: &Self) -> bool {
+        self.protocol == other.protocol
+            && self.adapter == other.adapter
+            && self.expected_extension_id == other.expected_extension_id
+            && self.handoff == other.handoff
+            && super::paths_match_ignoring_windows_verbatim(&self.executable, &other.executable)
+            && super::paths_match_ignoring_windows_verbatim(
+                &self.private_state_directory,
+                &other.private_state_directory,
+            )
+    }
+}
+
 pub(crate) fn installed_sidecar_path(executable: &Path) -> Result<PathBuf, HostError> {
     absolute_unicode(executable)?;
     if executable.file_name().is_none() {
@@ -231,6 +262,22 @@ pub(crate) fn installed_adapter_path(
 pub(crate) enum ExistingRegistration {
     Create,
     Unchanged,
+    Replace,
+}
+
+fn normalize_json_path_fields(value: &serde_json::Value, fields: &[&str]) -> serde_json::Value {
+    let mut normalized = value.clone();
+    if let Some(map) = normalized.as_object_mut() {
+        for field in fields {
+            if let Some(serde_json::Value::String(raw)) = map.get_mut(*field) {
+                let stripped = super::strip_windows_verbatim_str(raw);
+                if stripped.as_ref() != raw.as_str() {
+                    *raw = stripped.into_owned();
+                }
+            }
+        }
+    }
+    normalized
 }
 
 impl RegistrationPlan {
@@ -244,10 +291,15 @@ impl RegistrationPlan {
         let expected: serde_json::Value = serde_json::from_str(&self.sidecar_json)?;
         let current: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|_| HostError::RegistrationConflict)?;
-        if current != expected {
-            return Err(HostError::RegistrationConflict);
+        if current == expected {
+            return Ok(ExistingRegistration::Unchanged);
         }
-        Ok(ExistingRegistration::Unchanged)
+        if normalize_json_path_fields(&current, &["executable", "privateStateDirectory"])
+            == normalize_json_path_fields(&expected, &["executable", "privateStateDirectory"])
+        {
+            return Ok(ExistingRegistration::Replace);
+        }
+        Err(HostError::RegistrationConflict)
     }
     /// A future installer must check before writing; changed entries refuse.
     pub(crate) fn inspect_existing_manifest(
@@ -260,10 +312,15 @@ impl RegistrationPlan {
         let expected: serde_json::Value = serde_json::from_str(&self.manifest_json)?;
         let current: serde_json::Value =
             serde_json::from_slice(bytes).map_err(|_| HostError::RegistrationConflict)?;
-        if current != expected {
-            return Err(HostError::RegistrationConflict);
+        if current == expected {
+            return Ok(ExistingRegistration::Unchanged);
         }
-        Ok(ExistingRegistration::Unchanged)
+        if normalize_json_path_fields(&current, &["path"])
+            == normalize_json_path_fields(&expected, &["path"])
+        {
+            return Ok(ExistingRegistration::Replace);
+        }
+        Err(HostError::RegistrationConflict)
     }
 
     #[cfg(any(windows, test))]
@@ -274,6 +331,12 @@ impl RegistrationPlan {
         match (&self.registry, existing) {
             (Some(entry), Some(value)) if entry.value == value => {
                 Ok(ExistingRegistration::Unchanged)
+            }
+            (Some(entry), Some(value))
+                if super::strip_windows_verbatim_str(value)
+                    == super::strip_windows_verbatim_str(&entry.value) =>
+            {
+                Ok(ExistingRegistration::Replace)
             }
             (_, None) => Ok(ExistingRegistration::Create),
             _ => Err(HostError::RegistrationConflict),
@@ -319,7 +382,7 @@ pub(crate) fn registration_plan(
     let manifest = ExtensionManifest {
         name: adapter.host_name.clone(),
         description: "Maka browser connector".to_owned(),
-        path: executable.to_owned(),
+        path: super::strip_windows_verbatim_str(executable).into_owned(),
         kind: "stdio",
         allowed_origins: vec![adapter.extension.origin.clone()],
     };
@@ -329,7 +392,8 @@ pub(crate) fn registration_plan(
                 "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\{}",
                 adapter.host_name
             ),
-            value: absolute_unicode(&manifest_path)?.to_owned(),
+            value: super::strip_windows_verbatim_str(absolute_unicode(&manifest_path)?)
+                .into_owned(),
         })
     } else {
         None
@@ -542,7 +606,7 @@ pub(crate) fn merge_maka_manifest(
     let manifest = ExtensionManifest {
         name: MAKA_HOST_NAME.to_owned(),
         description: "Maka browser connector".to_owned(),
-        path: executable.to_owned(),
+        path: super::strip_windows_verbatim_str(executable).into_owned(),
         kind: "stdio",
         allowed_origins: origins,
     };
@@ -598,33 +662,72 @@ mod tests {
     #[test]
     fn windows_parent_window_is_optional_decimal_metadata_only() {
         let origin: OsString = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".into();
-        assert_eq!(
-            maka()
-                .invocation(
-                    &[origin.clone(), "--parent-window=0".into()],
-                    Platform::Windows
-                )
-                .unwrap()
-                .unwrap()
-                .parent_window,
-            Some(0)
-        );
+        for (raw, expected) in [
+            ("--parent-window=0", 0_i128),
+            ("--parent-window=123456", 123_456_i128),
+            ("--parent-window=-1", -1_i128),
+            ("--parent-window=-9223372036854775808", i128::from(i64::MIN)),
+            (
+                "--parent-window=18446744073709551615",
+                i128::from(u64::MAX),
+            ),
+        ] {
+            assert_eq!(
+                maka()
+                    .invocation(&[origin.clone(), raw.into()], Platform::Windows)
+                    .unwrap()
+                    .unwrap()
+                    .parent_window,
+                Some(expected),
+                "after origin: {raw}"
+            );
+            assert_eq!(
+                maka()
+                    .invocation(&[raw.into(), origin.clone()], Platform::Windows)
+                    .unwrap()
+                    .unwrap()
+                    .parent_window,
+                Some(expected),
+                "before origin: {raw}"
+            );
+        }
         for extra in [
             "--parent-window=+1",
-            "--parent-window=-1",
+            "--parent-window=-",
+            "--parent-window=--1",
             "--parent-window=",
             "--parent-window=18446744073709551616",
+            "--parent-window=-9223372036854775809",
             "--silent-debugger-extension-api",
         ] {
             assert!(
                 maka()
                     .invocation(&[origin.clone(), extra.into()], Platform::Windows)
                     .is_err(),
-                "unexpected invocation {extra}"
+                "unexpected invocation after origin: {extra}"
+            );
+            assert!(
+                maka()
+                    .invocation(&[extra.into(), origin.clone()], Platform::Windows)
+                    .is_err(),
+                "unexpected invocation before origin: {extra}"
             );
         }
         assert!(maka()
-            .invocation(&[origin, "--parent-window=0".into()], Platform::Linux)
+            .invocation(
+                &[
+                    "--parent-window=1".into(),
+                    origin.clone(),
+                    "--parent-window=2".into()
+                ],
+                Platform::Windows
+            )
+            .is_err());
+        assert!(maka()
+            .invocation(&[origin.clone(), "--parent-window=0".into()], Platform::Linux)
+            .is_err());
+        assert!(maka()
+            .invocation(&["--parent-window=0".into(), origin], Platform::Linux)
             .is_err());
     }
 
@@ -793,5 +896,84 @@ mod tests {
             linux_targets[3].profile_root,
             dir.path().join("custom-xdg").join("microsoft-edge")
         );
+    }
+
+    #[test]
+    fn legacy_windows_verbatim_chatgpt_registrations_request_replace_while_real_conflicts_refuse() {
+        let manifest_path = PathBuf::from(
+            r"C:\Users\Alice\AppData\Local\MakaBrowserConnectors\com.openai.codexextension.json",
+        );
+        let expected_cfg = InstalledHostConfig {
+            handoff: None,
+            protocol: 1,
+            adapter: "com.openai.codexextension".to_owned(),
+            expected_extension_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            executable: PathBuf::from(r"C:\Users\Alice\maka.exe"),
+            private_state_directory: PathBuf::from(
+                r"C:\Users\Alice\AppData\Local\MakaBrowserConnectors",
+            ),
+        };
+        let manifest_json = serde_json::to_string_pretty(&ExtensionManifest {
+            name: "com.openai.codexextension".to_owned(),
+            description: "Maka browser connector".to_owned(),
+            path: r"C:\Users\Alice\maka.exe".to_owned(),
+            kind: "stdio",
+            allowed_origins: vec![
+                "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".to_owned()
+            ],
+        })
+        .unwrap();
+        let sidecar_json = serde_json::to_string_pretty(&expected_cfg).unwrap();
+        let plan = RegistrationPlan {
+            manifest_path: manifest_path.clone(),
+            manifest_json,
+            registry: Some(RegistryEntry {
+                key: r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.openai.codexextension"
+                    .to_owned(),
+                value: manifest_path.to_str().unwrap().to_owned(),
+            }),
+            sidecar_path: PathBuf::from(
+                r"C:\Users\Alice\maka.browser-connectors\com.openai.codexextension.json",
+            ),
+            sidecar_json,
+        };
+
+        let mut legacy_manifest: serde_json::Value =
+            serde_json::from_str(&plan.manifest_json).unwrap();
+        legacy_manifest["path"] = serde_json::json!(r"\\?\C:\Users\Alice\maka.exe");
+        assert_eq!(
+            plan.inspect_existing_manifest(Some(&serde_json::to_vec(&legacy_manifest).unwrap()))
+                .unwrap(),
+            ExistingRegistration::Replace
+        );
+
+        let mut legacy_sidecar: serde_json::Value =
+            serde_json::from_str(&plan.sidecar_json).unwrap();
+        legacy_sidecar["executable"] = serde_json::json!(r"\\?\C:\Users\Alice\maka.exe");
+        legacy_sidecar["privateStateDirectory"] = serde_json::json!(
+            r"\\?\C:\Users\Alice\AppData\Local\MakaBrowserConnectors"
+        );
+        assert_eq!(
+            plan.inspect_existing_sidecar(Some(&serde_json::to_vec(&legacy_sidecar).unwrap()))
+                .unwrap(),
+            ExistingRegistration::Replace
+        );
+
+        let legacy_cfg: InstalledHostConfig = serde_json::from_value(legacy_sidecar).unwrap();
+        assert!(legacy_cfg.matches_normalized(&expected_cfg));
+
+        let legacy_reg = format!(r"\\?\{}", plan.registry.as_ref().unwrap().value);
+        assert_eq!(
+            plan.inspect_existing_registry_value(Some(&legacy_reg))
+                .unwrap(),
+            ExistingRegistration::Replace
+        );
+
+        // Different executable path still refuses as conflict.
+        legacy_manifest["path"] = serde_json::json!(r"\\?\C:\Other\maka.exe");
+        assert!(matches!(
+            plan.inspect_existing_manifest(Some(&serde_json::to_vec(&legacy_manifest).unwrap())),
+            Err(HostError::RegistrationConflict)
+        ));
     }
 }

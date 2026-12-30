@@ -82,10 +82,9 @@ pub(super) fn current_home() -> Result<PathBuf, InstallError> {
     let home = std::env::var_os("HOME");
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE");
-    let home =
-        std::fs::canonicalize(PathBuf::from(home.ok_or_else(|| {
-            InstallError::Refused("user home is unavailable".to_owned())
-        })?))?;
+    let home = std::fs::canonicalize(PathBuf::from(home.ok_or_else(|| {
+        InstallError::Refused("user home is unavailable".to_owned())
+    })?))?;
     Ok(home)
 }
 
@@ -153,8 +152,13 @@ fn install_entries(plan: RegistrationPlan) -> Result<InstallReport, InstallError
         )?;
     }
     let sidecar_existing = existing(&plan.sidecar_path)?;
+    let manifest_existing = if register {
+        existing(&plan.manifest_path)?
+    } else {
+        None
+    };
     let manifest_action = if register {
-        Some(plan.inspect_existing_manifest(existing(&plan.manifest_path)?.as_deref())?)
+        Some(plan.inspect_existing_manifest(manifest_existing.as_deref())?)
     } else {
         None
     };
@@ -175,28 +179,41 @@ fn install_entries(plan: RegistrationPlan) -> Result<InstallReport, InstallError
         None
     };
     // Selected legacy migration commits independently. If a later write fails,
-    // roll back only this transaction's new files, preserving the migrated registration.
+    // roll back only this transaction's new or replaced files, preserving the migrated registration.
     let migrated = mutation.migrate_legacy_for(&sidecar.adapter)?;
     let sidecar_existing = existing(&plan.sidecar_path)?;
     let sidecar_action = plan.inspect_existing_sidecar(sidecar_existing.as_deref())?;
     let mut created: Vec<CreatedInstallationFile> = Vec::new();
+    let mut replaced: Vec<(&Path, Vec<u8>)> = Vec::new();
     let mut unchanged = 0;
     let writes = (|| {
         let mut entries = vec![(
             sidecar_action,
-            &plan.sidecar_path,
+            plan.sidecar_path.as_path(),
             plan.sidecar_json.as_bytes(),
+            sidecar_existing.as_deref(),
         )];
         if let Some(action) = manifest_action {
-            entries.push((action, &plan.manifest_path, plan.manifest_json.as_bytes()));
+            entries.push((
+                action,
+                plan.manifest_path.as_path(),
+                plan.manifest_json.as_bytes(),
+                manifest_existing.as_deref(),
+            ));
         }
-        for (action, path, bytes) in entries {
+        for (action, path, bytes, previous) in entries {
             match action {
                 ExistingRegistration::Create => {
                     created.push(local_ipc::create_installation_file(path, bytes)?)
                 }
+                ExistingRegistration::Replace => {
+                    local_ipc::replace_installation_file(path, bytes)?;
+                    if let Some(previous) = previous {
+                        replaced.push((path, previous.to_vec()));
+                    }
+                }
                 ExistingRegistration::Unchanged => {
-                    if !migrated || path != &plan.sidecar_path {
+                    if !migrated || path != plan.sidecar_path.as_path() {
                         unchanged += 1;
                     }
                 }
@@ -207,6 +224,12 @@ fn install_entries(plan: RegistrationPlan) -> Result<InstallReport, InstallError
             Some(ExistingRegistration::Create) => {
                 registry::create_exact(plan.registry.as_ref().expect("Windows plan checked above"))?
             }
+            Some(ExistingRegistration::Replace) => registry::replace_exact(
+                plan.registry.as_ref().expect("Windows plan checked above"),
+                registry_existing
+                    .as_deref()
+                    .expect("Replace requires existing registry value"),
+            )?,
             Some(ExistingRegistration::Unchanged) => unchanged += 1,
             None => {}
         }
@@ -214,6 +237,11 @@ fn install_entries(plan: RegistrationPlan) -> Result<InstallReport, InstallError
     })();
     if let Err(error) = writes {
         let mut cleanup = Vec::new();
+        for (path, previous) in replaced.into_iter().rev() {
+            if let Err(err) = local_ipc::replace_installation_file(path, &previous) {
+                cleanup.push(err.to_string());
+            }
+        }
         for file in created.into_iter().rev() {
             if let Err(error) = file.rollback() {
                 cleanup.push(error.to_string());
@@ -228,9 +256,13 @@ fn install_entries(plan: RegistrationPlan) -> Result<InstallReport, InstallError
             )))
         };
     }
-    let count = created.len() + usize::from(migrated);
+    let count = created.len() + replaced.len() + usize::from(migrated);
     #[cfg(windows)]
-    let count = count + usize::from(registry_action == Some(ExistingRegistration::Create));
+    let count = count
+        + usize::from(matches!(
+            registry_action,
+            Some(ExistingRegistration::Create | ExistingRegistration::Replace)
+        ));
     Ok(InstallReport {
         created_entries: count,
         unchanged_entries: unchanged,
@@ -337,6 +369,7 @@ fn read_existing_manifest(path: &Path) -> Result<Option<Vec<u8>>, InstallError> 
     Ok(Some(buf))
 }
 
+#[cfg(any(unix, test))]
 fn write_manifest_atomic(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
     let parent = path
         .parent()
@@ -466,15 +499,26 @@ fn manifest_matches_executable(recorded: &Path, expected_executable: &Path) -> b
     if recorded == expected_executable {
         return true;
     }
+    if let (Some(a), Some(b)) = (recorded.to_str(), expected_executable.to_str()) {
+        if super::strip_windows_verbatim_str(a) == super::strip_windows_verbatim_str(b) {
+            return true;
+        }
+    }
     match (
-        std::fs::canonicalize(recorded),
-        std::fs::canonicalize(expected_executable),
+        super::canonical_host_path(recorded),
+        super::canonical_host_path(expected_executable),
     ) {
         (Ok(a), Ok(b)) => a == b,
         (Ok(a), Err(_)) => a == expected_executable,
         (Err(_), Ok(b)) => recorded == b,
         (Err(_), Err(_)) => false,
     }
+}
+
+#[cfg(any(windows, test))]
+fn registry_value_matches_manifest(existing: &str, expected_manifest: &str) -> bool {
+    super::strip_windows_verbatim_str(existing)
+        == super::strip_windows_verbatim_str(expected_manifest)
 }
 
 #[cfg(any(unix, test))]
@@ -621,7 +665,7 @@ fn sync_maka_current_user(
     extra_dev_ids: &[String],
     mode: SyncMode,
 ) -> Result<SyncReport, InstallError> {
-    let executable = std::fs::canonicalize(std::env::current_exe()?)?;
+    let executable = super::canonical_host_path(&std::env::current_exe()?)?;
     let runtime_dir = local_ipc::current_user_runtime_directory()?;
     #[cfg(target_os = "macos")]
     {
@@ -687,12 +731,13 @@ fn sync_maka_current_user(
                     false
                 }
                 Some(json) => {
-                    write_manifest_atomic(&manifest_path, json.as_bytes())?;
+                    local_ipc::replace_private_installation_file(&manifest_path, json.as_bytes())?;
                     report.updated_entries += 1;
                     true
                 }
             };
-        let manifest_str = manifest_path
+        let manifest_display_path = super::strip_windows_verbatim_path(&manifest_path);
+        let manifest_str = manifest_display_path
             .to_str()
             .ok_or_else(|| InstallError::Refused("manifest path is not Unicode".to_owned()))?
             .to_owned();
@@ -719,7 +764,8 @@ fn sync_maka_current_user(
             if manifest_written {
                 match current.as_deref() {
                     Some(previous) => {
-                        let _ = write_manifest_atomic(&manifest_path, previous);
+                        let _ =
+                            local_ipc::replace_private_installation_file(&manifest_path, previous);
                     }
                     None => {
                         let _ = std::fs::remove_file(&manifest_path);
@@ -776,7 +822,8 @@ pub(crate) fn uninstall_current_user() -> Result<(), InstallError> {
             None
         };
         let manifest_path = runtime_dir.join(format!("{MAKA_HOST_NAME}.json"));
-        let manifest_str = manifest_path
+        let manifest_display_path = super::strip_windows_verbatim_path(&manifest_path);
+        let manifest_str = manifest_display_path
             .to_str()
             .ok_or_else(|| InstallError::Refused("manifest path is not Unicode".to_owned()))?
             .to_owned();
@@ -794,17 +841,20 @@ pub(crate) fn uninstall_current_user() -> Result<(), InstallError> {
         };
         let mut keys_to_remove = Vec::new();
         for (_, key) in extension_host::chromium_windows_registry_targets(MAKA_HOST_NAME) {
-            let entry = extension_host::RegistryEntry {
-                key,
+            let probe = extension_host::RegistryEntry {
+                key: key.clone(),
                 value: manifest_str.clone(),
             };
-            if let Some(existing) = registry::read(&entry)? {
-                if existing != manifest_str {
+            if let Some(existing) = registry::read(&probe)? {
+                if !registry_value_matches_manifest(&existing, &manifest_str) {
                     return Err(InstallError::Refused(
                         "refusing to remove a changed registry registration".to_owned(),
                     ));
                 }
-                keys_to_remove.push(entry);
+                keys_to_remove.push(extension_host::RegistryEntry {
+                    key,
+                    value: existing,
+                });
             }
         }
         // Phase 2: remove validated registry keys and manifest.
@@ -859,12 +909,14 @@ fn selected_installation(
     executable: &Path,
     expected_adapter: &str,
 ) -> Result<(InstalledHostConfig, Vec<u8>), InstallError> {
-    let sidecar_path = extension_host::installed_adapter_path(executable, expected_adapter)?;
+    let expected_executable = std::fs::canonicalize(executable)?;
+    let sidecar_path =
+        extension_host::installed_adapter_path(&expected_executable, expected_adapter)?;
     let bytes = local_ipc::load_private_installation_config(&sidecar_path)?;
     let installed: InstalledHostConfig = serde_json::from_slice(&bytes)?;
     if installed.protocol != 1
         || installed.adapter != expected_adapter
-        || std::fs::canonicalize(&installed.executable)? != executable
+        || std::fs::canonicalize(&installed.executable)? != expected_executable
     {
         return Err(InstallError::Refused(
             "sidecar is not the exact explicitly selected executable registration".to_owned(),
@@ -895,14 +947,17 @@ fn uninstall_entries(
     let manifest = existing(&plan.manifest_path)?;
     plan.inspect_existing_manifest(manifest.as_deref())?;
     #[cfg(windows)]
-    let registry_present = {
+    let registry_to_remove = {
         let entry = plan
             .registry
             .as_ref()
             .ok_or_else(|| InstallError::Refused("Windows registry plan is absent".to_owned()))?;
         let value = registry::read(entry)?;
         plan.inspect_existing_registry_value(value.as_deref())?;
-        value.is_some()
+        value.map(|actual| extension_host::RegistryEntry {
+            key: entry.key.clone(),
+            value: actual,
+        })
     };
     // Refuse changed browser registrations before selected legacy migration
     // removes its source. The guard also spans the resulting exact-slot removal.
@@ -910,20 +965,35 @@ fn uninstall_entries(
     let (_, selected_bytes) = selected_installation(&installed.executable, &installed.adapter)?;
     plan.inspect_existing_sidecar(Some(&selected_bytes))?;
     #[cfg(windows)]
-    if registry_present {
-        registry::remove_exact(plan.registry.as_ref().expect("Windows plan checked above"))?;
+    if let Some(entry) = registry_to_remove.as_ref() {
+        registry::remove_exact(entry)?;
     }
-    if manifest.is_some() {
+    if let Some(manifest_bytes) = manifest.as_deref() {
         local_ipc::remove_exact_installation_file(
             &plan.manifest_path,
-            &serde_json::from_str::<Value>(&plan.manifest_json)?,
+            &serde_json::from_slice::<Value>(manifest_bytes)?,
         )?;
     }
     local_ipc::remove_exact_installation_file(
         &plan.sidecar_path,
-        &serde_json::from_str::<Value>(&plan.sidecar_json)?,
+        &serde_json::from_slice::<Value>(&selected_bytes)?,
     )?;
     Ok(())
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn export_extension(destination: &Path) -> Result<InstallReport, InstallError> {
@@ -932,7 +1002,25 @@ fn export_extension(destination: &Path) -> Result<InstallReport, InstallError> {
             "extension export directory must be absolute".to_owned(),
         ));
     }
-    local_ipc::ensure_installation_directory(destination)?;
+    match std::fs::symlink_metadata(destination) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err(InstallError::Refused(
+                    "extension export directory is not a regular directory".to_owned(),
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(destination)?;
+            let meta = std::fs::symlink_metadata(destination)?;
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err(InstallError::Refused(
+                    "extension export directory is not a regular directory".to_owned(),
+                ));
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
     for entry in std::fs::read_dir(destination)? {
         let name = entry?.file_name();
         if !assets::EXTENSION_ASSETS
@@ -948,25 +1036,37 @@ fn export_extension(destination: &Path) -> Result<InstallReport, InstallError> {
     let mut unchanged = 0;
     for (name, body) in assets::EXTENSION_ASSETS {
         let path = destination.join(name);
-        match existing(&path)? {
-            None => missing.push((path, *body)),
-            Some(bytes) if bytes.as_slice() == *body => unchanged += 1,
-            Some(_) => {
-                return Err(InstallError::Refused(
-                    "refusing to overwrite changed extension source".to_owned(),
-                ));
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push((path, *body));
+            }
+            Err(error) => return Err(error.into()),
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                    return Err(InstallError::Refused(
+                        "refusing to overwrite non-regular extension source".to_owned(),
+                    ));
+                }
+                let bytes = std::fs::read(&path)?;
+                if bytes.as_slice() == *body {
+                    unchanged += 1;
+                } else {
+                    return Err(InstallError::Refused(
+                        "refusing to overwrite changed extension source".to_owned(),
+                    ));
+                }
             }
         }
     }
-    let mut created = Vec::new();
+    let mut created: Vec<local_ipc::CreatedExportFile> = Vec::new();
     for (path, body) in missing {
-        match local_ipc::create_installation_file(&path, body) {
+        match local_ipc::create_export_file(&path, body) {
             Ok(file) => created.push(file),
             Err(error) => {
                 let mut cleanup = Vec::new();
                 for file in created.into_iter().rev() {
-                    if let Err(error) = file.rollback() {
-                        cleanup.push(error.to_string());
+                    if let Err(err) = file.rollback() {
+                        cleanup.push(err.to_string());
                     }
                 }
                 return if cleanup.is_empty() {
@@ -1377,6 +1477,44 @@ mod registry {
             RegSetValueExW(key.0, std::ptr::null(), 0, 1, data.as_ptr().cast(), bytes)
         })
     }
+    pub(super) fn replace_exact(
+        entry: &RegistryEntry,
+        expected_old: &str,
+    ) -> Result<(), InstallError> {
+        let name = subkey(entry)?;
+        let mut key = std::ptr::null_mut();
+        // SAFETY: open only the current-user registration value for this plan.
+        status(unsafe {
+            RegOpenKeyExW(
+                CURRENT_USER,
+                name.as_ptr(),
+                0,
+                1 | 2 | SELECTED_VIEW,
+                &mut key,
+            )
+        })?;
+        let key = OwnedKey(key);
+        match value(key.0)?.as_deref() {
+            Some(actual) if actual == entry.value.as_str() => return Ok(()),
+            Some(actual) if actual == expected_old => {}
+            _ => {
+                return Err(InstallError::Refused(
+                    "refusing to overwrite a changed extension-host registry value".to_owned(),
+                ));
+            }
+        }
+        let data = entry
+            .value
+            .encode_utf16()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let bytes = u32::try_from(data.len() * 2)
+            .map_err(|_| InstallError::Refused("registry path exceeds byte range".to_owned()))?;
+        // SAFETY: data remains allocated for its complete UTF-16 byte count.
+        status(unsafe {
+            RegSetValueExW(key.0, std::ptr::null(), 0, 1, data.as_ptr().cast(), bytes)
+        })
+    }
     pub(super) fn remove_exact(entry: &RegistryEntry) -> Result<(), InstallError> {
         let name = subkey(entry)?;
         let mut key = std::ptr::null_mut();
@@ -1405,7 +1543,6 @@ mod registry {
         let name = subkey(entry)?;
         let mut slots = Vec::new();
         for (root, view, label) in [
-            (CURRENT_USER, VIEW_32, "HKCU32"),
             (LOCAL_MACHINE, VIEW_32, "HKLM32"),
             (LOCAL_MACHINE, VIEW_64, "HKLM64"),
         ] {
@@ -2139,9 +2276,11 @@ mod tests {
 
     #[test]
     fn alternate_windows_view_or_system_manifest_prevents_shadow_install() {
-        assert!(
-            matches!(refuse_alternate_presence(&[AlternateRegistration{location:"HKCU32 selected namespace".to_owned(),present:true}]),Err(InstallError::Refused(message)) if message.contains("refusing to shadow or bypass"))
-        );
+        for location in ["HKLM32 selected namespace", "HKLM64 selected namespace"] {
+            assert!(
+                matches!(refuse_alternate_presence(&[AlternateRegistration{location:location.to_owned(),present:true}]),Err(InstallError::Refused(message)) if message.contains("refusing to shadow or bypass"))
+            );
+        }
         for platform in [Platform::Linux, Platform::Macos] {
             let path =
                 system_manifest(platform, super::super::extension_process::CHATGPT_HOST_NAME)
@@ -2505,5 +2644,65 @@ mod tests {
         )
         .unwrap();
         assert!(!manifest_path.exists());
+    }
+
+    #[test]
+    fn export_extension_writes_custom_directory_without_private_ipc_dacl_and_stays_safe() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("custom").join("maka-ext");
+        let first = export_extension(&nested).unwrap();
+        assert_eq!(first.created_entries, assets::EXTENSION_ASSETS.len());
+        assert_eq!(first.unchanged_entries, 0);
+
+        // Re-running into the same directory is idempotent.
+        let second = export_extension(&nested).unwrap();
+        assert_eq!(second.created_entries, 0);
+        assert_eq!(second.unchanged_entries, assets::EXTENSION_ASSETS.len());
+
+        // Existing standard-mode directory (e.g. user-created 0755) is accepted.
+        let prebuilt = root.path().join("prebuilt");
+        std::fs::create_dir(&prebuilt).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&prebuilt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let report = export_extension(&prebuilt).unwrap();
+        assert_eq!(report.created_entries, assets::EXTENSION_ASSETS.len());
+
+        // Relative path is refused.
+        assert!(export_extension(Path::new("relative-ext-dir")).is_err());
+
+        // Unrelated file in destination is refused.
+        std::fs::write(prebuilt.join("extra.txt"), b"nope").unwrap();
+        assert!(export_extension(&prebuilt).is_err());
+        std::fs::remove_file(prebuilt.join("extra.txt")).unwrap();
+
+        // Modified extension file is refused.
+        std::fs::write(prebuilt.join("manifest.json"), b"{}").unwrap();
+        assert!(export_extension(&prebuilt).is_err());
+    }
+
+    #[test]
+    fn windows_verbatim_registry_and_manifest_paths_match_normalized_paths() {
+        let normalized_manifest =
+            r"C:\Users\Alice\AppData\Local\MakaBrowserConnectors\org.apache.maka.browser_connector.json";
+        let verbatim_manifest = format!(r"\\?\{normalized_manifest}");
+        assert!(registry_value_matches_manifest(
+            &verbatim_manifest,
+            normalized_manifest
+        ));
+        assert!(registry_value_matches_manifest(
+            normalized_manifest,
+            normalized_manifest
+        ));
+        assert!(!registry_value_matches_manifest(
+            r"C:\Other\org.apache.maka.browser_connector.json",
+            normalized_manifest
+        ));
+        assert!(manifest_matches_executable(
+            Path::new(r"\\?\C:\Users\Alice\maka.exe"),
+            Path::new(r"C:\Users\Alice\maka.exe"),
+        ));
     }
 }

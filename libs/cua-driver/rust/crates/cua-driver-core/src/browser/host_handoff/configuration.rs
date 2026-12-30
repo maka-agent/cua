@@ -91,7 +91,7 @@ impl ConfiguredHandoff {
         for browser in [super::BrowserFamily::Chrome, super::BrowserFamily::Chromium] {
             if let Some(mut config) = Self::captured(browser)? {
                 if config.has_pending_registration()? {
-                    config.config.executable = std::fs::canonicalize(executable)?;
+                    config.config.executable = crate::browser::canonical_host_path(executable)?;
                     return Ok(Some(config));
                 }
             }

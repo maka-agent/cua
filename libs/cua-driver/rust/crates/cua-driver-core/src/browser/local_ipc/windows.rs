@@ -24,7 +24,6 @@ type Handle = *mut c_void;
 const INVALID_HANDLE: Handle = -1_isize as Handle;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
 
 #[repr(C)]
 struct SecurityAttributes {
@@ -271,12 +270,7 @@ fn attributes(descriptor: &OwnedLocal) -> SecurityAttributes {
     }
 }
 
-enum DirectoryPolicy {
-    CurrentUserOnly,
-    UserProfileParent,
-}
-
-fn validate_acl(path: &Path, policy: DirectoryPolicy) -> Result<(), IpcError> {
+fn validate_acl(path: &Path, policy: WindowsDirectoryPolicy) -> Result<(), IpcError> {
     let expected = current_sid()?;
     let name = wide(path)?;
     let mut owner = std::ptr::null_mut();
@@ -299,7 +293,10 @@ fn validate_acl(path: &Path, policy: DirectoryPolicy) -> Result<(), IpcError> {
         return Err(io::Error::from_raw_os_error(error as i32).into());
     }
     let descriptor = OwnedLocal(descriptor);
-    if owner.is_null() || dacl.is_null() || !sid_text(owner)?.eq_ignore_ascii_case(&expected) {
+    if owner.is_null()
+        || dacl.is_null()
+        || !validate_windows_owner(&sid_text(owner)?, &expected, policy)
+    {
         return Err(rejected(
             "Windows private IPC object owner or DACL is invalid",
         ));
@@ -310,7 +307,8 @@ fn validate_acl(path: &Path, policy: DirectoryPolicy) -> Result<(), IpcError> {
     if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
-    if matches!(policy, DirectoryPolicy::CurrentUserOnly) && control & 0x1000 == 0 {
+    if matches!(policy, WindowsDirectoryPolicy::CurrentUserOnly) && control & SE_DACL_PROTECTED == 0
+    {
         return Err(rejected("Windows private IPC DACL is not protected"));
     }
     let mut information = AclSizeInformation {
@@ -344,7 +342,10 @@ fn validate_acl(path: &Path, policy: DirectoryPolicy) -> Result<(), IpcError> {
         }
         // SAFETY: GetAce returned a live ACE within the retained extension ACL.
         let header = unsafe { std::ptr::read_unaligned(ace.cast::<AceHeader>()) };
-        if header.kind != 0 || header.size < 16 {
+        if should_skip_windows_ace(header.kind, header.flags, policy) {
+            continue;
+        }
+        if header.kind != ACCESS_ALLOWED_ACE_TYPE || header.size < 16 {
             return Err(rejected(
                 "Windows private IPC ACL contains an unexpected ACE",
             ));
@@ -353,16 +354,8 @@ fn validate_acl(path: &Path, policy: DirectoryPolicy) -> Result<(), IpcError> {
         let mask = unsafe { std::ptr::read_unaligned(ace.cast::<u8>().add(4).cast::<u32>()) };
         // SAFETY: allowed ACEs place their validated SID after header and mask.
         let sid = sid_text(unsafe { ace.cast::<u8>().add(8).cast() })?;
-        if sid.eq_ignore_ascii_case(&expected) {
-            user_full |= mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS || mask & 0x1000_0000 != 0;
-        } else if matches!(policy, DirectoryPolicy::UserProfileParent)
-            && matches!(sid.as_str(), "S-1-5-18" | "S-1-5-32-544")
-        {
-        } else {
-            return Err(rejected("Windows private IPC ACL grants another principal"));
-        }
-        if matches!(policy, DirectoryPolicy::CurrentUserOnly) && header.flags & 0x10 != 0 {
-            return Err(rejected("Windows private IPC ACL inherited an ACE"));
+        if evaluate_windows_allowed_ace(header.flags, mask, &sid, &expected, policy)? {
+            user_full = true;
         }
     }
     if !user_full {
@@ -403,7 +396,7 @@ pub(super) fn validate_directory(path: &Path) -> Result<(), IpcError> {
     if !fs::symlink_metadata(path)?.is_dir() {
         return Err(rejected("Windows private IPC directory is not a directory"));
     }
-    validate_acl(path, DirectoryPolicy::CurrentUserOnly)
+    validate_acl(path, WindowsDirectoryPolicy::CurrentUserOnly)
 }
 
 #[allow(dead_code)]
@@ -529,7 +522,7 @@ pub(super) fn ensure_directory(path: &Path) -> Result<(), IpcError> {
         .parent()
         .ok_or_else(|| rejected("Windows private IPC directory has no parent"))?;
     no_reparse_components(parent)?;
-    validate_acl(parent, DirectoryPolicy::UserProfileParent)?;
+    validate_acl(parent, WindowsDirectoryPolicy::UserProfileParent)?;
     let security = user_security(&current_sid()?)?;
     let attributes = attributes(&security);
     let name = wide(path)?;
@@ -548,7 +541,7 @@ pub(super) fn validate_installation_parent(path: &Path) -> Result<(), IpcError> 
     if !fs::symlink_metadata(path)?.is_dir() {
         return Err(rejected("Windows installation parent is not a directory"));
     }
-    validate_acl(path, DirectoryPolicy::UserProfileParent)
+    validate_acl(path, WindowsDirectoryPolicy::UserProfileParent)
 }
 
 pub(super) fn ensure_installation_directory(path: &Path) -> Result<(), IpcError> {
@@ -587,7 +580,7 @@ pub(super) fn runtime_directory() -> Result<PathBuf, IpcError> {
         .ok_or_else(|| rejected("LOCALAPPDATA is required for private browser IPC"))?;
     let base = fs::canonicalize(PathBuf::from(base))?;
     no_reparse_components(&base)?;
-    validate_acl(&base, DirectoryPolicy::UserProfileParent)?;
+    validate_acl(&base, WindowsDirectoryPolicy::UserProfileParent)?;
     Ok(base.join("MakaBrowserConnectors"))
 }
 
@@ -614,7 +607,7 @@ pub(super) fn file_identity(file: &File) -> Result<FileIdentity, IpcError> {
 
 pub(super) fn open_private_file(path: &Path) -> Result<File, IpcError> {
     no_reparse_components(path)?;
-    validate_acl(path, DirectoryPolicy::CurrentUserOnly)?;
+    validate_acl(path, WindowsDirectoryPolicy::CurrentUserOnly)?;
     let name = wide(path)?;
     // SAFETY: path is terminated. No inheritable handles or write/delete sharing.
     let handle = unsafe {
@@ -674,6 +667,49 @@ pub(super) fn remove_owned_file(path: &Path, expected: &FileIdentity) -> Result<
     match path_identity(path) {
         Ok(actual) if &actual == expected => fs::remove_file(path).map_err(Into::into),
         Ok(_) => Err(rejected("refusing to remove replaced Windows descriptor")),
+        Err(IpcError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn create_export_temp_file(path: &Path) -> Result<File, IpcError> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(Into::into)
+}
+
+fn export_path_identity(path: &Path) -> Result<FileIdentity, IpcError> {
+    let name = wide(path)?;
+    // SAFETY: readonly attribute handle on a user-chosen export file;
+    // OPEN_REPARSE_POINT refuses following a substituted reparse target.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            0x80,
+            1 | 2 | 4,
+            std::ptr::null(),
+            3,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: successful CreateFileW transfers one owned file handle here.
+    let file = unsafe { File::from_raw_handle(handle.cast()) };
+    if !file.metadata()?.is_file() {
+        return Err(rejected("export path is not a regular file"));
+    }
+    file_identity(&file)
+}
+
+pub(super) fn remove_export_file(path: &Path, expected: &FileIdentity) -> Result<(), IpcError> {
+    match export_path_identity(path) {
+        Ok(actual) if &actual == expected => fs::remove_file(path).map_err(Into::into),
+        Ok(_) => Err(rejected("refusing to remove replaced export file")),
         Err(IpcError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }

@@ -159,15 +159,33 @@ pub fn sync_official_registration() -> Result<(), String> {
 
 /// Entrypoint called before CLI logging/async startup. Returns `Some(ExitCode)`
 /// when Chrome invoked this binary as a Native Messaging host.
+fn extract_origin_argument(arguments: &[std::ffi::OsString], platform: Platform) -> Option<&str> {
+    let first = arguments.first()?.to_str()?;
+    if first.starts_with("chrome-extension://") {
+        return Some(first);
+    }
+    if platform == Platform::Windows && first.starts_with("--parent-window=") {
+        return arguments
+            .iter()
+            .skip(1)
+            .filter_map(|arg| arg.to_str())
+            .find(|arg| arg.starts_with("chrome-extension://"));
+    }
+    None
+}
+
 pub fn bootstrap_installed() -> Option<ExitCode> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if let Some(exit) = super::extension_install::bootstrap_setup(&arguments) {
         return Some(exit);
     }
-    let first = arguments.first()?.to_str()?;
-    if !first.starts_with("chrome-extension://") {
-        return None;
-    }
+    let platform = match std::env::consts::OS {
+        "linux" => Platform::Linux,
+        "macos" => Platform::Macos,
+        "windows" => Platform::Windows,
+        _ => return None,
+    };
+    let origin_arg = extract_origin_argument(&arguments, platform)?;
     let runtime_directory = match local_ipc::current_user_runtime_directory() {
         Ok(dir) => dir,
         Err(error) => {
@@ -176,26 +194,19 @@ pub fn bootstrap_installed() -> Option<ExitCode> {
         }
     };
     let executable = std::env::current_exe().ok();
-    let config = match resolve_maka_invocation_config(first, &runtime_directory, executable.as_deref()) {
-        Ok(Some(config)) => config,
-        Ok(None) => {
-            eprintln!("Maka extension host is not registered for this extension");
-            return Some(ExitCode::FAILURE);
-        }
-        Err(error) => {
-            eprintln!("Maka extension host failed to load config: {error}");
-            return Some(ExitCode::FAILURE);
-        }
-    };
-    let platform = match std::env::consts::OS {
-        "linux" => Platform::Linux,
-        "macos" => Platform::Macos,
-        "windows" => Platform::Windows,
-        _ => {
-            eprintln!("Maka extension host does not support this platform");
-            return Some(ExitCode::FAILURE);
-        }
-    };
+    let config =
+        match resolve_maka_invocation_config(origin_arg, &runtime_directory, executable.as_deref())
+        {
+            Ok(Some(config)) => config,
+            Ok(None) => {
+                eprintln!("Maka extension host is not registered for this extension");
+                return Some(ExitCode::FAILURE);
+            }
+            Err(error) => {
+                eprintln!("Maka extension host failed to load config: {error}");
+                return Some(ExitCode::FAILURE);
+            }
+        };
     let invocation = match config.registration.invocation(&arguments, platform) {
         Ok(Some(inv)) => inv,
         Ok(None) => return None,
@@ -476,5 +487,26 @@ mod tests {
             .unwrap();
         let decoded: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn extract_origin_argument_accepts_windows_parent_window_before_or_after_origin() {
+        let origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/";
+        let after = vec![origin.into(), "--parent-window=42".into()];
+        let before = vec!["--parent-window=-42".into(), origin.into()];
+        assert_eq!(
+            extract_origin_argument(&after, Platform::Windows),
+            Some(origin)
+        );
+        assert_eq!(
+            extract_origin_argument(&before, Platform::Windows),
+            Some(origin)
+        );
+        assert_eq!(extract_origin_argument(&before, Platform::Linux), None);
+        assert_eq!(extract_origin_argument(&before, Platform::Macos), None);
+        assert_eq!(
+            extract_origin_argument(&["browser".into(), origin.into()], Platform::Windows),
+            None
+        );
     }
 }

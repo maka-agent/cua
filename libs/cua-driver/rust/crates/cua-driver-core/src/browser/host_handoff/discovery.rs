@@ -90,7 +90,7 @@ pub(super) fn parse_host(path: &Path, bytes: &[u8]) -> Result<OriginalHost, Hand
     };
     let allowed_origins: Vec<String> = serde_json::from_value(manifest["allowed_origins"].clone())?;
     Ok(OriginalHost {
-        executable: std::fs::canonicalize(executable)?,
+        executable: crate::browser::canonical_host_path(&executable)?,
         allowed_origins,
     })
 }
@@ -134,7 +134,7 @@ fn selected(
     profiles: &[PathBuf],
     runtime: PathBuf,
 ) -> Result<Option<ConfiguredHandoff>, HandoffError> {
-    let executable = std::fs::canonicalize(executable)?;
+    let executable = crate::browser::canonical_host_path(executable)?;
     if original.executable == executable {
         return Err(configuration(
             "registration points to Maka without an active handoff; restore it first",
@@ -172,7 +172,7 @@ pub(super) fn registered_host(config: &ConfiguredHandoff) -> Result<OriginalHost
     let path = registration(config.browser())?
         .ok_or_else(|| configuration("original ChatGPT browser host is not registered"))?;
     let original = read_host(&path)?;
-    if original.executable == std::fs::canonicalize(std::env::current_exe()?)? {
+    if original.executable == crate::browser::canonical_host_path(&std::env::current_exe()?)? {
         return Err(configuration(
             "registration still points to Maka without an active handoff",
         ));

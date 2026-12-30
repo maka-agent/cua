@@ -5,6 +5,7 @@ import { ChunkReassembler, splitOutgoing } from './chunking.mjs';
 export const NATIVE_HOST_NAME = 'org.apache.maka.browser_connector';
 const DEBUGGER_VERSION = '1.3';
 const MAKA_GROUP_TITLE = 'Maka';
+const DEFAULT_ACTION_TITLE = 'Connect Maka browser transport';
 
 function errMessage(error) {
   if (error instanceof Error) return error.message;
@@ -49,15 +50,24 @@ export function createConnector(api = globalThis.chrome) {
   const autoMutedTabs = new Set();
   const reassembler = new ChunkReassembler();
 
-  function setBadge(connected) {
+  function setActionState(state, detail = '') {
     try {
       if (!api?.action) return;
-      api.action.setBadgeText({ text: connected ? 'ON' : '' });
-      if (connected && api.action.setBadgeBackgroundColor) {
-        api.action.setBadgeBackgroundColor({ color: '#16a34a' });
+      if (state === 'connected') {
+        api.action.setBadgeText({ text: 'ON' });
+        api.action.setBadgeBackgroundColor?.({ color: '#16a34a' });
+        api.action.setTitle?.({ title: DEFAULT_ACTION_TITLE });
+      } else if (state === 'error') {
+        api.action.setBadgeText({ text: '!' });
+        api.action.setBadgeBackgroundColor?.({ color: '#dc2626' });
+        const suffix = detail ? ` (error: ${detail})` : ' (disconnected)';
+        api.action.setTitle?.({ title: `${DEFAULT_ACTION_TITLE}${suffix}` });
+      } else {
+        api.action.setBadgeText({ text: '' });
+        api.action.setTitle?.({ title: DEFAULT_ACTION_TITLE });
       }
     } catch {
-      // Badge is cosmetic only.
+      // Badge and title are cosmetic only.
     }
   }
 
@@ -278,7 +288,7 @@ export function createConnector(api = globalThis.chrome) {
     const active = port;
     port = null;
     reassembler.reset();
-    setBadge(false);
+    setActionState('idle');
     if (active) {
       try {
         active.disconnect();
@@ -291,18 +301,26 @@ export function createConnector(api = globalThis.chrome) {
 
   function connect() {
     if (port) return port;
-    const next = api.runtime.connectNative(NATIVE_HOST_NAME);
+    let next;
+    try {
+      next = api.runtime.connectNative(NATIVE_HOST_NAME);
+    } catch (error) {
+      setActionState('error', errMessage(error));
+      throw error;
+    }
     port = next;
     reassembler.reset();
     next.onMessage.addListener((frame) => (port === next ? onMessage(frame) : undefined));
     next.onDisconnect.addListener(() => {
       if (port !== next) return;
+      const reason = api.runtime?.lastError?.message || next.error?.message || '';
       port = null;
       reassembler.reset();
-      setBadge(false);
+      console.error('[Maka] Native host disconnected:', reason || 'unknown reason');
+      setActionState('error', reason);
       void detachAll();
     });
-    setBadge(true);
+    setActionState('connected');
     const manifest = api.runtime.getManifest?.() ?? {};
     post({
       type: 'hello',
@@ -347,7 +365,11 @@ export function createConnector(api = globalThis.chrome) {
       if (port) {
         post({ type: 'event', event: 'action.clicked', payload: {} });
       } else {
-        connect();
+        try {
+          connect();
+        } catch (error) {
+          console.error('[Maka] Failed to connect native host:', errMessage(error));
+        }
       }
     });
   }
@@ -360,7 +382,7 @@ if (globalThis.chrome?.runtime?.connectNative) {
   connector.registerListeners();
   try {
     connector.connect();
-  } catch {
-    // User can click the extension icon to reconnect once native host is installed.
+  } catch (error) {
+    console.error('[Maka] Failed to connect native host:', errMessage(error));
   }
 }
