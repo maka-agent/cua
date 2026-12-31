@@ -1795,15 +1795,33 @@ mod tests {
     fn parse_description_filters_cursor_overlay_and_confirm_pill_but_keeps_normal_windows() {
         use core_foundation::base::TCFType;
 
-        // 1. Registered external overlay helper PID is filtered even with an empty
-        //    kCGWindowName (the exact shape WindowServer returns without Screen
-        //    Recording permission), and becomes visible again once cleared.
-        let helper_overlay = cg_window_dict(70_001, 9001, "maka-helper", "", 0, true);
+        // 1. Overlapping external overlay helper PIDs (A -> B -> A) are all filtered
+        //    even with empty kCGWindowName (the exact shape WindowServer returns
+        //    without Screen Recording permission), non-positive PIDs are ignored,
+        //    and unregistering one helper keeps the other filtered.
+        let helper_a = cg_window_dict(70_001, 9001, "maka-helper", "", 0, true);
+        let helper_b = cg_window_dict(70_011, 9002, "maka-helper", "", 0, true);
+        let invalid_pid_window = cg_window_dict(70_012, 0, "WindowServer", "", 0, true);
         {
-            let _guard = crate::cursor::overlay::register_test_external_overlay_pid(Some(9001));
-            assert_eq!(parse_description(helper_overlay.as_CFTypeRef()), None);
+            let _guard = crate::cursor::overlay::isolate_test_external_overlay_pids();
+            crate::cursor::overlay::register_external_overlay_pid(0);
+            crate::cursor::overlay::register_external_overlay_pid(-5);
+            assert!(parse_description(invalid_pid_window.as_CFTypeRef()).is_some());
+
+            crate::cursor::overlay::register_external_overlay_pid(9001);
+            crate::cursor::overlay::register_external_overlay_pid(9001);
+            crate::cursor::overlay::register_external_overlay_pid(9002);
+            assert_eq!(parse_description(helper_a.as_CFTypeRef()), None);
+            assert_eq!(parse_description(helper_b.as_CFTypeRef()), None);
+
+            crate::cursor::overlay::unregister_external_overlay_pid(9002);
+            assert_eq!(parse_description(helper_a.as_CFTypeRef()), None);
+            assert!(parse_description(helper_b.as_CFTypeRef()).is_some());
+
+            crate::cursor::overlay::unregister_external_overlay_pid(9001);
+            assert!(parse_description(helper_a.as_CFTypeRef()).is_some());
+            assert!(parse_description(helper_b.as_CFTypeRef()).is_some());
         }
-        assert!(parse_description(helper_overlay.as_CFTypeRef()).is_some());
 
         // 2. Registered in-process cursor overlay window ID (even with empty title).
         {

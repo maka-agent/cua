@@ -828,12 +828,31 @@ fn run_overlay_thread(_cfg: CursorConfig, _rx: std::sync::mpsc::Receiver<Overlay
 pub(crate) const OVERLAY_WINDOW_CLASS: &str = "Cua.AgentCursorOverlay";
 
 static OVERLAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-static EXTERNAL_OVERLAY_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static EXTERNAL_OVERLAY_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-/// Register or clear the PID of a dedicated external cursor/overlay helper
-/// process (for example an embedded host's private cursor renderer child).
-pub fn set_external_overlay_pid(pid: Option<u32>) {
-    EXTERNAL_OVERLAY_PID.store(pid.unwrap_or(0), std::sync::atomic::Ordering::Release);
+/// Register the PID of a dedicated external cursor/overlay helper process.
+/// Ignores zero and deduplicates repeated registrations.
+pub fn register_external_overlay_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let mut pids = EXTERNAL_OVERLAY_PIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !pids.contains(&pid) {
+        pids.push(pid);
+    }
+}
+
+/// Unregister a previously registered external cursor/overlay helper PID.
+pub fn unregister_external_overlay_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    EXTERNAL_OVERLAY_PIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&registered| registered != pid);
 }
 
 #[cfg(target_os = "windows")]
@@ -842,10 +861,13 @@ pub(crate) fn is_overlay_hwnd(hwnd: isize) -> bool {
     overlay != 0 && hwnd == overlay
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn is_external_overlay_pid(pid: u32) -> bool {
-    let registered = EXTERNAL_OVERLAY_PID.load(std::sync::atomic::Ordering::Acquire);
-    registered != 0 && pid == registered
+    pid != 0
+        && EXTERNAL_OVERLAY_PIDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pid)
 }
 static CMD_RX_WIN: Mutex<Option<std::sync::mpsc::Receiver<OverlayMsg>>> = Mutex::new(None);
 static LAST_ZTICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2415,5 +2437,37 @@ mod tests {
             !map.needs_frame_tick(),
             "fully faded cursor must be quiescent"
         );
+    }
+
+    #[test]
+    fn external_overlay_pids_support_overlapping_hosts_and_deduplicate() {
+        let pid_a = 80_001;
+        let pid_b = 80_002;
+        struct Cleanup([u32; 2]);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for pid in self.0 {
+                    unregister_external_overlay_pid(pid);
+                }
+            }
+        }
+        let _cleanup = Cleanup([pid_a, pid_b]);
+
+        register_external_overlay_pid(0);
+        assert!(!is_external_overlay_pid(0));
+
+        register_external_overlay_pid(pid_a);
+        register_external_overlay_pid(pid_a);
+        register_external_overlay_pid(pid_b);
+        assert!(is_external_overlay_pid(pid_a));
+        assert!(is_external_overlay_pid(pid_b));
+
+        unregister_external_overlay_pid(pid_b);
+        assert!(is_external_overlay_pid(pid_a));
+        assert!(!is_external_overlay_pid(pid_b));
+
+        unregister_external_overlay_pid(pid_a);
+        assert!(!is_external_overlay_pid(pid_a));
+        assert!(!is_external_overlay_pid(pid_b));
     }
 }

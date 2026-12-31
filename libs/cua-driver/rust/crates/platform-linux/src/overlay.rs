@@ -200,19 +200,41 @@ pub(crate) const X11_OVERLAY_WM_CLASS: &str = "Cua.AgentCursorOverlay";
 /// The XID of the X11 agent-cursor overlay window, 0 before it exists. The
 /// focus guard skips it: it is override-redirect but grabs nothing.
 static X11_OVERLAY_WINDOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static EXTERNAL_OVERLAY_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static EXTERNAL_OVERLAY_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-/// Register or clear the PID of a dedicated external cursor/overlay helper
-/// process (for example an embedded host's private cursor renderer child).
-pub fn set_external_overlay_pid(pid: Option<u32>) {
-    EXTERNAL_OVERLAY_PID.store(pid.unwrap_or(0), std::sync::atomic::Ordering::Release);
+/// Register the PID of a dedicated external cursor/overlay helper process.
+/// Ignores zero and deduplicates repeated registrations.
+pub fn register_external_overlay_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let mut pids = EXTERNAL_OVERLAY_PIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !pids.contains(&pid) {
+        pids.push(pid);
+    }
 }
 
-/// Whether `pid` is the registered external cursor/overlay helper process.
+/// Unregister a previously registered external cursor/overlay helper PID.
+pub fn unregister_external_overlay_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    EXTERNAL_OVERLAY_PIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&registered| registered != pid);
+}
+
+/// Whether `pid` is a registered external cursor/overlay helper process.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn is_external_overlay_pid(pid: u32) -> bool {
-    let registered = EXTERNAL_OVERLAY_PID.load(std::sync::atomic::Ordering::Acquire);
-    registered != 0 && pid == registered
+    pid != 0
+        && EXTERNAL_OVERLAY_PIDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pid)
 }
 
 /// Whether `window` is this process's X11 agent-cursor overlay.

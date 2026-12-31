@@ -1137,11 +1137,13 @@ mod overlay_filter_tests {
         }
     }
 
-    struct ClearExternalPidOnDrop;
+    struct UnregisterExternalPidsOnDrop(Vec<u32>);
 
-    impl Drop for ClearExternalPidOnDrop {
+    impl Drop for UnregisterExternalPidsOnDrop {
         fn drop(&mut self) {
-            crate::overlay::set_external_overlay_pid(None);
+            for &pid in &self.0 {
+                crate::overlay::unregister_external_overlay_pid(pid);
+            }
         }
     }
 
@@ -1306,64 +1308,101 @@ mod overlay_filter_tests {
             "normal window should be found by find_window_by_pid_and_handle"
         );
 
-        // Spawn an external child window (ordinary class) and verify PID-based
-        // external overlay filtering hides it without touching normal_id.
-        let mut child = Command::new(std::env::current_exe().expect("test binary"))
-            .args([
-                "--exact",
-                "win32::windows::overlay_filter_tests::external_overlay_helper_host",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env(HELPER_ENV, "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn external overlay helper");
-        let child_pid = child.id();
-        let stdout = child.stdout.take().expect("helper stdout");
-        let _child_guard = KillOnDrop(child);
+        // Spawn two overlapping external helper children (A and B) and verify
+        // registering both keeps both hidden, while unregistering B leaves A hidden.
+        let spawn_helper = || -> (KillOnDrop, u32, u64) {
+            let mut child = Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "win32::windows::overlay_filter_tests::external_overlay_helper_host",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(HELPER_ENV, "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn external overlay helper");
+            let pid = child.id();
+            let stdout = child.stdout.take().expect("helper stdout");
+            let guard = KillOnDrop(child);
 
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Some(hwnd) = line.strip_prefix("hwnd=") {
-                    let _ = tx.send(hwnd.trim().parse::<u64>().expect("helper hwnd"));
-                    return;
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Some(hwnd) = line.strip_prefix("hwnd=") {
+                        let _ = tx.send(hwnd.trim().parse::<u64>().expect("helper hwnd"));
+                        return;
+                    }
                 }
-            }
-        });
-        let helper_id = rx
-            .recv_timeout(Duration::from_secs(15))
-            .expect("helper window created");
+            });
+            let hwnd_id = rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("helper window created");
+            (guard, pid, hwnd_id)
+        };
+        let (_child_a_guard, child_a_pid, helper_a_id) = spawn_helper();
+        let (_child_b_guard, child_b_pid, helper_b_id) = spawn_helper();
 
+        let before = list_windows(None);
         assert!(
-            list_windows(None)
+            before
                 .iter()
-                .any(|w| w.hwnd == helper_id && w.title == HELPER_TITLE),
-            "helper window should be listed before PID registration"
+                .any(|w| w.hwnd == helper_a_id && w.title == HELPER_TITLE),
+            "helper A window should be listed before PID registration"
+        );
+        assert!(
+            before
+                .iter()
+                .any(|w| w.hwnd == helper_b_id && w.title == HELPER_TITLE),
+            "helper B window should be listed before PID registration"
         );
 
-        let _clear_pid = ClearExternalPidOnDrop;
-        crate::overlay::set_external_overlay_pid(Some(child_pid));
-        let filtered = list_windows(None);
+        let _unregister_pids = UnregisterExternalPidsOnDrop(vec![child_a_pid, child_b_pid]);
+        crate::overlay::register_external_overlay_pid(child_a_pid);
+        crate::overlay::register_external_overlay_pid(child_b_pid);
+        let filtered_both = list_windows(None);
         assert!(
-            !filtered.iter().any(|w| w.hwnd == helper_id),
-            "helper window must be filtered after set_external_overlay_pid"
+            !filtered_both.iter().any(|w| w.hwnd == helper_a_id),
+            "helper A window must be filtered after registering A and B"
         );
         assert!(
-            find_window_by_pid_and_handle(child_pid, helper_id).is_none(),
-            "helper window must be filtered from direct lookup after set_external_overlay_pid"
+            !filtered_both.iter().any(|w| w.hwnd == helper_b_id),
+            "helper B window must be filtered after registering A and B"
         );
         assert!(
-            filtered.iter().any(|w| w.hwnd == normal_id),
-            "normal window must stay listed when external helper PID is filtered"
+            find_window_by_pid_and_handle(child_a_pid, helper_a_id).is_none(),
+            "helper A window must be filtered from direct lookup"
+        );
+        assert!(
+            find_window_by_pid_and_handle(child_b_pid, helper_b_id).is_none(),
+            "helper B window must be filtered from direct lookup"
+        );
+        assert!(
+            filtered_both.iter().any(|w| w.hwnd == normal_id),
+            "normal window must stay listed when external helper PIDs are filtered"
         );
 
-        crate::overlay::set_external_overlay_pid(None);
+        crate::overlay::unregister_external_overlay_pid(child_b_pid);
+        let filtered_a_only = list_windows(None);
         assert!(
-            list_windows(None).iter().any(|w| w.hwnd == helper_id),
-            "helper window should reappear once external PID is cleared"
+            !filtered_a_only.iter().any(|w| w.hwnd == helper_a_id),
+            "helper A must remain filtered after unregistering helper B"
+        );
+        assert!(
+            filtered_a_only.iter().any(|w| w.hwnd == helper_b_id),
+            "helper B should reappear after unregistering helper B"
+        );
+
+        crate::overlay::unregister_external_overlay_pid(child_a_pid);
+        let after = list_windows(None);
+        assert!(
+            after.iter().any(|w| w.hwnd == helper_a_id),
+            "helper A should reappear once unregistered"
+        );
+        assert!(
+            after.iter().any(|w| w.hwnd == helper_b_id),
+            "helper B should stay visible once both are unregistered"
         );
     }
 }

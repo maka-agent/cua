@@ -139,23 +139,28 @@ mod native {
             )
         };
 
-        // Spawn the external helper child before starting our own overlay loop.
+        // Spawn two overlapping external helper children (A and B) before
+        // starting our own overlay loop.
         let exe = std::env::current_exe().expect("current_exe");
-        let mut child = Command::new(exe)
-            .arg("--child-helper")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn child helper");
-        let child_pid = i32::try_from(child.id()).expect("child pid fits i32");
-        let stdout = child.stdout.take().expect("child stdout");
-        let mut line = String::new();
-        BufReader::new(stdout)
-            .read_line(&mut line)
-            .expect("read child window id");
-        let child_wid: u32 = line.trim().parse().expect("parse child window id");
-        let _child_guard = ChildGuard(child);
+        let spawn_helper = || -> (ChildGuard, i32, u32) {
+            let mut child = Command::new(&exe)
+                .arg("--child-helper")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn child helper");
+            let pid = i32::try_from(child.id()).expect("child pid fits i32");
+            let stdout = child.stdout.take().expect("child stdout");
+            let mut line = String::new();
+            BufReader::new(stdout)
+                .read_line(&mut line)
+                .expect("read child window id");
+            let wid: u32 = line.trim().parse().expect("parse child window id");
+            (ChildGuard(child), pid, wid)
+        };
+        let (_child_a_guard, child_a_pid, child_a_wid) = spawn_helper();
+        let (_child_b_guard, child_b_pid, child_b_wid) = spawn_helper();
 
         // Configure the real in-process cursor overlay.
         platform_macos::cursor::overlay::init(CursorConfig::default());
@@ -165,32 +170,46 @@ mod native {
         let handle = std::thread::spawn(move || -> Result<(), String> {
             let own_pid = std::process::id() as i32;
 
-            // 1. Wait for both our normal window and the unregistered external helper window
+            // 1. Wait for our normal window and both unregistered external helper windows
             //    to be visible in WindowServer.
             if !wait_for_window(normal_wid, true, Duration::from_secs(3)) {
                 return Err(format!(
                     "normal window {normal_wid} never appeared in visible_windows"
                 ));
             }
-            if !wait_for_window(child_wid, true, Duration::from_secs(3)) {
+            if !wait_for_window(child_a_wid, true, Duration::from_secs(3)) {
                 return Err(format!(
-                    "external helper window {child_wid} never appeared before PID registration"
+                    "external helper A window {child_a_wid} never appeared before PID registration"
+                ));
+            }
+            if !wait_for_window(child_b_wid, true, Duration::from_secs(3)) {
+                return Err(format!(
+                    "external helper B window {child_b_wid} never appeared before PID registration"
                 ));
             }
 
-            // 2. Register the external helper PID: its window must vanish from visible_windows
-            //    and describe_window while normal_wid stays intact.
-            platform_macos::cursor::overlay::set_external_overlay_pid(Some(child_pid));
+            // 2. Register helper A, then helper B: both windows must vanish from
+            //    visible_windows and describe_window while normal_wid stays intact.
+            platform_macos::cursor::overlay::register_external_overlay_pid(child_a_pid);
+            platform_macos::cursor::overlay::register_external_overlay_pid(child_b_pid);
             let visible_filtered = platform_macos::windows::visible_windows();
-            if visible_filtered.iter().any(|w| w.window_id == child_wid) {
+            if visible_filtered.iter().any(|w| w.window_id == child_a_wid) {
                 return Err(format!(
-                    "external helper window {child_wid} leaked into visible_windows after PID registration"
+                    "external helper A window {child_a_wid} leaked after registering A and B"
                 ));
             }
-            if platform_macos::windows::describe_window(child_wid).is_some() {
+            if visible_filtered.iter().any(|w| w.window_id == child_b_wid) {
                 return Err(format!(
-                    "external helper window {child_wid} leaked into describe_window after PID registration"
+                    "external helper B window {child_b_wid} leaked after registering A and B"
                 ));
+            }
+            if platform_macos::windows::describe_window(child_a_wid).is_some()
+                || platform_macos::windows::describe_window(child_b_wid).is_some()
+            {
+                return Err(
+                    "external helper window leaked into describe_window after registering A and B"
+                        .into(),
+                );
             }
             if !visible_filtered.iter().any(|w| w.window_id == normal_wid) {
                 return Err(format!(
@@ -198,15 +217,32 @@ mod native {
                 ));
             }
 
-            // 3. Clearing the external helper PID restores visibility of that PID's windows.
-            platform_macos::cursor::overlay::set_external_overlay_pid(None);
-            if !wait_for_window(child_wid, true, Duration::from_secs(2)) {
+            // 3. Unregister helper B: B reappears while helper A remains filtered.
+            platform_macos::cursor::overlay::unregister_external_overlay_pid(child_b_pid);
+            if !wait_for_window(child_b_wid, true, Duration::from_secs(2)) {
                 return Err(format!(
-                    "external helper window {child_wid} did not reappear after clearing PID"
+                    "external helper B window {child_b_wid} did not reappear after unregistering B"
                 ));
             }
-            // Re-register for the remainder of the test.
-            platform_macos::cursor::overlay::set_external_overlay_pid(Some(child_pid));
+            if platform_macos::windows::visible_windows()
+                .iter()
+                .any(|w| w.window_id == child_a_wid)
+            {
+                return Err(format!(
+                    "external helper A window {child_a_wid} leaked after unregistering B"
+                ));
+            }
+
+            // 4. Unregister helper A: A reappears too.
+            platform_macos::cursor::overlay::unregister_external_overlay_pid(child_a_pid);
+            if !wait_for_window(child_a_wid, true, Duration::from_secs(2)) {
+                return Err(format!(
+                    "external helper A window {child_a_wid} did not reappear after unregistering A"
+                ));
+            }
+            // Re-register A and B for the remainder of the test.
+            platform_macos::cursor::overlay::register_external_overlay_pid(child_a_pid);
+            platform_macos::cursor::overlay::register_external_overlay_pid(child_b_pid);
 
             // 4. Show and order the real in-process fullscreen layer-0 cursor overlay to front
             //    (screen-target path without a pinned target window).
@@ -273,15 +309,17 @@ mod native {
             }
 
             platform_macos::cursor::overlay::remove_cursor(session);
-            platform_macos::cursor::overlay::set_external_overlay_pid(None);
+            platform_macos::cursor::overlay::unregister_external_overlay_pid(child_a_pid);
+            platform_macos::cursor::overlay::unregister_external_overlay_pid(child_b_pid);
             Ok(())
         });
 
         // Stop NSApp.run() from a watcher thread once the assertions finish.
         std::thread::spawn(move || {
             let outcome = handle.join();
-            // Ensure the child process is torn down before exiting.
-            drop(_child_guard);
+            // Ensure both child processes are torn down before exiting.
+            drop(_child_a_guard);
+            drop(_child_b_guard);
             match outcome {
                 Ok(Ok(())) => {
                     println!("overlay_window_filter: ok (live macOS in-process + external helper verified)");

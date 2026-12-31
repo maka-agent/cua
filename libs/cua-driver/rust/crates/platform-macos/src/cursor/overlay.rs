@@ -34,7 +34,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -297,23 +297,43 @@ fn should_repin(
     pinned.is_some() && (pin_changed || requested || repin_frames >= 60)
 }
 
-/// PID of a dedicated external cursor/overlay helper process (0 = none).
-/// Checked via kCGWindowOwnerPID, which WindowServer always reports even
-/// without Screen Recording permission.
-static EXTERNAL_OVERLAY_PID: AtomicI32 = AtomicI32::new(0);
+/// PIDs of dedicated external cursor/overlay helper processes (for example an
+/// embedded host's private cursor renderer children). Checked via
+/// kCGWindowOwnerPID, which WindowServer always reports even without Screen
+/// Recording permission.
+static EXTERNAL_OVERLAY_PIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
-/// Register or clear the PID of a dedicated external cursor/overlay helper
-/// process (for example an embedded host's private cursor renderer child).
-/// Call with Some(pid) after spawning the helper and None (or the new PID)
-/// when the helper exits or is replaced.
-pub fn set_external_overlay_pid(pid: Option<i32>) {
-    let value = pid.filter(|&p| p > 0).unwrap_or(0);
-    EXTERNAL_OVERLAY_PID.store(value, Ordering::Release);
+/// Register the PID of a dedicated external cursor/overlay helper process.
+/// Ignores non-positive PIDs and deduplicates repeated registrations.
+pub fn register_external_overlay_pid(pid: i32) {
+    if pid <= 0 {
+        return;
+    }
+    let mut pids = EXTERNAL_OVERLAY_PIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !pids.contains(&pid) {
+        pids.push(pid);
+    }
+}
+
+/// Unregister a previously registered external cursor/overlay helper PID.
+pub fn unregister_external_overlay_pid(pid: i32) {
+    if pid <= 0 {
+        return;
+    }
+    EXTERNAL_OVERLAY_PIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&registered| registered != pid);
 }
 
 pub(crate) fn is_external_overlay_pid(pid: i32) -> bool {
-    let registered = EXTERNAL_OVERLAY_PID.load(Ordering::Acquire);
-    registered > 0 && pid == registered
+    pid > 0
+        && EXTERNAL_OVERLAY_PIDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pid)
 }
 
 pub(crate) fn is_overlay_window(window_id: u32) -> bool {
@@ -345,24 +365,30 @@ pub(crate) fn register_test_overlay_windows(ids: Vec<u32>) -> OverlayWindowIdsTe
 }
 
 #[cfg(test)]
-pub(crate) struct ExternalOverlayPidTestGuard {
+pub(crate) struct ExternalOverlayPidsTestGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
-    previous: i32,
+    previous: Vec<i32>,
 }
 
 #[cfg(test)]
-impl Drop for ExternalOverlayPidTestGuard {
+impl Drop for ExternalOverlayPidsTestGuard {
     fn drop(&mut self) {
-        EXTERNAL_OVERLAY_PID.store(self.previous, Ordering::Release);
+        *EXTERNAL_OVERLAY_PIDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.previous);
     }
 }
 
 #[cfg(test)]
-pub(crate) fn register_test_external_overlay_pid(pid: Option<i32>) -> ExternalOverlayPidTestGuard {
+pub(crate) fn isolate_test_external_overlay_pids() -> ExternalOverlayPidsTestGuard {
     static TEST_LOCK: Mutex<()> = Mutex::new(());
     let lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let previous = EXTERNAL_OVERLAY_PID.swap(pid.filter(|&p| p > 0).unwrap_or(0), Ordering::AcqRel);
-    ExternalOverlayPidTestGuard {
+    let previous = std::mem::take(
+        &mut *EXTERNAL_OVERLAY_PIDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    ExternalOverlayPidsTestGuard {
         _lock: lock,
         previous,
     }

@@ -1228,18 +1228,32 @@ mod tests {
         ));
         assert!(!is_internal_overlay(100, Some(42), "Firefox"));
 
-        struct ClearPid;
-        impl Drop for ClearPid {
+        struct ClearPids([u32; 2]);
+        impl Drop for ClearPids {
             fn drop(&mut self) {
-                crate::overlay::set_external_overlay_pid(None);
+                for pid in self.0 {
+                    crate::overlay::unregister_external_overlay_pid(pid);
+                }
             }
         }
-        let _clear = ClearPid;
-        crate::overlay::set_external_overlay_pid(Some(4242));
+        let _clear = ClearPids([4242, 4243]);
+        crate::overlay::register_external_overlay_pid(0);
+        assert!(!is_internal_overlay(100, Some(0), "HelperClass"));
+
+        crate::overlay::register_external_overlay_pid(4242);
+        crate::overlay::register_external_overlay_pid(4242);
+        crate::overlay::register_external_overlay_pid(4243);
+        assert!(is_internal_overlay(101, Some(4242), "HelperClass"));
+        assert!(is_internal_overlay(102, Some(4243), "HelperClass"));
+        assert!(!is_internal_overlay(103, Some(4244), "HelperClass"));
+
+        crate::overlay::unregister_external_overlay_pid(4243);
         assert!(is_internal_overlay(101, Some(4242), "HelperClass"));
         assert!(!is_internal_overlay(102, Some(4243), "HelperClass"));
-        crate::overlay::set_external_overlay_pid(None);
+
+        crate::overlay::unregister_external_overlay_pid(4242);
         assert!(!is_internal_overlay(101, Some(4242), "HelperClass"));
+        assert!(!is_internal_overlay(102, Some(4243), "HelperClass"));
     }
 
     #[test]
@@ -1403,7 +1417,8 @@ mod tests {
         }
         impl Drop for Cleanup<'_> {
             fn drop(&mut self) {
-                crate::overlay::set_external_overlay_pid(None);
+                crate::overlay::unregister_external_overlay_pid(std::process::id());
+                crate::overlay::unregister_external_overlay_pid(std::process::id().wrapping_add(1));
                 for xid in self.xids {
                     let _ = self.conn.destroy_window(xid);
                 }
@@ -1440,20 +1455,31 @@ mod tests {
             "normal window and non-Cua fullscreen override-redirect window did not both appear in list_windows"
         );
 
-        // Registering own PID as external helper PID must hide normal_xid too.
-        crate::overlay::set_external_overlay_pid(Some(std::process::id()));
+        // Registering own PID (A) alongside another helper PID (B) must hide
+        // normal_xid, and unregistering B must keep A filtered until A unregisters.
+        let own_pid = std::process::id();
+        let peer_pid = own_pid.wrapping_add(1).max(1);
+        crate::overlay::register_external_overlay_pid(own_pid);
+        crate::overlay::register_external_overlay_pid(peer_pid);
         assert!(
             !list_windows(None)
                 .iter()
                 .any(|w| w.xid == u64::from(normal_xid)),
-            "window of registered external overlay PID leaked into list_windows"
+            "window of registered external overlay PID A leaked into list_windows"
         );
-        crate::overlay::set_external_overlay_pid(None);
+        crate::overlay::unregister_external_overlay_pid(peer_pid);
+        assert!(
+            !list_windows(None)
+                .iter()
+                .any(|w| w.xid == u64::from(normal_xid)),
+            "window of helper PID A leaked after unregistering peer PID B"
+        );
+        crate::overlay::unregister_external_overlay_pid(own_pid);
         assert!(
             list_windows(None)
                 .iter()
                 .any(|w| w.xid == u64::from(normal_xid)),
-            "normal X11 window did not reappear after clearing external overlay PID"
+            "normal X11 window did not reappear after unregistering external overlay PID A"
         );
     }
 }
