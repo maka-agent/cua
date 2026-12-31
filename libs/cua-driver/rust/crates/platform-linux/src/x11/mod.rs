@@ -192,7 +192,13 @@ fn list_windows_inner(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>> {
     let owners = OwnerResolver::new(&conn);
     let mut result = Vec::new();
     for xid in windows {
+        if crate::overlay::is_x11_overlay_window(xid) {
+            continue;
+        }
         let pid = owners.owner_pid(xid);
+        if pid.is_some_and(crate::overlay::is_external_overlay_pid) {
+            continue;
+        }
         if let Some(fp) = filter_pid {
             if pid != Some(fp) {
                 continue;
@@ -206,6 +212,9 @@ fn list_windows_inner(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>> {
         let app_name = get_window_class(&conn, xid)
             .map(|(instance, class)| if class.is_empty() { instance } else { class })
             .unwrap_or_default();
+        if is_internal_overlay(xid, pid, &app_name) {
+            continue;
+        }
         let is_on_screen = conn
             .get_window_attributes(xid)
             .ok()
@@ -357,11 +366,13 @@ pub(crate) fn get_window_list(
         .children
         .into_iter()
         .filter(|window| {
-            conn.get_window_attributes(*window)
-                .ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .map(|attributes| fallback_window_is_listable(attributes.map_state))
-                .unwrap_or(false)
+            !crate::overlay::is_x11_overlay_window(*window)
+                && conn
+                    .get_window_attributes(*window)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .map(|attributes| fallback_window_is_listable(attributes.map_state))
+                    .unwrap_or(false)
         })
         .collect();
     Ok((windows, WindowSource::RootChildren))
@@ -403,6 +414,12 @@ fn walk_clients(
         }
     }
     Ok(Some(clients))
+}
+
+fn is_internal_overlay(xid: Window, pid: Option<u32>, wm_class: &str) -> bool {
+    crate::overlay::is_x11_overlay_window(xid)
+        || pid.is_some_and(crate::overlay::is_external_overlay_pid)
+        || wm_class == crate::overlay::X11_OVERLAY_WM_CLASS
 }
 
 fn fallback_window_is_listable(map_state: MapState) -> bool {
@@ -1185,5 +1202,258 @@ mod tests {
         let cross =
             list_cross_pid_transient_windows_with(7, windows, |xid| (xid == 90).then_some(10));
         assert!(cross.is_empty());
+    }
+
+    #[test]
+    fn root_children_fallback_keeps_viewable_windows_regardless_of_override_redirect() {
+        assert!(fallback_window_is_listable(MapState::VIEWABLE));
+        assert!(!fallback_window_is_listable(MapState::UNMAPPED));
+        assert!(window_is_listable(
+            WindowSource::RootChildren,
+            "Fullscreen Game"
+        ));
+    }
+
+    static EXTERNAL_OVERLAY_PID_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn internal_overlay_predicate_filters_wm_class_and_external_pid_only() {
+        let _lock = EXTERNAL_OVERLAY_PID_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(is_internal_overlay(
+            100,
+            Some(42),
+            crate::overlay::X11_OVERLAY_WM_CLASS
+        ));
+        assert!(!is_internal_overlay(100, Some(42), "Firefox"));
+
+        struct ClearPid;
+        impl Drop for ClearPid {
+            fn drop(&mut self) {
+                crate::overlay::set_external_overlay_pid(None);
+            }
+        }
+        let _clear = ClearPid;
+        crate::overlay::set_external_overlay_pid(Some(4242));
+        assert!(is_internal_overlay(101, Some(4242), "HelperClass"));
+        assert!(!is_internal_overlay(102, Some(4243), "HelperClass"));
+        crate::overlay::set_external_overlay_pid(None);
+        assert!(!is_internal_overlay(101, Some(4242), "HelperClass"));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Xvfb display without an EWMH window manager"]
+    fn live_x11_list_windows_filters_overlay_and_external_helper_pid() {
+        use x11rb::protocol::xproto::{CreateWindowAux, PropMode, WindowClass};
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let _lock = EXTERNAL_OVERLAY_PID_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+            return;
+        };
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+        let pid_atom = get_atom(&conn, "_NET_WM_PID").expect("_NET_WM_PID atom");
+
+        // 1. Create a real override-redirect cursor-overlay-shaped X11 window.
+        let overlay_xid = conn.generate_id().expect("overlay xid");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            overlay_xid,
+            root,
+            0,
+            0,
+            320,
+            240,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().override_redirect(1u32),
+        )
+        .expect("create overlay window");
+        conn.change_property8(
+            PropMode::REPLACE,
+            overlay_xid,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"Cua.AgentCursorOverlay.test",
+        )
+        .expect("set overlay WM_NAME");
+        let wm_class = format!(
+            "{}\0{}\0",
+            crate::overlay::X11_OVERLAY_WM_INSTANCE,
+            crate::overlay::X11_OVERLAY_WM_CLASS
+        );
+        conn.change_property8(
+            PropMode::REPLACE,
+            overlay_xid,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            wm_class.as_bytes(),
+        )
+        .expect("set overlay WM_CLASS");
+        conn.change_property32(
+            PropMode::REPLACE,
+            overlay_xid,
+            pid_atom,
+            AtomEnum::CARDINAL,
+            &[std::process::id()],
+        )
+        .expect("set overlay _NET_WM_PID");
+        conn.map_window(overlay_xid).expect("map overlay window");
+
+        // 2. Create a normal managed X11 window owned by this process.
+        let normal_xid = conn.generate_id().expect("normal xid");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            normal_xid,
+            root,
+            80,
+            80,
+            300,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .expect("create normal window");
+        conn.change_property8(
+            PropMode::REPLACE,
+            normal_xid,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"Cua Normal X11 Window",
+        )
+        .expect("set normal WM_NAME");
+        conn.change_property8(
+            PropMode::REPLACE,
+            normal_xid,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"cua-normal\0CuaNormal\0",
+        )
+        .expect("set normal WM_CLASS");
+        conn.change_property32(
+            PropMode::REPLACE,
+            normal_xid,
+            pid_atom,
+            AtomEnum::CARDINAL,
+            &[std::process::id()],
+        )
+        .expect("set normal _NET_WM_PID");
+        conn.map_window(normal_xid).expect("map normal window");
+
+        // 3. Create a non-Cua fullscreen override-redirect window with a title
+        //    (matching GLFW 3.4 fullscreen behavior on bare Xvfb / RootChildren).
+        let fullscreen_or_xid = conn
+            .generate_id()
+            .expect("fullscreen override-redirect xid");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            fullscreen_or_xid,
+            root,
+            0,
+            0,
+            screen.width_in_pixels,
+            screen.height_in_pixels,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().override_redirect(1u32),
+        )
+        .expect("create fullscreen override-redirect window");
+        conn.change_property8(
+            PropMode::REPLACE,
+            fullscreen_or_xid,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"GLFW Fullscreen App",
+        )
+        .expect("set fullscreen override-redirect WM_NAME");
+        conn.change_property8(
+            PropMode::REPLACE,
+            fullscreen_or_xid,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"glfw-app\0GlfwApp\0",
+        )
+        .expect("set fullscreen override-redirect WM_CLASS");
+        conn.change_property32(
+            PropMode::REPLACE,
+            fullscreen_or_xid,
+            pid_atom,
+            AtomEnum::CARDINAL,
+            &[std::process::id()],
+        )
+        .expect("set fullscreen override-redirect _NET_WM_PID");
+        conn.map_window(fullscreen_or_xid)
+            .expect("map fullscreen override-redirect window");
+        conn.flush().expect("flush X11");
+
+        struct Cleanup<'a> {
+            conn: &'a RustConnection,
+            xids: [Window; 3],
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                crate::overlay::set_external_overlay_pid(None);
+                for xid in self.xids {
+                    let _ = self.conn.destroy_window(xid);
+                }
+                let _ = self.conn.flush();
+            }
+        }
+        let _cleanup = Cleanup {
+            conn: &conn,
+            xids: [overlay_xid, normal_xid, fullscreen_or_xid],
+        };
+
+        // Wait for both the normal window and the non-Cua fullscreen override-redirect
+        // window to appear in list_windows while the Cua overlay stays filtered out.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut both_seen = false;
+        while std::time::Instant::now() < deadline {
+            let windows = list_windows(None);
+            assert!(
+                !windows.iter().any(|w| w.xid == u64::from(overlay_xid)),
+                "X11 overlay window leaked into list_windows: {windows:?}"
+            );
+            if windows.iter().any(|w| w.xid == u64::from(normal_xid))
+                && windows
+                    .iter()
+                    .any(|w| w.xid == u64::from(fullscreen_or_xid))
+            {
+                both_seen = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert!(
+            both_seen,
+            "normal window and non-Cua fullscreen override-redirect window did not both appear in list_windows"
+        );
+
+        // Registering own PID as external helper PID must hide normal_xid too.
+        crate::overlay::set_external_overlay_pid(Some(std::process::id()));
+        assert!(
+            !list_windows(None)
+                .iter()
+                .any(|w| w.xid == u64::from(normal_xid)),
+            "window of registered external overlay PID leaked into list_windows"
+        );
+        crate::overlay::set_external_overlay_pid(None);
+        assert!(
+            list_windows(None)
+                .iter()
+                .any(|w| w.xid == u64::from(normal_xid)),
+            "normal X11 window did not reappear after clearing external overlay PID"
+        );
     }
 }

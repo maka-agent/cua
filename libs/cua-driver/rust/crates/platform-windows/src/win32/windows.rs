@@ -403,9 +403,18 @@ fn window_info_by_handle(hwnd: u64) -> Option<WindowInfo> {
     window_info_with_state(hwnd, minimized, window_is_cloaked(native))
 }
 
+fn is_internal_overlay_window(hwnd: HWND, pid: u32) -> bool {
+    crate::overlay::is_overlay_hwnd(hwnd.0 as isize)
+        || crate::overlay::is_external_overlay_pid(pid)
+        || window_class_name(hwnd) == crate::overlay::OVERLAY_WINDOW_CLASS
+}
+
 fn window_info_with_state(hwnd: u64, minimized: bool, cloaked: Option<bool>) -> Option<WindowInfo> {
     let native = HWND(hwnd as *mut _);
     let pid = window_owner_pid(hwnd)?;
+    if is_internal_overlay_window(native, pid) {
+        return None;
+    }
     if !unsafe { IsWindowVisible(native) }.as_bool() {
         return None;
     }
@@ -462,6 +471,9 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if is_internal_overlay_window(hwnd, pid) {
+        return TRUE;
+    }
     if !state.filter.accepts(pid, || window_owner(hwnd.0 as u64)) {
         return TRUE;
     }
@@ -1082,6 +1094,276 @@ mod hung_window_tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "list_windows took {elapsed:?} with a hung window on the desktop"
+        );
+    }
+}
+
+#[cfg(test)]
+mod overlay_filter_tests {
+    use super::{find_window_by_pid_and_handle, list_windows};
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+        RegisterClassW, UnregisterClassW, MSG, PM_REMOVE, WINDOW_EX_STYLE, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW,
+        WS_POPUP, WS_VISIBLE,
+    };
+
+    const HELPER_ENV: &str = "CUA_TEST_EXTERNAL_OVERLAY_HELPER";
+    const HELPER_TITLE: &str = "cua external overlay helper window";
+    const NORMAL_TITLE: &str = "cua normal desktop window";
+
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    struct KillOnDrop(Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    struct ClearExternalPidOnDrop;
+
+    impl Drop for ClearExternalPidOnDrop {
+        fn drop(&mut self) {
+            crate::overlay::set_external_overlay_pid(None);
+        }
+    }
+
+    #[test]
+    #[ignore = "spawned by list_windows_filters_overlay_class_and_external_helper_pid"]
+    fn external_overlay_helper_host() {
+        if std::env::var_os(HELPER_ENV).is_none() {
+            return;
+        }
+        unsafe {
+            let instance = GetModuleHandleW(None).expect("module handle");
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance.into(),
+                lpszClassName: w!("CuaExternalHelperTestWindow"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0, "register helper window class");
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class.lpszClassName,
+                w!("cua external overlay helper window"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                160,
+                160,
+                260,
+                160,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("create helper window");
+            println!("hwnd={}", hwnd.0 as usize);
+            let mut msg = MSG::default();
+            loop {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[test]
+    fn list_windows_filters_overlay_class_and_external_helper_pid() {
+        let own_pid = std::process::id();
+        let overlay_class_w: Vec<u16> = format!("{}\0", crate::overlay::OVERLAY_WINDOW_CLASS)
+            .encode_utf16()
+            .collect();
+        let overlay_title_w: Vec<u16> = format!("{}.test\0", crate::overlay::OVERLAY_WINDOW_CLASS)
+            .encode_utf16()
+            .collect();
+        let normal_class_w: Vec<u16> = format!("CuaNormalWindowTest_{own_pid}\0")
+            .encode_utf16()
+            .collect();
+        let normal_title_w: Vec<u16> = format!("{NORMAL_TITLE}\0").encode_utf16().collect();
+
+        let (instance, overlay_hwnd, normal_hwnd) = unsafe {
+            let instance = GetModuleHandleW(None).expect("module handle");
+            let overlay_class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance.into(),
+                lpszClassName: PCWSTR(overlay_class_w.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&overlay_class);
+
+            let normal_class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance.into(),
+                lpszClassName: PCWSTR(normal_class_w.as_ptr()),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&normal_class), 0, "register normal class");
+
+            let overlay_hwnd = CreateWindowExW(
+                WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                PCWSTR(overlay_class_w.as_ptr()),
+                PCWSTR(overlay_title_w.as_ptr()),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("create overlay class window");
+
+            let normal_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(normal_class_w.as_ptr()),
+                PCWSTR(normal_title_w.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                80,
+                80,
+                300,
+                200,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("create normal window");
+
+            (instance, overlay_hwnd, normal_hwnd)
+        };
+
+        struct Cleanup {
+            overlay_hwnd: HWND,
+            normal_hwnd: HWND,
+            normal_class_w: Vec<u16>,
+            instance: windows::Win32::Foundation::HMODULE,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.overlay_hwnd);
+                    let _ = DestroyWindow(self.normal_hwnd);
+                    let _ = UnregisterClassW(
+                        PCWSTR(self.normal_class_w.as_ptr()),
+                        Some(self.instance.into()),
+                    );
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            overlay_hwnd,
+            normal_hwnd,
+            normal_class_w,
+            instance,
+        };
+
+        let overlay_id = overlay_hwnd.0 as usize as u64;
+        let normal_id = normal_hwnd.0 as usize as u64;
+
+        let all = list_windows(None);
+        assert!(
+            all.iter()
+                .any(|w| w.hwnd == normal_id && w.title == NORMAL_TITLE),
+            "normal window should appear in list_windows(None)"
+        );
+        assert!(
+            !all.iter().any(|w| w.hwnd == overlay_id),
+            "Cua.AgentCursorOverlay window must be filtered from list_windows(None)"
+        );
+        assert!(
+            !list_windows(Some(own_pid))
+                .iter()
+                .any(|w| w.hwnd == overlay_id),
+            "Cua.AgentCursorOverlay window must be filtered from list_windows(Some(own_pid))"
+        );
+        assert!(
+            find_window_by_pid_and_handle(own_pid, overlay_id).is_none(),
+            "Cua.AgentCursorOverlay window must be filtered from find_window_by_pid_and_handle"
+        );
+        assert!(
+            find_window_by_pid_and_handle(own_pid, normal_id).is_some(),
+            "normal window should be found by find_window_by_pid_and_handle"
+        );
+
+        // Spawn an external child window (ordinary class) and verify PID-based
+        // external overlay filtering hides it without touching normal_id.
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "win32::windows::overlay_filter_tests::external_overlay_helper_host",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(HELPER_ENV, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn external overlay helper");
+        let child_pid = child.id();
+        let stdout = child.stdout.take().expect("helper stdout");
+        let _child_guard = KillOnDrop(child);
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some(hwnd) = line.strip_prefix("hwnd=") {
+                    let _ = tx.send(hwnd.trim().parse::<u64>().expect("helper hwnd"));
+                    return;
+                }
+            }
+        });
+        let helper_id = rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("helper window created");
+
+        assert!(
+            list_windows(None)
+                .iter()
+                .any(|w| w.hwnd == helper_id && w.title == HELPER_TITLE),
+            "helper window should be listed before PID registration"
+        );
+
+        let _clear_pid = ClearExternalPidOnDrop;
+        crate::overlay::set_external_overlay_pid(Some(child_pid));
+        let filtered = list_windows(None);
+        assert!(
+            !filtered.iter().any(|w| w.hwnd == helper_id),
+            "helper window must be filtered after set_external_overlay_pid"
+        );
+        assert!(
+            find_window_by_pid_and_handle(child_pid, helper_id).is_none(),
+            "helper window must be filtered from direct lookup after set_external_overlay_pid"
+        );
+        assert!(
+            filtered.iter().any(|w| w.hwnd == normal_id),
+            "normal window must stay listed when external helper PID is filtered"
+        );
+
+        crate::overlay::set_external_overlay_pid(None);
+        assert!(
+            list_windows(None).iter().any(|w| w.hwnd == helper_id),
+            "helper window should reappear once external PID is cleared"
         );
     }
 }

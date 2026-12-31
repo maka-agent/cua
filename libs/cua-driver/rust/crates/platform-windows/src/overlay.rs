@@ -728,8 +728,8 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     }
 
     // Register window class. Class + title use the `Cua.` namespace.
-    let class_name_w: Vec<u16> = "Cua.AgentCursorOverlay\0".encode_utf16().collect();
-    let title_w: Vec<u16> = format!("Cua.AgentCursorOverlay.{}\0", cfg.cursor_id)
+    let class_name_w: Vec<u16> = format!("{OVERLAY_WINDOW_CLASS}\0").encode_utf16().collect();
+    let title_w: Vec<u16> = format!("{OVERLAY_WINDOW_CLASS}.{}\0", cfg.cursor_id)
         .encode_utf16()
         .collect();
 
@@ -823,7 +823,30 @@ fn run_overlay_thread(_cfg: CursorConfig, _rx: std::sync::mpsc::Receiver<Overlay
 
 // ── Win32 globals (only used on Windows) ─────────────────────────────────
 
+/// Shared Win32 class name registered by the agent cursor overlay window.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) const OVERLAY_WINDOW_CLASS: &str = "Cua.AgentCursorOverlay";
+
 static OVERLAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static EXTERNAL_OVERLAY_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Register or clear the PID of a dedicated external cursor/overlay helper
+/// process (for example an embedded host's private cursor renderer child).
+pub fn set_external_overlay_pid(pid: Option<u32>) {
+    EXTERNAL_OVERLAY_PID.store(pid.unwrap_or(0), std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn is_overlay_hwnd(hwnd: isize) -> bool {
+    let overlay = OVERLAY_HWND.load(std::sync::atomic::Ordering::Acquire);
+    overlay != 0 && hwnd == overlay
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn is_external_overlay_pid(pid: u32) -> bool {
+    let registered = EXTERNAL_OVERLAY_PID.load(std::sync::atomic::Ordering::Acquire);
+    registered != 0 && pid == registered
+}
 static CMD_RX_WIN: Mutex<Option<std::sync::mpsc::Receiver<OverlayMsg>>> = Mutex::new(None);
 static LAST_ZTICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Pin target (0 = none) the overlay's z-slot was last asserted for.

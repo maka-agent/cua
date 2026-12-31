@@ -34,7 +34,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -297,8 +297,75 @@ fn should_repin(
     pinned.is_some() && (pin_changed || requested || repin_frames >= 60)
 }
 
+/// PID of a dedicated external cursor/overlay helper process (0 = none).
+/// Checked via kCGWindowOwnerPID, which WindowServer always reports even
+/// without Screen Recording permission.
+static EXTERNAL_OVERLAY_PID: AtomicI32 = AtomicI32::new(0);
+
+/// Register or clear the PID of a dedicated external cursor/overlay helper
+/// process (for example an embedded host's private cursor renderer child).
+/// Call with Some(pid) after spawning the helper and None (or the new PID)
+/// when the helper exits or is replaced.
+pub fn set_external_overlay_pid(pid: Option<i32>) {
+    let value = pid.filter(|&p| p > 0).unwrap_or(0);
+    EXTERNAL_OVERLAY_PID.store(value, Ordering::Release);
+}
+
+pub(crate) fn is_external_overlay_pid(pid: i32) -> bool {
+    let registered = EXTERNAL_OVERLAY_PID.load(Ordering::Acquire);
+    registered > 0 && pid == registered
+}
+
 pub(crate) fn is_overlay_window(window_id: u32) -> bool {
     window_id != 0 && OVERLAY_WINDOW_IDS.lock().unwrap().contains(&window_id)
+}
+
+#[cfg(test)]
+pub(crate) struct OverlayWindowIdsTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Vec<u32>,
+}
+
+#[cfg(test)]
+impl Drop for OverlayWindowIdsTestGuard {
+    fn drop(&mut self) {
+        *OVERLAY_WINDOW_IDS.lock().unwrap() = std::mem::take(&mut self.previous);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_overlay_windows(ids: Vec<u32>) -> OverlayWindowIdsTestGuard {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    let lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::mem::replace(&mut *OVERLAY_WINDOW_IDS.lock().unwrap(), ids);
+    OverlayWindowIdsTestGuard {
+        _lock: lock,
+        previous,
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ExternalOverlayPidTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: i32,
+}
+
+#[cfg(test)]
+impl Drop for ExternalOverlayPidTestGuard {
+    fn drop(&mut self) {
+        EXTERNAL_OVERLAY_PID.store(self.previous, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_external_overlay_pid(pid: Option<i32>) -> ExternalOverlayPidTestGuard {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    let lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = EXTERNAL_OVERLAY_PID.swap(pid.filter(|&p| p > 0).unwrap_or(0), Ordering::AcqRel);
+    ExternalOverlayPidTestGuard {
+        _lock: lock,
+        previous,
+    }
 }
 
 /// Main-display overlay, for the main-display capture exclusion filter.
@@ -1130,10 +1197,10 @@ unsafe fn create_surface(
     // otherwise show the overlay live while omitting it from an in-process
     // display recording.
     let _: () = msg_send![win, setSharingType: 1u64];
-    // NSNormalWindowLevel = 0.  The overlay lives at the normal window level so
-    // it appears in CGWindowList layer=0 results (which agents inspect via
-    // list_windows).  Z-ordering above the target is managed dynamically via
-    // orderWindow:relativeTo: (see dispatch_pin_above / render_loop repin).
+    // NSNormalWindowLevel = 0. The overlay lives at the normal window level so
+    // orderWindow:relativeTo: can keep it pinned just above its target and
+    // underneath any window covering that target; windows::parse_description
+    // filters it out of CGWindowList results.
     let _: () = msg_send![win, setLevel: 0i64];
     // Join every Space without participating in keyboard window cycling.
     let _: () = msg_send![win, setCollectionBehavior: (1u64 | (1<<8) | (1<<4) | (1<<6))];
@@ -1208,11 +1275,18 @@ unsafe fn rebuild_surfaces(
         };
         surfaces.push(surface);
     }
+    let new_ids: Vec<u32> = surfaces.iter().map(|s| s.window_id).collect();
+    // Register the new window IDs before disposing the old ones so concurrent
+    // window enumerations never observe either set while surfaces swap.
+    {
+        let mut ids = OVERLAY_WINDOW_IDS.lock().unwrap();
+        ids.extend(new_ids.iter().copied());
+    }
     // Main queue is FIFO: pending old-layer presentations finish before disposal.
     for surface in old {
         dispose_surface(surface);
     }
-    *OVERLAY_WINDOW_IDS.lock().unwrap() = surfaces.iter().map(|s| s.window_id).collect();
+    *OVERLAY_WINDOW_IDS.lock().unwrap() = new_ids;
     *DISPLAY_LAYOUT.lock().unwrap() = Some(layout.clone());
     surfaces
 }
@@ -1624,7 +1698,7 @@ fn render_loop(
             // The owner's target closed: show for another painting cursor
             // whose target is live, or a standalone one, instead.
             if let Some(wid) = pinned_wid {
-                let stack = stack_without_overlays();
+                let stack = crate::windows::visible_windows();
                 if !target_in_stack(wid, &stack) {
                     let candidates: Vec<(CursorKey, Option<u64>)> = {
                         let guard = RENDER.lock().unwrap();
@@ -1671,7 +1745,7 @@ fn render_loop(
             ) {
                 match pinned_wid {
                     Some(target_wid) => {
-                        let windows = stack_without_overlays();
+                        let windows = crate::windows::visible_windows();
                         if !target_in_stack(target_wid, &windows) {
                             reject_pin(request);
                             pin_rejected = true;
@@ -2007,12 +2081,6 @@ fn target_in_stack(target_wid: u64, windows: &[crate::windows::WindowInfo]) -> b
     windows
         .iter()
         .any(|window| u64::from(window.window_id) == target_wid && window.is_on_screen)
-}
-
-fn stack_without_overlays() -> Vec<crate::windows::WindowInfo> {
-    let mut windows = crate::windows::visible_windows();
-    windows.retain(|window| !is_overlay_window(window.window_id));
-    windows
 }
 
 /// Create a `CGImage` from a `tiny_skia::Pixmap` (premultiplied RGBA).

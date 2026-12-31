@@ -777,8 +777,7 @@ fn wheel_reaches_window(pid: i32, window_id: Option<u32>) -> bool {
     let Some(window_id) = window_id else {
         return frontmost == Some(pid);
     };
-    let mut windows = crate::windows::visible_windows_without_spaces();
-    windows.retain(|window| !crate::cursor::overlay::is_overlay_window(window.window_id));
+    let windows = crate::windows::visible_windows_without_spaces();
     crate::cursor::overlay::target_is_frontmost_visible_window(
         u64::from(window_id),
         frontmost,

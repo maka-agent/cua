@@ -86,3 +86,7 @@ cua-cursor-motion = { path = "../cua-cursor-motion" }
 [[test]]
 name = "embedded_menu_restore"
 harness = false
+
+[[test]]
+name = "overlay_window_filter"
+harness = false

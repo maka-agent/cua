@@ -489,11 +489,15 @@ fn make_card(
 }
 
 #[cfg(test)]
+pub(crate) static EXTERNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn external_panel_is_excluded_until_unregistered() {
+        let _lock = EXTERNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ids = || {
             DisplayCapture::begin()
                 .windows()

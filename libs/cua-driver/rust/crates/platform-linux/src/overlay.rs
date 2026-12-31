@@ -190,9 +190,30 @@ fn should_start_x11_overlay(wayland_display_present: bool) -> bool {
 /// desktop capture ask it to hide a visible overlay.
 static X11_OVERLAY_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Shared X11 WM_CLASS instance/class pair tagging agent-cursor overlay
+/// windows so enumeration can exclude them even across processes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const X11_OVERLAY_WM_INSTANCE: &str = "cua-agent-cursor-overlay";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const X11_OVERLAY_WM_CLASS: &str = "Cua.AgentCursorOverlay";
+
 /// The XID of the X11 agent-cursor overlay window, 0 before it exists. The
 /// focus guard skips it: it is override-redirect but grabs nothing.
 static X11_OVERLAY_WINDOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static EXTERNAL_OVERLAY_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Register or clear the PID of a dedicated external cursor/overlay helper
+/// process (for example an embedded host's private cursor renderer child).
+pub fn set_external_overlay_pid(pid: Option<u32>) {
+    EXTERNAL_OVERLAY_PID.store(pid.unwrap_or(0), std::sync::atomic::Ordering::Release);
+}
+
+/// Whether `pid` is the registered external cursor/overlay helper process.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn is_external_overlay_pid(pid: u32) -> bool {
+    let registered = EXTERNAL_OVERLAY_PID.load(std::sync::atomic::Ordering::Acquire);
+    registered != 0 && pid == registered
+}
 
 /// Whether `window` is this process's X11 agent-cursor overlay.
 pub(crate) fn is_x11_overlay_window(window: u32) -> bool {
@@ -2186,6 +2207,31 @@ impl X11OverlayWindow {
             title.as_bytes(),
         )
         .ok();
+
+        let wm_class = format!("{X11_OVERLAY_WM_INSTANCE}\0{X11_OVERLAY_WM_CLASS}\0");
+        conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            wm_class.as_bytes(),
+        )
+        .ok();
+
+        if let Ok(atom) = conn
+            .intern_atom(false, b"_NET_WM_PID")
+            .map_err(anyhow::Error::from)
+            .and_then(|cookie| cookie.reply().map_err(anyhow::Error::from))
+        {
+            conn.change_property32(
+                PropMode::REPLACE,
+                win,
+                atom.atom,
+                AtomEnum::CARDINAL,
+                &[std::process::id()],
+            )
+            .ok();
+        }
 
         // _NET_WM_BYPASS_COMPOSITOR = 2: never unredirect this window. The
         // compositing-manager path keeps a full-window bounding shape and

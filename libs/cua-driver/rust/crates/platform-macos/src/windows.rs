@@ -477,6 +477,16 @@ pub struct WindowDescription {
     pub alpha: f64,
 }
 
+/// Returns true for internal driver/helper overlay surfaces (confirmation pill
+/// and agent cursor overlay) that must never appear in window enumeration or
+/// lookup results. Matches only kCGWindowNumber and kCGWindowOwnerPID, which
+/// WindowServer reports even without Screen Recording permission.
+fn is_internal_overlay(window_id: u32, pid: i32) -> bool {
+    crate::confirm_pill::is_pill(window_id)
+        || crate::cursor::overlay::is_overlay_window(window_id)
+        || crate::cursor::overlay::is_external_overlay_pid(pid)
+}
+
 /// Parse one CGWindowList description dictionary.
 fn parse_description(item: core_foundation::base::CFTypeRef) -> Option<WindowDescription> {
     use core_foundation::{
@@ -542,7 +552,7 @@ fn parse_description(item: core_foundation::base::CFTypeRef) -> Option<WindowDes
 
     let window_id = get_num("kCGWindowNumber") as u32;
     let pid = get_num("kCGWindowOwnerPID") as i32;
-    if crate::confirm_pill::is_pill(window_id) {
+    if is_internal_overlay(window_id, pid) {
         return None;
     }
     let app_name = get_str("kCGWindowOwnerName");
@@ -1708,5 +1718,129 @@ mod tests {
             panel_key_recipient_in(&[frame, service], 800, 1253, |pid| pid == 900),
             Some(900)
         );
+    }
+
+    fn cg_window_dict(
+        window_id: i64,
+        pid: i64,
+        owner: &str,
+        title: &str,
+        layer: i64,
+        on_screen: bool,
+    ) -> core_foundation::dictionary::CFDictionary<
+        core_foundation::base::CFType,
+        core_foundation::base::CFType,
+    > {
+        use core_foundation::{
+            base::TCFType, boolean::CFBoolean, dictionary::CFDictionary, number::CFNumber,
+            string::CFString,
+        };
+
+        let bounds = CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::new("X").as_CFType(),
+                CFNumber::from(0.0).as_CFType(),
+            ),
+            (
+                CFString::new("Y").as_CFType(),
+                CFNumber::from(0.0).as_CFType(),
+            ),
+            (
+                CFString::new("Width").as_CFType(),
+                CFNumber::from(1440.0).as_CFType(),
+            ),
+            (
+                CFString::new("Height").as_CFType(),
+                CFNumber::from(900.0).as_CFType(),
+            ),
+        ]);
+
+        CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::new("kCGWindowNumber").as_CFType(),
+                CFNumber::from(window_id).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowOwnerPID").as_CFType(),
+                CFNumber::from(pid).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowOwnerName").as_CFType(),
+                CFString::new(owner).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowName").as_CFType(),
+                CFString::new(title).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowLayer").as_CFType(),
+                CFNumber::from(layer).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowIsOnscreen").as_CFType(),
+                CFBoolean::from(on_screen).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowAlpha").as_CFType(),
+                CFNumber::from(1.0).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowBounds").as_CFType(),
+                bounds.as_CFType(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn parse_description_filters_cursor_overlay_and_confirm_pill_but_keeps_normal_windows() {
+        use core_foundation::base::TCFType;
+
+        // 1. Registered external overlay helper PID is filtered even with an empty
+        //    kCGWindowName (the exact shape WindowServer returns without Screen
+        //    Recording permission), and becomes visible again once cleared.
+        let helper_overlay = cg_window_dict(70_001, 9001, "maka-helper", "", 0, true);
+        {
+            let _guard = crate::cursor::overlay::register_test_external_overlay_pid(Some(9001));
+            assert_eq!(parse_description(helper_overlay.as_CFTypeRef()), None);
+        }
+        assert!(parse_description(helper_overlay.as_CFTypeRef()).is_some());
+
+        // 2. Registered in-process cursor overlay window ID (even with empty title).
+        {
+            let _guard = crate::cursor::overlay::register_test_overlay_windows(vec![70_002]);
+            let registered_overlay = cg_window_dict(70_002, 9002, "cua-driver", "", 0, true);
+            assert_eq!(parse_description(registered_overlay.as_CFTypeRef()), None);
+        }
+
+        // 3. Registered confirm_pill window ID.
+        {
+            let _lock = crate::confirm_pill::EXTERNAL_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::confirm_pill::set_external_excluded_window(Some(70_003)).unwrap();
+            let pill = cg_window_dict(70_003, 9001, "maka-helper", "", 25, true);
+            let parsed_pill = parse_description(pill.as_CFTypeRef());
+            crate::confirm_pill::set_external_excluded_window(None).unwrap();
+            assert_eq!(parsed_pill, None);
+        }
+
+        // 4. Ordinary layer-0 application windows remain intact, including untitled windows
+        //    and windows whose title happens to match Cua.AgentCursorOverlay.
+        let normal = cg_window_dict(70_004, 1234, "Safari", "Example Page", 0, true);
+        let parsed =
+            parse_description(normal.as_CFTypeRef()).expect("normal window should be kept");
+        assert_eq!(parsed.window_id, 70_004);
+        assert_eq!(parsed.pid, 1234);
+        assert_eq!(parsed.app_name, "Safari");
+        assert_eq!(parsed.title, "Example Page");
+        assert_eq!(parsed.layer, 0);
+        assert!(parsed.is_on_screen);
+
+        let untitled = cg_window_dict(70_005, 1234, "Safari", "", 0, true);
+        assert!(parse_description(untitled.as_CFTypeRef()).is_some());
+
+        let same_title_user_window =
+            cg_window_dict(70_006, 1234, "TextEdit", "Cua.AgentCursorOverlay", 0, true);
+        assert!(parse_description(same_title_user_window.as_CFTypeRef()).is_some());
     }
 }

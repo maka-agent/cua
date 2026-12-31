@@ -302,7 +302,6 @@ fn exclude_sharing_indicators(
 
 fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
     let mut windows = crate::windows::visible_windows();
-    windows.retain(|window| !crate::cursor::overlay::is_overlay_window(window.window_id));
     let occluder = occluding_window(&windows, window_id);
     exclude_sharing_indicators(
         &mut windows,
